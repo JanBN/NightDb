@@ -51,6 +51,11 @@ pub trait DbDriver: Send + Sync {
 
     /// Interrupt whatever is currently running.
     async fn cancel(&self);
+
+    /// Downcast helper for driver-specific extensions (e.g., MongoDB collection copy).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 pub fn quote_ident(kind: DbKind, ident: &str) -> String {
@@ -64,6 +69,7 @@ pub fn quote_ident(kind: DbKind, ident: &str) -> String {
         DbKind::Mssql => {
             format!("[{}]", ident.replace(']', "]]"))
         }
+        DbKind::Mongo => ident.to_string(),
     }
 }
 

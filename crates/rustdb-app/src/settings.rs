@@ -130,6 +130,8 @@ pub struct AppSettings {
     pub show_only_tabs_from_selected_db: bool,
     pub show_server_name_in_tab_group: bool,
     pub connection_view: ConnectionViewSettings,
+    pub mongo_view_mode: String,
+    pub mongo_page_size: usize,
 }
 
 impl Default for AppSettings {
@@ -142,6 +144,8 @@ impl Default for AppSettings {
             show_only_tabs_from_selected_db: false,
             show_server_name_in_tab_group: false,
             connection_view: ConnectionViewSettings::default(),
+            mongo_view_mode: "tree".to_string(),
+            mongo_page_size: 50,
         }
     }
 }

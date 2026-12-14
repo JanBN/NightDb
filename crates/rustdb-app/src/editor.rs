@@ -1,13 +1,17 @@
 //! SQL editor: syntax highlighting, line numbers and completion.
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, Id, Key, Modifiers, RichText, Ui, pos2, vec2};
 use rustdb_core::driver::quote_ident;
 use rustdb_core::model::{DatabaseSchema, DbKind};
+use rustdb_core::mongo::mongo_complete;
 use rustdb_core::sql::{KEYWORDS, TokenKind, tokenize};
 
 use crate::theme::{Palette, Radius, TextSize};
 
-const MAX_SUGGESTIONS: usize = 12;
+const MAX_SUGGESTIONS: usize = 30;
 /// Highlighting is skipped for scripts too large to re-tokenize every frame.
 const HIGHLIGHT_LIMIT: usize = 200_000;
 
@@ -27,6 +31,10 @@ pub fn highlight(text: &str, kind: DbKind, p: Palette) -> LayoutJob {
         job.append(text, 0.0, format(p.text));
         return job;
     }
+    if kind == DbKind::Mongo {
+        highlight_mongo(text, p, &mut job);
+        return job;
+    }
     for (token, range) in tokenize(text, kind) {
         let color = match token {
             TokenKind::Keyword => p.accent,
@@ -44,6 +52,204 @@ pub fn highlight(text: &str, kind: DbKind, p: Palette) -> LayoutJob {
     job
 }
 
+fn is_mongo_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "db" | "use"
+            | "show"
+            | "console"
+            | "print"
+            | "JSON"
+            | "Math"
+            | "Object"
+            | "Array"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "ObjectId"
+            | "ISODate"
+            | "NumberLong"
+            | "NumberInt"
+            | "NumberDecimal"
+            | "UUID"
+            | "BinData"
+            | "Timestamp"
+            | "RegExp"
+            | "let"
+            | "const"
+            | "var"
+            | "function"
+            | "for"
+            | "while"
+            | "if"
+            | "else"
+            | "try"
+            | "catch"
+            | "return"
+            | "new"
+    )
+}
+
+fn highlight_mongo(text: &str, p: Palette, job: &mut LayoutJob) {
+    let format = |color: Color32, italics: bool| TextFormat {
+        font_id: font(),
+        color,
+        italics,
+        line_height: Some(TextSize::MD * 1.55),
+        ..Default::default()
+    };
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            job.append(&text[start..i], 0.0, format(p.text, false));
+            continue;
+        }
+
+        // Line comment: // ...
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            job.append(&text[start..i], 0.0, format(p.text_dim, true));
+            continue;
+        }
+
+        // Block comment: /* ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            job.append(&text[start..i], 0.0, format(p.text_dim, true));
+            continue;
+        }
+
+        // String literal: '...', "...", or `...`
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < len {
+                        // Advance past the escaped UTF-8 char safely.
+                        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            job.append(&text[start..i], 0.0, format(p.added, false));
+            continue;
+        }
+
+        // Number literal
+        if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < len && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < len && matches!(bytes[i], b'e' | b'E') {
+                    let exp = i + 1;
+                    let mut j = exp;
+                    if j < len && matches!(bytes[j], b'+' | b'-') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j].is_ascii_digit() {
+                        i = j + 1;
+                        while i < len && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            job.append(&text[start..i], 0.0, format(p.modified, false));
+            continue;
+        }
+
+        // MongoDB $-operator (e.g. $gt, $match, $set)
+        if b == b'$' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let color = if i > start + 1 { p.conflict } else { p.text_dim };
+            job.append(&text[start..i], 0.0, format(color, false));
+            continue;
+        }
+
+        // Identifier / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let color = if is_mongo_keyword(ident) {
+                p.accent
+            } else {
+                p.text
+            };
+            job.append(ident, 0.0, format(color, false));
+            continue;
+        }
+
+        // Punctuation or multi-byte UTF-8 character
+        let start = i;
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+        let color = if b.is_ascii_punctuation() {
+            p.text_dim
+        } else {
+            p.text
+        };
+        job.append(&text[start..i], 0.0, format(color, false));
+    }
+}
+
 /// Read-only highlighted SQL (DDL and previews).
 pub fn code_view(ui: &mut Ui, sql: &str, kind: DbKind) {
     let p = Palette::of(ui);
@@ -59,7 +265,7 @@ pub fn code_view(ui: &mut Ui, sql: &str, kind: DbKind) {
 #[derive(Clone)]
 struct Suggestion {
     insert: String,
-    detail: &'static str,
+    detail: Cow<'static, str>,
 }
 
 #[derive(Default)]
@@ -89,6 +295,9 @@ fn suggest(
     kind: DbKind,
     explicit: bool,
 ) -> Option<((usize, usize), Vec<Suggestion>)> {
+    if kind == DbKind::Mongo {
+        return suggest_mongo(sql, cursor, schema);
+    }
     let head = &sql[..byte_of(sql, cursor)];
     let prefix: String = head
         .chars()
@@ -148,7 +357,13 @@ fn suggest(
             return;
         };
         if n != low && !items.iter().any(|(_, s)| s.insert == insert) {
-            items.push((score, Suggestion { insert, detail }));
+            items.push((
+                score,
+                Suggestion {
+                    insert,
+                    detail: Cow::Borrowed(detail),
+                },
+            ));
         }
     };
 
@@ -217,6 +432,45 @@ fn suggest(
     }
     let start = cursor - prefix.chars().count();
     Some(((start, cursor), items.into_iter().map(|x| x.1).collect()))
+}
+
+fn suggest_mongo(
+    text: &str,
+    cursor: usize,
+    schema: &DatabaseSchema,
+) -> Option<((usize, usize), Vec<Suggestion>)> {
+    let collections: Vec<String> = schema.tables.iter().map(|t| t.name.clone()).collect();
+
+    let mut seen_fields = BTreeSet::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut seen_indexes = BTreeSet::new();
+    let mut indexes: Vec<String> = Vec::new();
+
+    for table in &schema.tables {
+        for col in &table.columns {
+            if seen_fields.insert(col.name.clone()) {
+                fields.push((col.name.clone(), col.data_type.clone()));
+            }
+        }
+        for idx in &table.indexes {
+            for col_name in &idx.columns {
+                if seen_indexes.insert(col_name.clone()) {
+                    indexes.push(col_name.clone());
+                }
+            }
+        }
+    }
+
+    let (start, end, mongo_items) = mongo_complete(text, cursor, &collections, &fields, &indexes)?;
+    let items = mongo_items
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|s| Suggestion {
+            insert: s.insert_text,
+            detail: Cow::Owned(s.detail),
+        })
+        .collect();
+    Some(((start, end), items))
 }
 
 pub struct EditorOutput {
@@ -330,7 +584,7 @@ pub fn sql_editor(
 
                 let typed = ui.input(|i| {
                     i.events.iter().any(|e| {
-                        matches!(e, egui::Event::Text(t) if t.chars().all(|c| is_word(c) || c == '.'))
+                        matches!(e, egui::Event::Text(t) if t.chars().all(|c| is_word(c) || c == '.' || c == '$'))
                     }) || i.key_pressed(Key::Backspace) && completion.open
                 });
                 if (typed || explicit) && a == b {
@@ -365,28 +619,35 @@ fn popup(ui: &mut Ui, id: Id, at: egui::Pos2, completion: &mut Completion) {
         .constrain(true)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(280.0);
+                ui.set_width(400.0);
                 ui.spacing_mut().item_spacing.y = 1.0;
-                for (i, item) in completion.items.iter().enumerate() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(280.0, 22.0), egui::Sense::hover());
-                    if i == completion.selected {
-                        ui.painter().rect_filled(rect, Radius::SM, p.selected);
-                    }
-                    ui.painter().text(
-                        pos2(rect.left() + 8.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &item.insert,
-                        font(),
-                        p.text,
-                    );
-                    ui.painter().text(
-                        pos2(rect.right() - 8.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        item.detail,
-                        FontId::proportional(TextSize::XS),
-                        p.text_dim,
-                    );
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt(id.with("completion-scroll"))
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (i, item) in completion.items.iter().enumerate() {
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(392.0, 22.0), egui::Sense::hover());
+                            if i == completion.selected {
+                                ui.painter().rect_filled(rect, Radius::SM, p.selected);
+                                ui.scroll_to_rect(rect, None);
+                            }
+                            ui.painter().text(
+                                pos2(rect.left() + 8.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &item.insert,
+                                font(),
+                                p.text,
+                            );
+                            ui.painter().text(
+                                pos2(rect.right() - 8.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                item.detail.as_ref(),
+                                FontId::proportional(TextSize::XS),
+                                p.text_dim,
+                            );
+                        }
+                    });
                 ui.label(
                     RichText::new("Tab / Enter to insert · Esc to close")
                         .size(TextSize::XS)
@@ -399,7 +660,7 @@ fn popup(ui: &mut Ui, id: Id, at: egui::Pos2, completion: &mut Completion) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustdb_core::model::{ColumnInfo, TableInfo};
+    use rustdb_core::model::{ColumnInfo, IndexInfo, TableInfo};
 
     #[test]
     fn suggests_columns_after_alias() {
@@ -415,5 +676,56 @@ mod tests {
         let (range, items) = suggest(sql, 11, &schema, DbKind::Sqlite, false).expect("some");
         assert_eq!(range, (9, 11));
         assert_eq!(items[0].insert, "amount");
+    }
+
+    #[test]
+    fn suggests_mongo_collections_fields_and_operators() {
+        let schema = DatabaseSchema {
+            tables: vec![TableInfo {
+                name: "users".into(),
+                columns: vec![
+                    ColumnInfo::named("_id", "ObjectId"),
+                    ColumnInfo::named("email", "String"),
+                    ColumnInfo::named("age", "Int32"),
+                ],
+                indexes: vec![IndexInfo {
+                    name: "idx_age".into(),
+                    columns: vec!["age".into()],
+                    unique: false,
+                    primary: false,
+                }],
+                ..Default::default()
+            }],
+            routines: Vec::new(),
+        };
+
+        let (_, colls) = suggest("db.us", 5, &schema, DbKind::Mongo, false).expect("collections");
+        assert!(colls.iter().any(|s| s.insert == "users" && s.detail == "Collection"));
+
+        let (_, fields) =
+            suggest("db.users.find({ ag", 18, &schema, DbKind::Mongo, false).expect("fields");
+        assert!(
+            fields
+                .iter()
+                .any(|s| s.insert == "age" && s.detail == "Int32 (indexed)")
+        );
+
+        let (_, ops) = suggest("db.users.find({ age: { $g", 25, &schema, DbKind::Mongo, false)
+            .expect("operators");
+        assert!(ops.iter().any(|s| s.insert == "$gte"));
+    }
+
+    #[test]
+    fn highlights_mongo_tokens_completely() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_ctx(&ctx);
+        let script = "// query\ndb.users.find({ age: { $gte: 18 }, name: 'Ada', id: ObjectId(\"abc\"), ok: true }); /* done */";
+        let job = highlight(script, DbKind::Mongo, p);
+        assert_eq!(job.text, script);
+        assert!(job.sections.iter().any(|s| s.format.color == p.accent));
+        assert!(job.sections.iter().any(|s| s.format.color == p.conflict));
+        assert!(job.sections.iter().any(|s| s.format.color == p.added));
+        assert!(job.sections.iter().any(|s| s.format.color == p.modified));
+        assert!(job.sections.iter().any(|s| s.format.italics && s.format.color == p.text_dim));
     }
 }

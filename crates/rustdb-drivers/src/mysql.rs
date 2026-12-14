@@ -407,6 +407,8 @@ impl DbDriver for MysqlDriver {
                 affected_rows,
                 elapsed_ms: start.elapsed().as_millis(),
                 executed_sql: Some(statement.to_string()),
+                console_logs: Vec::new(),
+                mongo: None,
             });
         }
         Ok(results)

@@ -9,6 +9,7 @@ use egui::{
 };
 use rustdb_core::export::{ExportFormat, export};
 use rustdb_core::model::{CellValue, ColumnInfo, DbKind, SortDir, SortSpec, TypeClass};
+use serde::{Deserialize, Serialize};
 
 use crate::fonts::semibold;
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, TextSize};
@@ -83,6 +84,16 @@ struct Editing {
     col: usize,
     buffer: String,
     fresh: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridLayoutSnapshot {
+    pub signature: Vec<String>,
+    pub order: Vec<usize>,
+    pub hidden: Vec<bool>,
+    pub widths: Vec<f32>,
+    pub pinned: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -181,6 +192,33 @@ impl GridState {
 
     pub fn reset_layout(&mut self) {
         self.signature.clear();
+    }
+
+    pub fn snapshot_layout(&self) -> GridLayoutSnapshot {
+        GridLayoutSnapshot {
+            signature: self.signature.clone(),
+            order: self.order.clone(),
+            hidden: self.hidden.clone(),
+            widths: self.widths.clone(),
+            pinned: self.pinned.iter().copied().collect(),
+        }
+    }
+
+    pub fn restore_layout(&mut self, snap: GridLayoutSnapshot) {
+        let n = snap.signature.len();
+        if n == 0
+            || snap.order.len() != n
+            || snap.hidden.len() != n
+            || snap.widths.len() != n
+        {
+            return;
+        }
+        self.signature = snap.signature;
+        self.order = snap.order;
+        self.hidden = snap.hidden;
+        self.widths = snap.widths;
+        self.pinned = snap.pinned.into_iter().filter(|&i| i < n).collect();
+        self.auto_sized_with_rows = self.widths.iter().any(|&w| w > 0.0);
     }
 
     pub fn visible(&self) -> Vec<usize> {

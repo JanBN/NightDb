@@ -180,9 +180,14 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
         if form.show_uri_import {
             ui.add_space(Space::XS);
             ui.horizontal(|ui| {
+                let uri_hint = if form.config.kind == DbKind::Mongo {
+                    "mongodb://user:pass@host:27017/db"
+                } else {
+                    "postgres://user:pass@host:5432/db or mongodb://..."
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut form.uri_input)
-                        .hint_text("postgres://user:pass@host:5432/db?sslmode=require")
+                        .hint_text(uri_hint)
                         .desired_width(370.0),
                 );
                 if ui.button("Parse").clicked() {
@@ -212,9 +217,10 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
             (DbKind::Postgres, "PostgreSQL"),
             (DbKind::Mysql, "MySQL / MariaDB"),
             (DbKind::Mssql, "SQL Server"),
+            (DbKind::Mongo, "MongoDB"),
         ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             for (kind, label) in engines {
                 let active = form.config.kind == kind;
                 let font = if active {
@@ -308,12 +314,19 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                     field(ui, "Port", &mut form.port, &port_hint, false);
                     let user_hint = if c.kind == DbKind::Mssql && cfg!(windows) {
                         "Empty for Windows authentication"
+                    } else if c.kind == DbKind::Mongo {
+                        "Optional (leave empty if no auth)"
                     } else {
                         ""
                     };
                     field(ui, "User", &mut c.username, user_hint, false);
                     field(ui, "Password", &mut c.password, "", true);
-                    field(ui, "Database", &mut c.database, "Default", false);
+                    let db_hint = if c.kind == DbKind::Mongo {
+                        "Default (e.g. admin)"
+                    } else {
+                        "Default"
+                    };
+                    field(ui, "Database", &mut c.database, db_hint, false);
                     ui.label(RichText::new("TLS").color(p.text_dim));
                     ui.checkbox(&mut c.ssl, "Require an encrypted, verified connection");
                     ui.end_row();
@@ -535,7 +548,12 @@ pub fn review(
         }
         ui.add_space(Space::MD);
         ui.horizontal(|ui| {
-            if widgets::icon_text_button(ui, Icon::Copy, "Copy SQL", false, None).clicked() {
+            let copy_label = if kind == DbKind::Mongo {
+                "Copy script"
+            } else {
+                "Copy SQL"
+            };
+            if widgets::icon_text_button(ui, Icon::Copy, copy_label, false, None).clicked() {
                 ui.ctx().copy_text(sql.to_string());
             }
             if committing {

@@ -59,11 +59,14 @@ pub enum SidebarAction {
     DesignTable(SessionKey, TableInfo),
     AddToQueryDesigner(SessionKey, TableInfo),
     OpenTable(SessionKey, TableInfo),
+    OpenTableNewTab(SessionKey, TableInfo),
     /// Open the table data with one column highlighted.
     OpenColumn(SessionKey, TableInfo, String),
     OpenStructure(SessionKey, TableInfo),
     OpenDdl(SessionKey, TableInfo),
     OpenRoutine(SessionKey, RoutineInfo),
+    CopyCollections(SessionKey, Vec<String>),
+    PasteCollections(SessionKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,6 +124,8 @@ pub struct SidebarState {
     /// Groups collapsed while searching; forgotten when the query changes.
     search_collapsed: HashSet<(SessionKey, Group)>,
     scroll_to_selected: bool,
+    pub selected_tables: HashSet<(SessionKey, String)>,
+    sidebar_focused: bool,
 }
 
 impl Default for SidebarState {
@@ -141,6 +146,8 @@ impl Default for SidebarState {
             selected: 0,
             search_collapsed: HashSet::new(),
             scroll_to_selected: false,
+            selected_tables: HashSet::new(),
+            sidebar_focused: false,
         }
     }
 }
@@ -157,6 +164,22 @@ impl SidebarState {
     pub fn expand(&mut self, key: SessionKey) {
         self.expanded.insert(key.clone());
         self.selected_source = Some(key);
+    }
+
+    pub fn expanded_keys(&self) -> Vec<SessionKey> {
+        self.expanded.iter().cloned().collect()
+    }
+
+    pub fn set_expanded_keys(&mut self, keys: Vec<SessionKey>) {
+        self.expanded = keys.into_iter().collect();
+    }
+
+    pub fn split_ratio(&self) -> f32 {
+        self.split_ratio
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        self.split_ratio = ratio.clamp(0.15, 0.85);
     }
 }
 
@@ -1255,9 +1278,11 @@ pub fn show(
     catalog: &CatalogCache,
     view: &mut ConnectionViewSettings,
     active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
     actions: &mut Vec<SidebarAction>,
 ) {
     let p = Palette::of(ui);
+    let sidebar_rect = ui.available_rect_before_wrap();
     let total_h = ui.available_height();
     let splitter_h = 6.0;
     let spacing_y = ui.spacing().item_spacing.y;
@@ -1285,6 +1310,7 @@ pub fn show(
                     catalog,
                     view,
                     active,
+                    open_tables,
                     actions,
                 );
             });
@@ -1337,9 +1363,56 @@ pub fn show(
             catalog,
             selected_source.as_ref(),
             active,
+            open_tables,
             actions,
         );
     });
+
+    if ui.input(|i| i.pointer.any_pressed()) {
+        state.sidebar_focused = ui
+            .input(|i| i.pointer.interact_pos().is_some_and(|pos| sidebar_rect.contains(pos)));
+    }
+    if state.sidebar_focused && !ui.ctx().egui_wants_keyboard_input() {
+        let is_mongo_conn = |conn_id: &str| {
+            connections
+                .iter()
+                .find(|c| c.id == conn_id)
+                .is_some_and(|c| c.kind == rustdb_core::model::DbKind::Mongo)
+        };
+        if !state.selected_tables.is_empty()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+            && let Some((first_key, _)) = state
+                .selected_tables
+                .iter()
+                .find(|(k, _)| is_mongo_conn(&k.conn_id))
+                .cloned()
+        {
+            let mut names: Vec<String> = state
+                .selected_tables
+                .iter()
+                .filter(|(k, _)| k == &first_key)
+                .map(|(_, name)| name.clone())
+                .collect();
+            names.sort();
+            if !names.is_empty() {
+                actions.push(SidebarAction::CopyCollections(first_key, names));
+            }
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)) {
+            let target = selected_source
+                .filter(|k| is_mongo_conn(&k.conn_id))
+                .or_else(|| {
+                    state
+                        .selected_tables
+                        .iter()
+                        .find(|(k, _)| is_mongo_conn(&k.conn_id))
+                        .map(|(k, _)| k.clone())
+                });
+            if let Some(key) = target {
+                actions.push(SidebarAction::PasteCollections(key));
+            }
+        }
+    }
 }
 
 /// Collapsible sidebar section header: right-aligned action icons are laid out
@@ -1415,6 +1488,7 @@ fn show_connections_pane(
     catalog: &CatalogCache,
     view: &mut ConnectionViewSettings,
     active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
     actions: &mut Vec<SidebarAction>,
 ) {
     let p = Palette::of(ui);
@@ -1551,6 +1625,7 @@ fn show_connections_pane(
                     rustdb_core::model::DbKind::Postgres,
                     rustdb_core::model::DbKind::Mysql,
                     rustdb_core::model::DbKind::Mssql,
+                    rustdb_core::model::DbKind::Mongo,
                 ] {
                     let active = view.engine_filter == Some(kind);
                     let (rect, resp) =
@@ -1648,6 +1723,7 @@ fn show_connections_pane(
         catalog,
         view,
         active,
+        open_tables,
         actions,
         &rows,
         &[],
@@ -1664,6 +1740,7 @@ fn show_objects_pane(
     catalog: &CatalogCache,
     selected_source: Option<&SessionKey>,
     active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
     actions: &mut Vec<SidebarAction>,
 ) {
     let p = Palette::of(ui);
@@ -1768,6 +1845,7 @@ fn show_objects_pane(
                     catalog,
                     &mut dummy_view,
                     active,
+                    open_tables,
                     actions,
                     &rows,
                     &[],
@@ -1890,6 +1968,7 @@ fn show_objects_pane(
         catalog,
         &mut dummy_view,
         active,
+        open_tables,
         actions,
         &rows,
         &results,
@@ -1906,6 +1985,7 @@ fn render_rows(
     catalog: &CatalogCache,
     view: &mut ConnectionViewSettings,
     active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
     actions: &mut Vec<SidebarAction>,
     rows: &[Row],
     results: &[usize],
@@ -2213,14 +2293,18 @@ fn render_rows(
                                         picked = Some(SidebarAction::Connect(key.clone()));
                                     }
                                 } else {
-                                    if ui.button("New SQL query").clicked() {
+                                    let is_mongo = config.kind == rustdb_core::model::DbKind::Mongo;
+                                    let query_lbl = if is_mongo { "New Mongo query" } else { "New SQL query" };
+                                    if ui.button(query_lbl).clicked() {
                                         picked = Some(SidebarAction::NewQuery(key.clone()));
                                     }
-                                    if ui.button("New query designer").clicked() {
-                                        picked = Some(SidebarAction::NewQueryDesigner(key.clone()));
-                                    }
-                                    if ui.button("ER Diagram").clicked() {
-                                        picked = Some(SidebarAction::OpenErDiagram(key.clone()));
+                                    if !is_mongo {
+                                        if ui.button("New query designer").clicked() {
+                                            picked = Some(SidebarAction::NewQueryDesigner(key.clone()));
+                                        }
+                                        if ui.button("ER Diagram").clicked() {
+                                            picked = Some(SidebarAction::OpenErDiagram(key.clone()));
+                                        }
                                     }
                                     if ui.button("Refresh").clicked() {
                                         picked = Some(SidebarAction::Refresh(key.clone()));
@@ -2378,16 +2462,29 @@ fn render_rows(
                                 actions.push(SidebarAction::Connect(key.clone()));
                                 ui.close();
                             }
-                            if ui.button("New SQL query").clicked() {
+                            let is_mongo_db = connections
+                                .iter()
+                                .find(|c| c.id == key.conn_id)
+                                .is_some_and(|c| c.kind == rustdb_core::model::DbKind::Mongo);
+                            let db_query_lbl = if is_mongo_db { "New Mongo query" } else { "New SQL query" };
+                            if ui.button(db_query_lbl).clicked() {
                                 actions.push(SidebarAction::NewQuery(key.clone()));
                                 ui.close();
                             }
-                            if ui.button("New query designer").clicked() {
-                                actions.push(SidebarAction::NewQueryDesigner(key.clone()));
-                                ui.close();
+                            if !is_mongo_db {
+                                if ui.button("New query designer").clicked() {
+                                    actions.push(SidebarAction::NewQueryDesigner(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("ER Diagram").clicked() {
+                                    actions.push(SidebarAction::OpenErDiagram(key.clone()));
+                                    ui.close();
+                                }
                             }
-                            if ui.button("ER Diagram").clicked() {
-                                actions.push(SidebarAction::OpenErDiagram(key.clone()));
+                            if is_mongo_db
+                                && ui.button("Paste Collection(s)").clicked()
+                            {
+                                actions.push(SidebarAction::PasteCollections(key.clone()));
                                 ui.close();
                             }
                             if ui.button("Refresh").clicked() {
@@ -2455,11 +2552,11 @@ fn render_rows(
                         let name = table.display_name();
                         let entry = (key.clone(), name.clone());
                         let open = state.open_tables.contains(&entry);
-                        let selected = if searching {
-                            current
-                        } else {
-                            active.is_some_and(|(k, n)| k == key && n == &name)
-                        };
+                        let search_cursor =
+                            searching && current && ui.memory(|m| m.has_focus(search_id()));
+                        let selected = state.selected_tables.contains(&entry)
+                            || active.is_some_and(|(k, n)| k == key && n == &name)
+                            || search_cursor;
                         let icon = if table.is_view {
                             (Icon::View, p.conflict)
                         } else {
@@ -2478,10 +2575,24 @@ fn render_rows(
                         );
                         if line.chevron_clicked(*depth) {
                             if !state.open_tables.remove(&entry) {
-                                state.open_tables.insert(entry);
+                                state.open_tables.insert(entry.clone());
                             }
                         } else if line.response.clicked() {
-                            actions.push(SidebarAction::OpenTable(key.clone(), table.clone()));
+                            if searching
+                                && let Some(pos) = results.iter().position(|&i| i == index)
+                            {
+                                state.selected = pos;
+                            }
+                            let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            if ctrl {
+                                if !state.selected_tables.remove(&entry) {
+                                    state.selected_tables.insert(entry.clone());
+                                }
+                            } else {
+                                state.selected_tables.clear();
+                                state.selected_tables.insert(entry.clone());
+                                actions.push(SidebarAction::OpenTable(key.clone(), table.clone()));
+                            }
                         } else if line.response.dragged() {
                             let moved_enough = ui.input(|i| {
                                 match (i.pointer.press_origin(), i.pointer.interact_pos()) {
@@ -2526,29 +2637,75 @@ fn render_rows(
                                 }
                             };
                             pick(ui, "Open data", SidebarAction::OpenTable(key.clone(), table.clone()));
+                            if open_tables.contains(&entry) {
+                                pick(
+                                    ui,
+                                    "Open in new tab",
+                                    SidebarAction::OpenTableNewTab(key.clone(), table.clone()),
+                                );
+                            }
                             pick(
                                 ui,
                                 "Open structure",
                                 SidebarAction::OpenStructure(key.clone(), table.clone()),
                             );
+                            let is_mongo_coll = connections
+                                .iter()
+                                .find(|c| c.id == key.conn_id)
+                                .is_some_and(|c| c.kind == rustdb_core::model::DbKind::Mongo);
                             pick(
                                 ui,
-                                "Show CREATE SQL",
+                                if is_mongo_coll {
+                                    "Show collection script"
+                                } else {
+                                    "Show CREATE SQL"
+                                },
                                 SidebarAction::OpenDdl(key.clone(), table.clone()),
                             );
-                            pick(ui, "New SQL query", SidebarAction::NewQuery(key.clone()));
-                            ui.separator();
                             pick(
                                 ui,
-                                "Add to query designer",
-                                SidebarAction::AddToQueryDesigner(key.clone(), table.clone()),
+                                if is_mongo_coll { "New Mongo query" } else { "New SQL query" },
+                                SidebarAction::NewQuery(key.clone()),
                             );
-                            pick(
-                                ui,
-                                "Design query (new tab)",
-                                SidebarAction::DesignTable(key.clone(), table.clone()),
-                            );
+                            if !is_mongo_coll {
+                                ui.separator();
+                                pick(
+                                    ui,
+                                    "Add to query designer",
+                                    SidebarAction::AddToQueryDesigner(key.clone(), table.clone()),
+                                );
+                                pick(
+                                    ui,
+                                    "Design query (new tab)",
+                                    SidebarAction::DesignTable(key.clone(), table.clone()),
+                                );
+                            }
                             ui.separator();
+                            if is_mongo_coll
+                            {
+                                let mut copy_names: Vec<String> = if state.selected_tables.contains(&entry) {
+                                    state
+                                        .selected_tables
+                                        .iter()
+                                        .filter(|(k, _)| k == key)
+                                        .map(|(_, n)| n.clone())
+                                        .collect()
+                                } else {
+                                    vec![table.name.clone()]
+                                };
+                                copy_names.sort();
+                                pick(
+                                    ui,
+                                    "Copy Collection(s)",
+                                    SidebarAction::CopyCollections(key.clone(), copy_names),
+                                );
+                                pick(
+                                    ui,
+                                    "Paste Collection(s)",
+                                    SidebarAction::PasteCollections(key.clone()),
+                                );
+                                ui.separator();
+                            }
                             if ui.button("Copy name").clicked() {
                                 ui.ctx().copy_text(name.clone());
                                 ui.close();
@@ -2597,6 +2754,9 @@ fn render_rows(
                         }
                         if searching {
                             if line.response.clicked() {
+                                if let Some(pos) = results.iter().position(|&i| i == index) {
+                                    state.selected = pos;
+                                }
                                 actions.extend(open_row(row, sessions, catalog));
                             }
                         } else if line.response.double_clicked() {
@@ -2661,6 +2821,11 @@ fn render_rows(
                             hit.as_ref().map_or(&[][..], |h| &h.marks),
                         );
                         if line.response.clicked() {
+                            if searching
+                                && let Some(pos) = results.iter().position(|&i| i == index)
+                            {
+                                state.selected = pos;
+                            }
                             actions.extend(open_row(row, sessions, catalog));
                         }
                     }

@@ -10,6 +10,10 @@ mod fonts;
 mod grid;
 mod inspector;
 mod markdown;
+mod mongo_copy_dialog;
+mod mongo_doc_dialog;
+mod mongo_query_builder;
+mod mongo_view;
 mod open_vsx;
 mod quick_open;
 mod query_designer_view;
@@ -25,6 +29,7 @@ mod theme;
 mod theme_store;
 mod vscode_theme;
 mod widgets;
+mod workspace;
 
 #[cfg(test)]
 mod ui_tests;
@@ -101,6 +106,12 @@ pub struct RustDbApp {
     pub toasts: Vec<(Instant, bool, String)>,
     pub quitting: bool,
     pub brand_icon: Option<egui::TextureHandle>,
+    pub mongo_vqb: mongo_query_builder::MongoQueryBuilderDialog,
+    pub mongo_copy_dlg: mongo_copy_dialog::MongoCopyDialog,
+    pub mongo_doc_dlg: mongo_doc_dialog::MongoDocDialog,
+    pub mongo_clipboard: Option<(SessionKey, Vec<String>)>,
+    pub last_workspace_save: Instant,
+    pub last_workspace_json: String,
 }
 
 impl RustDbApp {
@@ -174,11 +185,19 @@ impl RustDbApp {
             toasts,
             quitting: false,
             brand_icon: load_brand_texture(ctx),
+            mongo_vqb: Default::default(),
+            mongo_copy_dlg: Default::default(),
+            mongo_doc_dlg: Default::default(),
+            mongo_clipboard: None,
+            last_workspace_save: Instant::now(),
+            last_workspace_json: String::new(),
         };
-        // Local files open instantly; servers wait until they are asked for.
-        if let Some(first) = app.connections.first()
+        if let Some(snapshot) = workspace::load_workspace() {
+            app.restore_workspace(snapshot);
+        } else if let Some(first) = app.connections.first()
             && first.kind == DbKind::Sqlite
         {
+            // Local files open instantly; servers wait until they are asked for.
             let key = SessionKey {
                 conn_id: first.id.clone(),
                 database: String::new(),
@@ -214,12 +233,21 @@ impl RustDbApp {
             || self.confirm.is_some()
             || self.quick_open.is_some()
             || self.settings_modal.open
+            || self.mongo_vqb.open
+            || self.mongo_copy_dlg.open
+            || self.mongo_doc_dlg.open
     }
 }
 
 impl eframe::App for RustDbApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+    }
+}
+
+impl Drop for RustDbApp {
+    fn drop(&mut self) {
+        self.save_workspace();
     }
 }
 
@@ -244,10 +272,23 @@ fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 fn main() -> eframe::Result<()> {
+    let saved_ws = workspace::load_workspace();
+    let initial_size = saved_ws
+        .as_ref()
+        .and_then(|w| w.window_size)
+        .unwrap_or([1440.0, 900.0]);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size([initial_size[0].max(400.0), initial_size[1].max(300.0)])
         .with_min_inner_size([800.0, 500.0])
         .with_title("RustDB");
+    if let Some(ws) = &saved_ws {
+        if let Some(pos) = ws.window_pos {
+            viewport = viewport.with_position([pos[0], pos[1]]);
+        }
+        if ws.window_maximized {
+            viewport = viewport.with_maximized(true);
+        }
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

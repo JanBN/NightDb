@@ -9,6 +9,7 @@ use rustdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, QueryResult, SortDir, SortSpec, TableInfo,
     TableQuery,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::grid::{GridModel, GridState, Mark};
 use crate::theme::TabColor;
@@ -19,7 +20,7 @@ pub const PAGE_SIZE: u64 = 1000;
 pub const MAX_QUERY_ROWS: usize = 200_000;
 
 /// One connection to one database (empty name = the configured default).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub conn_id: String,
     pub database: String,
@@ -103,6 +104,13 @@ pub enum AppEvent {
     },
     /// Outcome of a background task, shown as a toast (`true` = error).
     Notice(bool, String),
+    /// Result of copying one or more MongoDB collections.
+    MongoCopied {
+        target: SessionKey,
+        report: Result<String, String>,
+    },
+    /// Result of updating a single MongoDB document via `replaceOne`.
+    MongoDocUpdated(Result<String, String>),
 }
 
 /// Action deferred until an offline connection/database finishes connecting.
@@ -111,6 +119,7 @@ pub enum PendingAction {
         table: TableInfo,
         view: TableView,
         focus_column: Option<String>,
+        new_tab: bool,
     },
     OpenRoutine(rustdb_core::model::RoutineInfo),
     NewQuery,
@@ -119,7 +128,7 @@ pub enum PendingAction {
     OpenErDiagram,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableView {
     Data,
     Form,
@@ -217,6 +226,8 @@ pub struct TableTab {
     pub detail: Option<Box<TableTab>>,
     /// More than `MAX_DETAIL_KEYS` master values are selected; the detail shows only the first.
     pub detail_capped: bool,
+    pub mongo_result: Option<QueryResult>,
+    pub mongo_view: crate::mongo_view::MongoViewState,
 }
 
 /// Most master values one detail filter takes (SQL Server allows 2100 parameters).
@@ -261,6 +272,8 @@ impl TableTab {
             detail_link: None,
             detail: None,
             detail_capped: false,
+            mongo_result: None,
+            mongo_view: Default::default(),
         }
     }
 
@@ -636,15 +649,18 @@ pub struct QueryTab {
     pub pinned: bool,
     pub color: TabColor,
     pub results: Vec<ResultSet>,
-    /// Selected result; `results.len()` shows the messages.
+    /// Selected result; `results.len()` shows Console (if non-empty) or Messages.
     pub active_result: usize,
     pub messages: Vec<(bool, String)>,
+    pub console_logs: Vec<String>,
+    pub console_pretty: bool,
     pub running: Option<Instant>,
     pub generation: u64,
     pub editor_height: f32,
     pub completion: crate::editor::Completion,
     /// Selected character range and cursor of the editor.
     pub selection: Option<(usize, usize)>,
+    pub mongo_view: crate::mongo_view::MongoViewState,
 }
 
 impl QueryTab {
@@ -660,16 +676,19 @@ impl QueryTab {
             results: Vec::new(),
             active_result: 0,
             messages: Vec::new(),
+            console_logs: Vec::new(),
+            console_pretty: true,
             running: None,
             generation: 0,
             editor_height: 220.0,
             completion: Default::default(),
             selection: None,
+            mongo_view: Default::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DesignerSubTab {
     #[default]
     Columns,

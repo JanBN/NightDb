@@ -1,0 +1,581 @@
+//! Workspace session persistence (%APPDATA%\RustDB\workspace.json):
+//! open databases, tabs, active tab, sidebar/panel layout, and window geometry.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use egui::vec2;
+use rustdb_core::er_diagram::ErDiagram;
+use rustdb_core::model::{SortSpec, TableInfo};
+use rustdb_core::query_designer::QueryDesignerState;
+use serde::{Deserialize, Serialize};
+
+use crate::RustDbApp;
+use crate::config;
+use crate::grid::GridLayoutSnapshot;
+use crate::mongo_view::MongoViewMode;
+use crate::state::{
+    DesignerSubTab, ErDiagramTab, QueryDesignerTab, QueryTab, SessionKey, TableTab, TableView,
+    WorkspaceTab,
+};
+use crate::theme::TabColor;
+
+const WORKSPACE_FILE: &str = "workspace.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSnapshot {
+    pub version: u32,
+    pub open_sessions: Vec<SessionKey>,
+    pub selected_db: Option<SessionKey>,
+    pub expanded_nodes: Vec<SessionKey>,
+    pub tabs: Vec<SavedTab>,
+    pub active_tab: Option<usize>,
+    pub query_count: u32,
+    pub show_sidebar: bool,
+    pub show_table_panel: bool,
+    pub show_sql_log: bool,
+    pub inspector_open: bool,
+    pub sidebar_split_ratio: f32,
+    pub sidebar_connections_open: bool,
+    pub sidebar_objects_open: bool,
+    pub window_size: Option<[f32; 2]>,
+    pub window_pos: Option<[f32; 2]>,
+    pub window_maximized: bool,
+}
+
+impl Default for WorkspaceSnapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            open_sessions: Vec::new(),
+            selected_db: None,
+            expanded_nodes: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            query_count: 0,
+            show_sidebar: true,
+            show_table_panel: true,
+            show_sql_log: false,
+            inspector_open: false,
+            sidebar_split_ratio: 0.42,
+            sidebar_connections_open: true,
+            sidebar_objects_open: true,
+            window_size: None,
+            window_pos: None,
+            window_maximized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SavedTab {
+    Table {
+        key: SessionKey,
+        table: TableInfo,
+        view: TableView,
+        pinned: bool,
+        color: TabColor,
+        #[serde(default)]
+        filters: HashMap<String, String>,
+        #[serde(default)]
+        search: String,
+        #[serde(default)]
+        panel_filters: Vec<String>,
+        #[serde(default)]
+        sorts: Vec<SortSpec>,
+        #[serde(default)]
+        grid_layout: Option<GridLayoutSnapshot>,
+        #[serde(default)]
+        mongo_mode: Option<String>,
+        #[serde(default)]
+        mongo_page_size: Option<usize>,
+    },
+    Query {
+        key: SessionKey,
+        title: String,
+        sql: String,
+        #[serde(default)]
+        file: Option<PathBuf>,
+        pinned: bool,
+        color: TabColor,
+        editor_height: f32,
+        #[serde(default)]
+        selection: Option<(usize, usize)>,
+        #[serde(default = "default_true")]
+        console_pretty: bool,
+        #[serde(default)]
+        mongo_mode: Option<String>,
+        #[serde(default)]
+        mongo_page_size: Option<usize>,
+    },
+    QueryDesigner {
+        key: SessionKey,
+        title: String,
+        pinned: bool,
+        color: TabColor,
+        designer: QueryDesignerState,
+        sub_tab: DesignerSubTab,
+        #[serde(default)]
+        column_filter: String,
+        canvas_pan: [f32; 2],
+        zoom: f32,
+        split_ratio: f32,
+    },
+    ErDiagram {
+        key: SessionKey,
+        title: String,
+        pinned: bool,
+        color: TabColor,
+        diagram: ErDiagram,
+        canvas_pan: [f32; 2],
+        zoom: f32,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn load_workspace() -> Option<WorkspaceSnapshot> {
+    config::read(WORKSPACE_FILE)
+}
+
+pub fn save_workspace_snapshot(snapshot: &WorkspaceSnapshot) {
+    if let Ok(json) = serde_json::to_string_pretty(snapshot) {
+        let _ = config::write(WORKSPACE_FILE, &json);
+    }
+}
+
+impl RustDbApp {
+    pub fn capture_workspace(&self) -> WorkspaceSnapshot {
+        let (window_size, window_pos, window_maximized) = self.ctx.input(|i| {
+            let vp = i.viewport();
+            let size = vp
+                .inner_rect
+                .map(|r| [r.width().max(400.0), r.height().max(300.0)]);
+            let pos = vp.outer_rect.map(|r| [r.min.x, r.min.y]);
+            let maximized = vp.maximized.unwrap_or(false);
+            (size, pos, maximized)
+        });
+
+        let mut open_sessions: Vec<SessionKey> = self.sessions.keys().cloned().collect();
+        open_sessions.sort_by(|a, b| (&a.conn_id, &a.database).cmp(&(&b.conn_id, &b.database)));
+
+        let mut expanded_nodes = self.sidebar.expanded_keys();
+        expanded_nodes.sort_by(|a, b| (&a.conn_id, &a.database).cmp(&(&b.conn_id, &b.database)));
+
+        let tabs: Vec<SavedTab> = self
+            .tabs
+            .iter()
+            .map(|tab| match tab {
+                WorkspaceTab::Table(t) => SavedTab::Table {
+                    key: t.target.key.clone(),
+                    table: t.table.clone(),
+                    view: t.view,
+                    pinned: t.pinned,
+                    color: t.color,
+                    filters: t.filters.clone(),
+                    search: t.search.clone(),
+                    panel_filters: t.panel_filters.clone(),
+                    sorts: t.sorts.clone(),
+                    grid_layout: Some(t.grid.snapshot_layout()),
+                    mongo_mode: Some(t.mongo_view.mode.as_pref().to_string()),
+                    mongo_page_size: Some(t.mongo_view.page_size),
+                },
+                WorkspaceTab::Query(q) => SavedTab::Query {
+                    key: q.target.key.clone(),
+                    title: q.title.clone(),
+                    sql: q.sql.clone(),
+                    file: q.file.clone(),
+                    pinned: q.pinned,
+                    color: q.color,
+                    editor_height: q.editor_height,
+                    selection: q.selection,
+                    console_pretty: q.console_pretty,
+                    mongo_mode: Some(q.mongo_view.mode.as_pref().to_string()),
+                    mongo_page_size: Some(q.mongo_view.page_size),
+                },
+                WorkspaceTab::QueryDesigner(d) => SavedTab::QueryDesigner {
+                    key: d.target.key.clone(),
+                    title: d.title.clone(),
+                    pinned: d.pinned,
+                    color: d.color,
+                    designer: d.designer.clone(),
+                    sub_tab: d.sub_tab,
+                    column_filter: d.column_filter.clone(),
+                    canvas_pan: [d.canvas_pan.x, d.canvas_pan.y],
+                    zoom: d.zoom,
+                    split_ratio: d.split_ratio,
+                },
+                WorkspaceTab::ErDiagram(e) => SavedTab::ErDiagram {
+                    key: e.target.key.clone(),
+                    title: e.title.clone(),
+                    pinned: e.pinned,
+                    color: e.color,
+                    diagram: e.diagram.clone(),
+                    canvas_pan: [e.canvas_pan.x, e.canvas_pan.y],
+                    zoom: e.zoom,
+                },
+            })
+            .collect();
+
+        let active_tab = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id() == id));
+
+        WorkspaceSnapshot {
+            version: 1,
+            open_sessions,
+            selected_db: self.sidebar.selected_source.clone(),
+            expanded_nodes,
+            tabs,
+            active_tab,
+            query_count: self.query_count,
+            show_sidebar: self.show_sidebar,
+            show_table_panel: self.show_table_panel,
+            show_sql_log: self.show_sql_log,
+            inspector_open: self.inspector.open,
+            sidebar_split_ratio: self.sidebar.split_ratio(),
+            sidebar_connections_open: self.sidebar.connections_open,
+            sidebar_objects_open: self.sidebar.objects_open,
+            window_size,
+            window_pos,
+            window_maximized,
+        }
+    }
+
+    pub fn save_workspace(&self) {
+        let snapshot = self.capture_workspace();
+        save_workspace_snapshot(&snapshot);
+    }
+
+    pub fn save_workspace_if_changed(&mut self) {
+        let snapshot = self.capture_workspace();
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot)
+            && json != self.last_workspace_json
+        {
+            if config::write(WORKSPACE_FILE, &json).is_ok() {
+                self.last_workspace_json = json;
+            }
+        }
+    }
+
+    pub fn restore_workspace(&mut self, snapshot: WorkspaceSnapshot) {
+        self.show_sidebar = snapshot.show_sidebar;
+        self.show_table_panel = snapshot.show_table_panel;
+        self.show_sql_log = snapshot.show_sql_log;
+        self.inspector.open = snapshot.inspector_open;
+        self.sidebar.connections_open = snapshot.sidebar_connections_open;
+        self.sidebar.objects_open = snapshot.sidebar_objects_open;
+        self.sidebar.set_split_ratio(snapshot.sidebar_split_ratio);
+        self.query_count = snapshot.query_count;
+
+        let mut needed_sessions: Vec<SessionKey> = Vec::new();
+        let mut seen: HashSet<SessionKey> = HashSet::new();
+        let mut push_key = |key: &SessionKey| {
+            if self.config(&key.conn_id).is_some() && seen.insert(key.clone()) {
+                needed_sessions.push(key.clone());
+            }
+        };
+
+        for key in &snapshot.open_sessions {
+            push_key(key);
+        }
+        if let Some(sel) = &snapshot.selected_db {
+            push_key(sel);
+        }
+        for tab in &snapshot.tabs {
+            let key = match tab {
+                SavedTab::Table { key, .. }
+                | SavedTab::Query { key, .. }
+                | SavedTab::QueryDesigner { key, .. }
+                | SavedTab::ErDiagram { key, .. } => key,
+            };
+            push_key(key);
+        }
+
+        // Connect base connections (empty database) before specific databases so
+        // drivers like Mongo can reuse the base client.
+        needed_sessions.sort_by_key(|k| !k.database.is_empty());
+        for key in needed_sessions {
+            if !self.sessions.contains_key(&key) {
+                self.connect(key);
+            }
+        }
+
+        let valid_expanded: Vec<SessionKey> = snapshot
+            .expanded_nodes
+            .into_iter()
+            .filter(|k| self.config(&k.conn_id).is_some())
+            .collect();
+        self.sidebar.set_expanded_keys(valid_expanded);
+        self.sidebar.selected_source = snapshot
+            .selected_db
+            .filter(|k| self.config(&k.conn_id).is_some());
+
+        let mut restored_ids: Vec<Option<u64>> = Vec::with_capacity(snapshot.tabs.len());
+        for saved in snapshot.tabs {
+            let id = match saved {
+                SavedTab::Table {
+                    key,
+                    table,
+                    view,
+                    pinned,
+                    color,
+                    filters,
+                    search,
+                    panel_filters,
+                    sorts,
+                    grid_layout,
+                    mongo_mode,
+                    mongo_page_size,
+                } => {
+                    let Some(target) = self.target(&key) else {
+                        restored_ids.push(None);
+                        continue;
+                    };
+                    let id = self.next_id();
+                    let mut tab = TableTab::new(id, target, table);
+                    tab.view = view;
+                    tab.pinned = pinned;
+                    tab.color = color;
+                    tab.filters = filters;
+                    tab.search = search;
+                    tab.panel_filters = panel_filters;
+                    tab.sorts = sorts;
+                    if let Some(layout) = grid_layout {
+                        tab.grid.restore_layout(layout);
+                    }
+                    if let Some(mode) = mongo_mode {
+                        tab.mongo_view.mode = MongoViewMode::from_pref(&mode);
+                    }
+                    if let Some(ps) = mongo_page_size {
+                        tab.mongo_view.page_size = match ps {
+                            100 => 100,
+                            500 => 500,
+                            _ => 50,
+                        };
+                    }
+                    self.tabs.push(WorkspaceTab::Table(Box::new(tab)));
+                    self.reload(id, false);
+                    Some(id)
+                }
+                SavedTab::Query {
+                    key,
+                    title,
+                    sql,
+                    file,
+                    pinned,
+                    color,
+                    editor_height,
+                    selection,
+                    console_pretty,
+                    mongo_mode,
+                    mongo_page_size,
+                } => {
+                    let Some(target) = self.target(&key) else {
+                        restored_ids.push(None);
+                        continue;
+                    };
+                    let id = self.next_id();
+                    let mut tab = QueryTab::new(id, target, title, sql);
+                    tab.file = file;
+                    tab.pinned = pinned;
+                    tab.color = color;
+                    tab.editor_height = editor_height.clamp(80.0, 900.0);
+                    tab.selection = selection;
+                    tab.console_pretty = console_pretty;
+                    if let Some(mode) = mongo_mode {
+                        tab.mongo_view.mode = MongoViewMode::from_pref(&mode);
+                    }
+                    if let Some(ps) = mongo_page_size {
+                        tab.mongo_view.page_size = match ps {
+                            100 => 100,
+                            500 => 500,
+                            _ => 50,
+                        };
+                    }
+                    self.tabs.push(WorkspaceTab::Query(Box::new(tab)));
+                    Some(id)
+                }
+                SavedTab::QueryDesigner {
+                    key,
+                    title,
+                    pinned,
+                    color,
+                    designer,
+                    sub_tab,
+                    column_filter,
+                    canvas_pan,
+                    zoom,
+                    split_ratio,
+                } => {
+                    let Some(target) = self.target(&key) else {
+                        restored_ids.push(None);
+                        continue;
+                    };
+                    let id = self.next_id();
+                    let mut tab = QueryDesignerTab::new(id, target, title);
+                    tab.pinned = pinned;
+                    tab.color = color;
+                    tab.designer = designer;
+                    tab.sub_tab = sub_tab;
+                    tab.column_filter = column_filter;
+                    tab.canvas_pan = vec2(canvas_pan[0], canvas_pan[1]);
+                    tab.zoom = zoom.clamp(0.25, 3.0);
+                    tab.split_ratio = split_ratio.clamp(0.15, 0.85);
+                    self.tabs
+                        .push(WorkspaceTab::QueryDesigner(Box::new(tab)));
+                    Some(id)
+                }
+                SavedTab::ErDiagram {
+                    key,
+                    title,
+                    pinned,
+                    color,
+                    diagram,
+                    canvas_pan,
+                    zoom,
+                } => {
+                    let Some(target) = self.target(&key) else {
+                        restored_ids.push(None);
+                        continue;
+                    };
+                    let id = self.next_id();
+                    let tab = ErDiagramTab {
+                        id,
+                        target,
+                        title,
+                        pinned,
+                        color,
+                        diagram,
+                        canvas_pan: vec2(canvas_pan[0], canvas_pan[1]),
+                        zoom: zoom.clamp(0.2, 3.0),
+                        fit_pending: false,
+                    };
+                    self.tabs.push(WorkspaceTab::ErDiagram(Box::new(tab)));
+                    Some(id)
+                }
+            };
+            restored_ids.push(id);
+        }
+
+        self.active_tab = snapshot
+            .active_tab
+            .and_then(|idx| restored_ids.get(idx).copied().flatten())
+            .or_else(|| self.tabs.last().map(|t| t.id()));
+        if self.active_tab.is_some() {
+            self.tab_manager.scroll_to_active_tab = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustdb_core::model::{SortDir, TableInfo};
+
+    #[test]
+    fn workspace_snapshot_roundtrip() {
+        let key = SessionKey {
+            conn_id: "c1".to_string(),
+            database: "appdb".to_string(),
+        };
+        let mut filters = HashMap::new();
+        filters.insert("status".to_string(), "=active".to_string());
+        let snap = WorkspaceSnapshot {
+            version: 1,
+            open_sessions: vec![key.clone()],
+            selected_db: Some(key.clone()),
+            expanded_nodes: vec![key.clone()],
+            tabs: vec![
+                SavedTab::Table {
+                    key: key.clone(),
+                    table: TableInfo {
+                        name: "users".to_string(),
+                        ..Default::default()
+                    },
+                    view: TableView::Data,
+                    pinned: true,
+                    color: TabColor::Blue,
+                    filters,
+                    search: "alice".to_string(),
+                    panel_filters: vec!["status".to_string()],
+                    sorts: vec![SortSpec {
+                        column: "id".to_string(),
+                        dir: SortDir::Desc,
+                    }],
+                    grid_layout: Some(GridLayoutSnapshot {
+                        signature: vec!["id".to_string(), "status".to_string()],
+                        order: vec![1, 0],
+                        hidden: vec![false, false],
+                        widths: vec![80.0, 140.0],
+                        pinned: vec![0],
+                    }),
+                    mongo_mode: None,
+                    mongo_page_size: None,
+                },
+                SavedTab::Query {
+                    key: key.clone(),
+                    title: "My Query".to_string(),
+                    sql: "SELECT * FROM users;".to_string(),
+                    file: None,
+                    pinned: false,
+                    color: TabColor::Green,
+                    editor_height: 240.0,
+                    selection: Some((7, 12)),
+                    console_pretty: true,
+                    mongo_mode: None,
+                    mongo_page_size: None,
+                },
+                SavedTab::QueryDesigner {
+                    key: key.clone(),
+                    title: "Design #1".to_string(),
+                    pinned: false,
+                    color: TabColor::None,
+                    designer: QueryDesignerState::default(),
+                    sub_tab: DesignerSubTab::Sql,
+                    column_filter: "email".to_string(),
+                    canvas_pan: [12.5, -4.0],
+                    zoom: 1.25,
+                    split_ratio: 0.6,
+                },
+                SavedTab::ErDiagram {
+                    key,
+                    title: "ER: appdb".to_string(),
+                    pinned: false,
+                    color: TabColor::Amber,
+                    diagram: ErDiagram::default(),
+                    canvas_pan: [-20.0, 30.0],
+                    zoom: 0.9,
+                },
+            ],
+            active_tab: Some(1),
+            query_count: 3,
+            show_sidebar: true,
+            show_table_panel: false,
+            show_sql_log: true,
+            inspector_open: true,
+            sidebar_split_ratio: 0.5,
+            sidebar_connections_open: true,
+            sidebar_objects_open: false,
+            window_size: Some([1280.0, 800.0]),
+            window_pos: Some([100.0, 50.0]),
+            window_maximized: false,
+        };
+
+        let json = serde_json::to_string_pretty(&snap).expect("serialize");
+        let parsed: WorkspaceSnapshot = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(parsed.open_sessions.len(), 1);
+        assert_eq!(parsed.selected_db, snap.selected_db);
+        assert_eq!(parsed.tabs.len(), 4);
+        assert_eq!(parsed.active_tab, Some(1));
+        assert_eq!(parsed.window_size, Some([1280.0, 800.0]));
+        assert_eq!(parsed.window_pos, Some([100.0, 50.0]));
+        assert!(!parsed.show_table_panel);
+        assert!(parsed.show_sql_log);
+        assert!(parsed.inspector_open);
+    }
+}

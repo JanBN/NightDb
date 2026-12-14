@@ -902,7 +902,7 @@ impl TabManager {
                 ui.allocate_exact_size(vec2(add_btn_w, tab_h), Sense::click());
             let add_resp = add_resp
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("New SQL Query or Connection");
+                .on_hover_text("New Query or Connection");
             ui.painter().rect_filled(
                 add_rect,
                 bar_radius,
@@ -928,7 +928,7 @@ impl TabManager {
 
             egui::Popup::menu(&add_resp).show(|ui| {
                 ui.set_min_width(180.0);
-                if ui.button("New SQL Query").clicked() {
+                if ui.button("New Query").clicked() {
                     action = Some(TabAction::NewQuery);
                     ui.close();
                 }
@@ -1324,18 +1324,37 @@ fn render_single_tab(
     };
     let can_move_left = idx > group_start;
     let can_move_right = idx + 1 < group_end;
-    let select_sql = match tab {
-        WorkspaceTab::Table(t) => {
-            let name = quote_table(t.target.kind, t.table.schema.as_deref(), &t.table.name);
-            Some(match t.target.kind {
-                DbKind::Mssql => format!("SELECT TOP 100 * FROM {name};"),
-                _ => format!("SELECT * FROM {name} LIMIT 100;"),
-            })
-        }
+    let copy_query: Option<(&'static str, String)> = match tab {
+        WorkspaceTab::Table(t) => Some(match t.target.kind {
+            DbKind::Mongo => {
+                let n = &t.table.name;
+                let is_ident = !n.is_empty()
+                    && !n.as_bytes()[0].is_ascii_digit()
+                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let q = if is_ident {
+                    format!("db.{n}.find({{}}).limit(100)")
+                } else {
+                    format!("db.getCollection({n:?}).find({{}}).limit(100)")
+                };
+                ("Copy Find Query", q)
+            }
+            DbKind::Mssql => {
+                let name = quote_table(t.target.kind, t.table.schema.as_deref(), &t.table.name);
+                ("Copy SELECT SQL", format!("SELECT TOP 100 * FROM {name};"))
+            }
+            _ => {
+                let name = quote_table(t.target.kind, t.table.schema.as_deref(), &t.table.name);
+                ("Copy SELECT SQL", format!("SELECT * FROM {name} LIMIT 100;"))
+            }
+        }),
         WorkspaceTab::Query(_) | WorkspaceTab::ErDiagram(_) => None,
         WorkspaceTab::QueryDesigner(d) => {
             let sql = d.generated_sql();
-            if sql.is_empty() { None } else { Some(sql) }
+            if sql.is_empty() {
+                None
+            } else {
+                Some(("Copy SELECT SQL", sql))
+            }
         }
     };
 
@@ -1433,8 +1452,8 @@ fn render_single_tab(
             *action = Some(TabAction::CopyTitle(name.clone()));
             ui.close();
         }
-        if let Some(sql) = select_sql
-            && ui.button("Copy SELECT SQL").clicked()
+        if let Some((label, sql)) = copy_query
+            && ui.button(label).clicked()
         {
             *action = Some(TabAction::CopySelectSql(sql));
             ui.close();
@@ -1473,11 +1492,14 @@ fn render_single_tab(
                     );
                 }
             } else {
-                ui.label(
-                    egui::RichText::new("SQL Query tab")
-                        .small()
-                        .color(p.text_dim),
-                );
+                let subtitle = match tab {
+                    WorkspaceTab::Query(q) if q.target.kind == DbKind::Mongo => "MongoDB Query tab",
+                    WorkspaceTab::Query(_) => "SQL Query tab",
+                    WorkspaceTab::QueryDesigner(_) => "Query Designer tab",
+                    WorkspaceTab::ErDiagram(_) => "ER Diagram tab",
+                    WorkspaceTab::Table(_) => unreachable!(),
+                };
+                ui.label(egui::RichText::new(subtitle).small().color(p.text_dim));
             }
         });
     }

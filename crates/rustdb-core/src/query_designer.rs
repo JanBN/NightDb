@@ -771,6 +771,7 @@ fn compile_filter_expr_inline(
             format!("CAST({expr_sql} AS NVARCHAR(4000))")
         }
         DbKind::Mssql => format!("CAST({expr_sql} AS NVARCHAR(MAX))"),
+        DbKind::Mongo => expr_sql.to_string(),
     };
     let like_op = match kind {
         DbKind::Postgres => "ILIKE",
@@ -820,7 +821,7 @@ fn compile_filter_expr_inline(
                         "0"
                     }
                 }
-                DbKind::Postgres | DbKind::Mysql => {
+                DbKind::Postgres | DbKind::Mysql | DbKind::Mongo => {
                     if *b {
                         "TRUE"
                     } else {

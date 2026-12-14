@@ -1,3 +1,4 @@
+pub mod mongo;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
@@ -23,5 +24,6 @@ pub(crate) fn create_direct_driver(config: &ConnectionConfig) -> DbResult<Arc<dy
         DbKind::Postgres => Arc::new(postgres::PostgresDriver::from_config(config)?),
         DbKind::Mysql => Arc::new(mysql::MysqlDriver::from_config(config)),
         DbKind::Mssql => Arc::new(mssql::MssqlDriver::from_config(config)),
+        DbKind::Mongo => Arc::new(mongo::MongoDriver::from_config(config)?),
     })
 }

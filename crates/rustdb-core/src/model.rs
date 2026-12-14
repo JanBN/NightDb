@@ -7,6 +7,7 @@ pub enum DbKind {
     Postgres,
     Mysql,
     Mssql,
+    Mongo,
 }
 
 impl DbKind {
@@ -16,6 +17,7 @@ impl DbKind {
             DbKind::Postgres => "PostgreSQL",
             DbKind::Mysql => "MySQL / MariaDB",
             DbKind::Mssql => "Microsoft SQL Server",
+            DbKind::Mongo => "MongoDB",
         }
     }
 
@@ -25,6 +27,7 @@ impl DbKind {
             DbKind::Postgres => "PG",
             DbKind::Mysql => "MySQL",
             DbKind::Mssql => "MSSQL",
+            DbKind::Mongo => "Mongo",
         }
     }
 
@@ -34,6 +37,7 @@ impl DbKind {
             DbKind::Postgres => 5432,
             DbKind::Mysql => 3306,
             DbKind::Mssql => 1433,
+            DbKind::Mongo => 27017,
         }
     }
 }
@@ -122,8 +126,14 @@ impl ConnectionConfig {
     pub fn summary(&self) -> String {
         let base = match self.kind {
             DbKind::Sqlite => return self.file_path.clone(),
-            // No user name means Windows authentication.
-            DbKind::Mssql if self.username.is_empty() => format!("{}:{}", self.host, self.port),
+            // No user name means Windows authentication (MSSQL) or unauthenticated (Mongo).
+            DbKind::Mssql | DbKind::Mongo if self.username.is_empty() => {
+                if self.port == 0 {
+                    self.host.clone()
+                } else {
+                    format!("{}:{}", self.host, self.port)
+                }
+            }
             _ => format!("{}@{}:{}", self.username, self.host, self.port),
         };
         if self.ssh.enabled && !self.ssh.host.is_empty() {
@@ -137,12 +147,35 @@ impl ConnectionConfig {
     pub fn connection_uri(&self) -> String {
         match self.kind {
             DbKind::Sqlite => format!("sqlite://{}", self.file_path),
+            DbKind::Mongo => {
+                let auth = if self.username.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}@", self.username)
+                };
+                let db = if self.database.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", self.database)
+                };
+                if self.ssl && self.port == 0 {
+                    format!("mongodb+srv://{auth}{}{db}", self.host)
+                } else {
+                    let port = if self.port == 0 {
+                        self.kind.default_port()
+                    } else {
+                        self.port
+                    };
+                    let qs = if self.ssl { "?ssl=true" } else { "" };
+                    format!("mongodb://{auth}{}:{port}{db}{qs}", self.host)
+                }
+            }
             DbKind::Postgres | DbKind::Mysql | DbKind::Mssql => {
                 let scheme = match self.kind {
                     DbKind::Postgres => "postgres",
                     DbKind::Mysql => "mysql",
                     DbKind::Mssql => "mssql",
-                    DbKind::Sqlite => unreachable!(),
+                    DbKind::Sqlite | DbKind::Mongo => unreachable!(),
                 };
                 let port = if self.port == 0 {
                     self.kind.default_port()
@@ -164,17 +197,20 @@ impl ConnectionConfig {
         }
     }
 
-    /// Parse a standard database URI (`postgres://`, `mysql://`, `mssql://`, `sqlite://`).
+    /// Parse a standard database URI (`postgres://`, `mysql://`, `mssql://`, `sqlite://`, `mongodb://`, `mongodb+srv://`).
     pub fn from_uri(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let (scheme, rest) = trimmed
             .split_once("://")
-            .ok_or_else(|| "URI must start with scheme:// (e.g. postgres://, mysql://, sqlite://)".to_string())?;
-        let kind = match scheme.to_ascii_lowercase().as_str() {
+            .ok_or_else(|| "URI must start with scheme:// (e.g. postgres://, mysql://, sqlite://, mongodb://)".to_string())?;
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let is_srv = scheme_lower == "mongodb+srv";
+        let kind = match scheme_lower.as_str() {
             "postgres" | "postgresql" => DbKind::Postgres,
             "mysql" | "mariadb" => DbKind::Mysql,
             "mssql" | "sqlserver" => DbKind::Mssql,
             "sqlite" | "sqlite3" | "file" => DbKind::Sqlite,
+            "mongodb" | "mongodb+srv" => DbKind::Mongo,
             other => return Err(format!("Unsupported URI scheme: {other}")),
         };
         if kind == DbKind::Sqlite {
@@ -203,31 +239,34 @@ impl ConnectionConfig {
             },
             None => (String::new(), String::new()),
         };
+        let default_port = if is_srv { 0 } else { kind.default_port() };
         let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
             // IPv6 [::1]:5432
             if let Some((h, p)) = bracketed.split_once("]:") {
                 let port = p.parse::<u16>().map_err(|_| "Invalid port in URI".to_string())?;
                 (h.to_string(), port)
             } else {
-                (bracketed.trim_end_matches(']').to_string(), kind.default_port())
+                (bracketed.trim_end_matches(']').to_string(), default_port)
             }
         } else if let Some((h, p)) = host_port.rsplit_once(':') {
             let port = p.parse::<u16>().map_err(|_| "Invalid port in URI".to_string())?;
             (h.to_string(), port)
         } else {
-            (host_port.to_string(), kind.default_port())
+            (host_port.to_string(), default_port)
         };
         if host.is_empty() {
             return Err("Host is missing in URI".to_string());
         }
-        let ssl = query.split('&').any(|kv| {
-            let kv = kv.to_ascii_lowercase();
-            kv == "ssl=true"
-                || kv == "sslmode=require"
-                || kv == "sslmode=verify-full"
-                || kv == "sslmode=verify-ca"
-                || kv == "encrypt=true"
-        });
+        let ssl = is_srv
+            || query.split('&').any(|kv| {
+                let kv = kv.to_ascii_lowercase();
+                kv == "ssl=true"
+                    || kv == "tls=true"
+                    || kv == "sslmode=require"
+                    || kv == "sslmode=verify-full"
+                    || kv == "sslmode=verify-ca"
+                    || kv == "encrypt=true"
+            });
         let database = db_part.to_string();
         let name = if database.is_empty() {
             host.clone()
@@ -530,7 +569,7 @@ impl fmt::Display for CellValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortDir {
     Asc,
     Desc,
@@ -545,7 +584,7 @@ impl SortDir {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortSpec {
     pub column: String,
     pub dir: SortDir,
@@ -568,7 +607,7 @@ pub struct TableQuery {
     pub offset: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<CellValue>>,
@@ -577,6 +616,10 @@ pub struct QueryResult {
     pub executed_sql: Option<String>,
     /// More rows existed than the caller asked for.
     pub truncated: bool,
+    #[serde(default)]
+    pub console_logs: Vec<String>,
+    #[serde(skip)]
+    pub mongo: Option<crate::mongo::MongoResult>,
 }
 
 #[cfg(test)]
@@ -598,6 +641,24 @@ mod tests {
         let sq = ConnectionConfig::from_uri("sqlite:///C:/data/test.db").unwrap();
         assert_eq!(sq.kind, DbKind::Sqlite);
         assert_eq!(sq.file_path, "C:/data/test.db");
+
+        let mg = ConnectionConfig::from_uri("mongodb://localhost/mydb").unwrap();
+        assert_eq!(mg.kind, DbKind::Mongo);
+        assert_eq!(mg.host, "localhost");
+        assert_eq!(mg.port, 27017);
+        assert_eq!(mg.database, "mydb");
+        assert!(!mg.ssl);
+        assert_eq!(mg.connection_uri(), "mongodb://localhost:27017/mydb");
+
+        let srv = ConnectionConfig::from_uri("mongodb+srv://alice:pw@cluster0.example.net/app?retryWrites=true").unwrap();
+        assert_eq!(srv.kind, DbKind::Mongo);
+        assert_eq!(srv.username, "alice");
+        assert_eq!(srv.password, "pw");
+        assert_eq!(srv.host, "cluster0.example.net");
+        assert_eq!(srv.port, 0);
+        assert_eq!(srv.database, "app");
+        assert!(srv.ssl);
+        assert_eq!(srv.connection_uri(), "mongodb+srv://alice@cluster0.example.net/app");
     }
 
     #[test]

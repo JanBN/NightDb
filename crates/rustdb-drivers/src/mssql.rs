@@ -725,6 +725,8 @@ impl MssqlDriver {
                     affected_rows,
                     elapsed_ms,
                     executed_sql: Some(batch.to_string()),
+                    console_logs: Vec::new(),
+                    mongo: None,
                 };
                 let none = sets.is_empty();
                 results.extend(sets.into_iter().map(|s| result(s, None)));

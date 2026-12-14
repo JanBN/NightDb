@@ -1,8 +1,10 @@
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use crate::changes::sql_literal;
 use crate::driver::{quote_ident, quote_table};
 use crate::model::{CellValue, ColumnInfo, DbKind};
+use crate::mongo::MongoValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -25,6 +27,15 @@ impl ExportFormat {
         ExportFormat::Yaml,
         ExportFormat::SqlInsert,
         ExportFormat::SqlUpdate,
+        ExportFormat::Markdown,
+    ];
+
+    pub const ALL_MONGO: [ExportFormat; 6] = [
+        ExportFormat::Csv,
+        ExportFormat::Tsv,
+        ExportFormat::Json,
+        ExportFormat::JsonLines,
+        ExportFormat::Yaml,
         ExportFormat::Markdown,
     ];
 
@@ -282,6 +293,235 @@ pub fn export_updates<'a>(
     }
 
     out
+}
+
+/// Export MongoDB documents directly from [`MongoValue`] so nested objects/arrays
+/// keep their full structure in JSON/JSONL/YAML and aren't truncated in CSV/TSV/Markdown.
+///
+/// When `visible_columns` is `Some`, only those top-level keys are exported.
+pub fn export_mongo<'a>(
+    format: ExportFormat,
+    collection: &str,
+    docs: impl IntoIterator<Item = &'a MongoValue>,
+    visible_columns: Option<&[String]>,
+) -> String {
+    let docs: Vec<&'a MongoValue> = docs.into_iter().collect();
+    let visible_set: Option<HashSet<&str>> =
+        visible_columns.map(|cols| cols.iter().map(String::as_str).collect());
+
+    let doc_to_json = |doc: &MongoValue| -> serde_json::Value {
+        match (doc, visible_set.as_ref()) {
+            (MongoValue::Document(fields), Some(keep)) => {
+                let mut map = serde_json::Map::new();
+                for (k, v) in fields {
+                    if keep.contains(k.as_str()) {
+                        map.insert(k.clone(), v.to_json_value());
+                    }
+                }
+                serde_json::Value::Object(map)
+            }
+            _ => doc.to_json_value(),
+        }
+    };
+
+    match format {
+        ExportFormat::Json => {
+            let values: Vec<serde_json::Value> = docs.iter().map(|d| doc_to_json(d)).collect();
+            serde_json::to_string_pretty(&values).unwrap_or_else(|_| "[]".to_string())
+        }
+        ExportFormat::JsonLines => {
+            let mut out = String::new();
+            for doc in &docs {
+                let val = doc_to_json(doc);
+                let line = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                out.push_str(&line);
+                out.push('\n');
+            }
+            out
+        }
+        ExportFormat::Yaml => {
+            let mut out = String::new();
+            for doc in &docs {
+                let val = doc_to_json(doc);
+                write_yaml_top_item(&mut out, &val);
+            }
+            out
+        }
+        ExportFormat::Csv
+        | ExportFormat::Tsv
+        | ExportFormat::Markdown
+        | ExportFormat::SqlInsert
+        | ExportFormat::SqlUpdate => {
+            let col_names: Vec<String> = if let Some(cols) = visible_columns {
+                cols.to_vec()
+            } else {
+                let mut set = BTreeSet::new();
+                for doc in &docs {
+                    if let MongoValue::Document(fields) = doc {
+                        for (k, _) in fields {
+                            set.insert(k.clone());
+                        }
+                    }
+                }
+                let mut ordered = Vec::with_capacity(set.len());
+                if set.remove("_id") {
+                    ordered.push("_id".to_string());
+                }
+                ordered.extend(set);
+                ordered
+            };
+
+            let columns: Vec<ColumnInfo> = col_names
+                .iter()
+                .map(|name| {
+                    let mut col = ColumnInfo::named(name, "Mixed");
+                    col.is_primary_key = name == "_id";
+                    col
+                })
+                .collect();
+            let col_indices: Vec<usize> = (0..columns.len()).collect();
+            let rows: Vec<Vec<CellValue>> = docs
+                .iter()
+                .map(|doc| match doc {
+                    MongoValue::Document(fields) => col_names
+                        .iter()
+                        .map(|name| {
+                            fields
+                                .iter()
+                                .find(|(k, _)| k == name)
+                                .map(|(_, v)| mongo_value_to_export_cell(v))
+                                .unwrap_or(CellValue::Null)
+                        })
+                        .collect(),
+                    other => vec![mongo_value_to_export_cell(other)],
+                })
+                .collect();
+
+            let table = if collection.is_empty() {
+                "collection"
+            } else {
+                collection
+            };
+            export(
+                format,
+                DbKind::Mongo,
+                table,
+                &columns,
+                &col_indices,
+                rows.iter().map(Vec::as_slice),
+            )
+        }
+    }
+}
+
+fn mongo_value_to_export_cell(v: &MongoValue) -> CellValue {
+    match v {
+        MongoValue::Null | MongoValue::Undefined => CellValue::Null,
+        MongoValue::Boolean(b) => CellValue::Bool(*b),
+        MongoValue::Int32(i) => CellValue::Int(*i as i64),
+        MongoValue::Int64(i) => CellValue::Int(*i),
+        MongoValue::Double(f) => CellValue::Float(*f),
+        MongoValue::Decimal128(s)
+        | MongoValue::String(s)
+        | MongoValue::ObjectId(s)
+        | MongoValue::DateTime(s) => CellValue::Text(s.clone()),
+        MongoValue::Binary { subtype, base64 } => {
+            CellValue::Text(format!("Binary(0x{subtype:02x}, {base64})"))
+        }
+        MongoValue::Regex { pattern, options } => CellValue::Text(format!("/{pattern}/{options}")),
+        MongoValue::Array(_) | MongoValue::Document(_) => CellValue::Text(
+            serde_json::to_string(&v.to_json_value()).unwrap_or_else(|_| v.inline_summary(200)),
+        ),
+    }
+}
+
+fn write_yaml_top_item(out: &mut String, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("- {}\n");
+                return;
+            }
+            for (idx, (k, v)) in map.iter().enumerate() {
+                let prefix = if idx == 0 { "- " } else { "  " };
+                let _ = write!(out, "{prefix}{}:", yaml_key(k));
+                write_yaml_field_value(out, v, 4);
+            }
+        }
+        _ => {
+            out.push_str("- ");
+            write_yaml_inline_or_block(out, val, 2);
+        }
+    }
+}
+
+fn write_yaml_field_value(out: &mut String, val: &serde_json::Value, indent: usize) {
+    match val {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            out.push('\n');
+            let pad = " ".repeat(indent);
+            for (k, v) in map {
+                let _ = write!(out, "{pad}{}:", yaml_key(k));
+                write_yaml_field_value(out, v, indent + 2);
+            }
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            out.push('\n');
+            let pad = " ".repeat(indent);
+            for item in items {
+                let _ = write!(out, "{pad}- ");
+                write_yaml_inline_or_block(out, item, indent + 2);
+            }
+        }
+        _ => {
+            out.push(' ');
+            write_yaml_inline_or_block(out, val, indent);
+        }
+    }
+}
+
+fn write_yaml_inline_or_block(out: &mut String, val: &serde_json::Value, indent: usize) {
+    match val {
+        serde_json::Value::Null => out.push_str("null\n"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true\n" } else { "false\n" }),
+        serde_json::Value::Number(n) => {
+            let _ = writeln!(out, "{n}");
+        }
+        serde_json::Value::String(s) => {
+            if is_plain_yaml_safe(s) {
+                let _ = writeln!(out, "{s}");
+            } else {
+                let quoted = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+                let _ = writeln!(out, "{quoted}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]\n");
+            } else {
+                out.push('\n');
+                let pad = " ".repeat(indent);
+                for item in items {
+                    let _ = write!(out, "{pad}- ");
+                    write_yaml_inline_or_block(out, item, indent + 2);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}\n");
+            } else {
+                let pad = " ".repeat(indent);
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(&pad);
+                    }
+                    let _ = write!(out, "{}:", yaml_key(k));
+                    write_yaml_field_value(out, v, indent + 2);
+                }
+            }
+        }
+    }
 }
 
 fn row_json_object(names: &[&str], cells: &[&CellValue]) -> serde_json::Value {
@@ -567,5 +807,44 @@ mod tests {
             "- id: 1\n  name: Alice\n  tag: \"true\"\n  empty: null\n  flag: false\n\
              - id: 2\n  name: \"a: b\"\n  tag: \"123\"\n  empty: \"\"\n  flag: true\n"
         );
+    }
+
+    #[test]
+    fn export_mongo_preserves_nested_structures_and_filters_columns() {
+        let doc = MongoValue::Document(vec![
+            ("_id".into(), MongoValue::ObjectId("abc123".into())),
+            ("name".into(), MongoValue::String("Bin 1".into())),
+            ("secret".into(), MongoValue::String("hidden".into())),
+            (
+                "meta".into(),
+                MongoValue::Document(vec![
+                    ("zone".into(), MongoValue::String("A".into())),
+                    ("tags".into(), MongoValue::Array(vec![MongoValue::Int32(1), MongoValue::Int32(2)])),
+                ]),
+            ),
+        ]);
+        let visible = vec!["_id".to_string(), "name".to_string(), "meta".to_string()];
+
+        let json = export_mongo(ExportFormat::Json, "bins", [&doc], Some(&visible));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{
+                "_id": "abc123",
+                "name": "Bin 1",
+                "meta": { "zone": "A", "tags": [1, 2] }
+            }])
+        );
+
+        let yaml = export_mongo(ExportFormat::Yaml, "bins", [&doc], Some(&visible));
+        assert!(yaml.contains("  meta:\n"));
+        assert!(yaml.contains("    zone: A\n"));
+        assert!(yaml.contains("    tags:\n      - 1\n      - 2\n"));
+        assert!(!yaml.contains("secret"));
+
+        let csv = export_mongo(ExportFormat::Csv, "bins", [&doc], Some(&visible));
+        assert!(csv.starts_with("_id,name,meta\n"));
+        assert!(csv.contains("abc123,Bin 1,"));
+        assert!(!csv.contains("secret"));
     }
 }

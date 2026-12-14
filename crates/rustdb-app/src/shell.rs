@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use rustdb_core::filter::parse_filter;
@@ -105,6 +105,19 @@ impl RustDbApp {
                             _ => None,
                         })
                     });
+                    let open_tables: HashSet<(SessionKey, String)> = self
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match t {
+                            WorkspaceTab::Table(t) => {
+                                Some((t.target.key.clone(), t.table.display_name()))
+                            }
+                            WorkspaceTab::Query(q) if q.target.kind == DbKind::Mongo => {
+                                Some((q.target.key.clone(), q.title.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     sidebar::show(
                         ui,
                         &mut self.sidebar,
@@ -113,6 +126,7 @@ impl RustDbApp {
                         &self.catalog,
                         &mut self.settings.connection_view,
                         active.as_ref(),
+                        &open_tables,
                         &mut actions,
                     );
                 });
@@ -157,15 +171,22 @@ impl RustDbApp {
 
         self.dialogs(&ctx);
         self.toasts(&ctx);
+        if self.last_workspace_save.elapsed() >= Duration::from_secs(5) {
+            self.save_workspace_if_changed();
+            self.last_workspace_save = Instant::now();
+        }
     }
 
     /// Closing the window must not silently drop staged changes.
     fn guard_quit(&mut self) {
+        let close_req = self.ctx.input(|i| i.viewport().close_requested());
         let dirty = self.tabs.iter().any(|t| t.pending_edits_count() > 0);
-        if dirty && !self.quitting && self.ctx.input(|i| i.viewport().close_requested()) {
+        if dirty && !self.quitting && close_req {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
+        } else if close_req {
+            self.save_workspace();
         }
     }
 
@@ -304,15 +325,20 @@ impl RustDbApp {
             {
                 self.form = Some(ConnectionForm::new_connection());
             }
+            let active_is_mongo = self
+                .current_key()
+                .and_then(|k| self.config(&k.conn_id))
+                .is_some_and(|c| c.kind == DbKind::Mongo);
             if widgets::primary_button(ui, Some(Icon::Sql), "New query")
                 .on_hover_text("Ctrl+T")
                 .clicked()
             {
                 self.new_query();
             }
-            if widgets::icon_text_button(ui, Icon::Columns, "Query designer", false, None)
-                .on_hover_text("Visual Query Designer")
-                .clicked()
+            if !active_is_mongo
+                && widgets::icon_text_button(ui, Icon::Columns, "Query designer", false, None)
+                    .on_hover_text("Visual Query Designer")
+                    .clicked()
             {
                 self.new_query_designer();
             }
@@ -432,7 +458,7 @@ impl RustDbApp {
                 if item(ui, Icon::Theme, themes, "Colour themes") {
                     self.open_theme_store(&ui.ctx().clone());
                 }
-                if item(ui, Icon::Terminal, self.show_sql_log, "SQL log") {
+                if item(ui, Icon::Terminal, self.show_sql_log, "Query log") {
                     self.show_sql_log = !self.show_sql_log;
                 }
                 if item(ui, Icon::Info, self.inspector.open, "Cell inspector (F4)") {
@@ -574,7 +600,7 @@ impl RustDbApp {
     fn sql_log_panel(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui);
         ui.horizontal(|ui| {
-            widgets::section_label(ui, "SQL LOG");
+            widgets::section_label(ui, "QUERY LOG");
             if ui.small_button("Clear").clicked() {
                 self.sql_log.clear();
             }
@@ -754,7 +780,7 @@ impl RustDbApp {
             ui.add_space(Space::MD);
             ui.label(RichText::new("RustDB").font(semibold(24.0)));
             ui.label(
-                RichText::new("Native database client for SQLite, PostgreSQL, MySQL and SQL Server")
+                RichText::new("Native database client for SQLite, PostgreSQL, MySQL, SQL Server and MongoDB")
                     .color(p.text_dim),
             );
             ui.add_space(Space::LG);
@@ -1133,6 +1159,9 @@ impl RustDbApp {
             SidebarAction::OpenTable(key, table) => {
                 self.open_table_view(&key, table, TableView::Data, None);
             }
+            SidebarAction::OpenTableNewTab(key, table) => {
+                self.open_table_view_with_mode(&key, table, TableView::Data, None, true);
+            }
             SidebarAction::OpenColumn(key, table, column) => {
                 self.open_table_view(&key, table, TableView::Data, Some(column));
             }
@@ -1144,6 +1173,47 @@ impl RustDbApp {
             }
             SidebarAction::OpenRoutine(key, routine) => {
                 self.open_routine_or_connect(&key, routine);
+            }
+            SidebarAction::CopyCollections(key, colls) => {
+                let count = colls.len();
+                self.mongo_clipboard = Some((key, colls));
+                self.toast(
+                    false,
+                    format!(
+                        "Copied {count} collection{} to clipboard",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            SidebarAction::PasteCollections(dst_key) => {
+                if let Some((src_key, colls)) = self.mongo_clipboard.clone() {
+                    let target_db = if dst_key.database.is_empty() {
+                        None
+                    } else {
+                        Some(dst_key.database.clone())
+                    };
+                    self.mongo_copy_dlg.open = true;
+                    self.mongo_copy_dlg.src_conn_id = src_key.conn_id;
+                    self.mongo_copy_dlg.src_db = src_key.database;
+                    self.mongo_copy_dlg.dst_conn_id = dst_key.conn_id;
+                    self.mongo_copy_dlg.dst_db = dst_key.database;
+                    self.mongo_copy_dlg.items = colls
+                        .into_iter()
+                        .map(|coll| rustdb_core::mongo::MongoCopyOptions {
+                            source_collection: coll.clone(),
+                            target_collection: coll,
+                            target_db: target_db.clone(),
+                            drop_target: self.mongo_copy_dlg.replace_existing,
+                            copy_indexes: self.mongo_copy_dlg.restore_indexes,
+                            ..Default::default()
+                        })
+                        .collect();
+                } else {
+                    self.toast(
+                        true,
+                        "No MongoDB collections copied yet (use Copy Collection(s) or Ctrl+C first)".to_string(),
+                    );
+                }
             }
         }
     }
@@ -1210,6 +1280,51 @@ impl RustDbApp {
                 }
             }
             TableAction::Toast { error, text } => self.toast(error, text),
+            TableAction::OpenMongoQueryBuilder => {
+                if let Some((coll, fields)) = self.table_mut(master).map(|t| {
+                    (
+                        t.table.name.clone(),
+                        build_vqb_fields(&t.columns, &t.rows),
+                    )
+                }) {
+                    self.mongo_vqb.collection = coll;
+                    self.mongo_vqb.available_fields = fields;
+                    self.mongo_vqb.can_reload = false;
+                    self.mongo_vqb.open = true;
+                }
+            }
+            TableAction::RunMongoExplain => {
+                if let Some((key, coll)) = self
+                    .table_mut(master)
+                    .map(|t| (t.target.key.clone(), t.table.name.clone()))
+                {
+                    let sql = format!("db.{coll}.find({{}}).explain(\"executionStats\")");
+                    self.open_query(&key, Some(format!("Explain {coll}")), sql.clone());
+                    if let Some(active) = self.active_tab {
+                        self.run_query(active, sql);
+                    }
+                }
+            }
+            TableAction::CopyText(text) => {
+                self.ctx.copy_text(text);
+                self.toast(false, "Copied to clipboard".to_string());
+            }
+            TableAction::EditMongoDoc {
+                collection,
+                read_only,
+                doc,
+                mode,
+            } => {
+                if let Some(key) = self.table_mut(master).map(|t| t.target.key.clone()) {
+                    self.mongo_doc_dlg
+                        .open_doc(key, collection, read_only, doc, mode);
+                }
+            }
+            TableAction::MongoViewPrefsChanged(mode, ps) => {
+                self.settings.mongo_view_mode = mode.as_pref().to_string();
+                self.settings.mongo_page_size = ps;
+                self.settings.save();
+            }
         }
     }
 
@@ -1263,8 +1378,13 @@ impl RustDbApp {
             }
             QueryAction::ShowInspector => self.inspector.open = true,
             QueryAction::Open => {
+                let kind = self
+                    .query_mut(id)
+                    .map(|q| q.target.kind)
+                    .unwrap_or_default();
+                let (filter_name, ext) = query_file_spec(kind);
                 let Some(path) = rfd::FileDialog::new()
-                    .add_filter("SQL", &["sql"])
+                    .add_filter(filter_name, &[ext])
                     .add_filter("All files", &["*"])
                     .pick_file()
                 else {
@@ -1290,10 +1410,12 @@ impl RustDbApp {
                 let Some(q) = self.query_mut(id) else {
                     return;
                 };
+                let (filter_name, ext) = query_file_spec(q.target.kind);
+                let default_name = default_query_file_name(&q.title, ext);
                 let path = q.file.clone().filter(|_| !save_as).or_else(|| {
                     rfd::FileDialog::new()
-                        .add_filter("SQL", &["sql"])
-                        .set_file_name(format!("{}.sql", q.title))
+                        .add_filter(filter_name, &[ext])
+                        .set_file_name(&default_name)
                         .save_file()
                 });
                 let Some(path) = path else {
@@ -1310,6 +1432,93 @@ impl RustDbApp {
                     }
                     Err(e) => self.toast(true, format!("Could not save the file: {e}")),
                 }
+            }
+            QueryAction::OpenMongoQueryBuilder => {
+                let mut open_info = None;
+                if let Some(q) = self.query_mut(id) {
+                    let q_key = q.target.key.clone();
+                    let cursor_byte = q
+                        .selection
+                        .map(|(_, e)| {
+                            q.sql.char_indices().nth(e).map(|(b, _)| b).unwrap_or(q.sql.len())
+                        })
+                        .unwrap_or(0);
+                    let (_, _, stmt) =
+                        rustdb_core::mongo::extract_mongo_statement_at_cursor(&q.sql, cursor_byte);
+                    let parsed = rustdb_core::mongo::MongoVqbState::from_mongo_script(stmt)
+                        .or_else(|| rustdb_core::mongo::MongoVqbState::from_mongo_script(&q.sql));
+                    let active_res = q.results.get(q.active_result);
+                    let coll = parsed
+                        .as_ref()
+                        .map(|p| p.collection.clone())
+                        .or_else(|| {
+                            active_res
+                                .and_then(|r| r.result.mongo.as_ref())
+                                .and_then(|m| m.collection.clone())
+                        })
+                        .unwrap_or_default();
+                    let fields = active_res
+                        .map(|r| build_vqb_fields(&r.result.columns, &r.result.rows))
+                        .unwrap_or_default();
+                    open_info = Some((q_key, coll, fields, parsed));
+                }
+                if let Some((q_key, mut coll, mut fields, parsed)) = open_info {
+                    if fields.is_empty()
+                        && let Some(sess) = self.sessions.get(&q_key)
+                    {
+                        let table = if coll.is_empty() {
+                            sess.schema.tables.first()
+                        } else {
+                            sess.schema.tables.iter().find(|t| t.name == coll)
+                        };
+                        if let Some(t) = table {
+                            if coll.is_empty() {
+                                coll = t.name.clone();
+                            }
+                            fields = build_vqb_fields(&t.columns, &[]);
+                        }
+                    }
+                    if let Some(st) = parsed {
+                        self.mongo_vqb.collection = st.collection.clone();
+                        self.mongo_vqb.state = st;
+                    } else if !coll.is_empty() {
+                        self.mongo_vqb.collection = coll;
+                    }
+                    self.mongo_vqb.available_fields = fields;
+                    self.mongo_vqb.can_reload = true;
+                    self.mongo_vqb.open = true;
+                }
+            }
+            QueryAction::RunMongoExplain(sql) => {
+                let trimmed = sql.trim().trim_end_matches(';');
+                if !trimmed.is_empty() {
+                    let explain_sql = if trimmed.contains(".explain(") {
+                        trimmed.to_string()
+                    } else {
+                        format!("{trimmed}.explain(\"executionStats\")")
+                    };
+                    self.run_query(id, explain_sql);
+                }
+            }
+            QueryAction::CopyText(text) => {
+                self.ctx.copy_text(text);
+                self.toast(false, "Copied to clipboard".to_string());
+            }
+            QueryAction::EditMongoDoc {
+                collection,
+                read_only,
+                doc,
+                mode,
+            } => {
+                if let Some(key) = self.query_mut(id).map(|q| q.target.key.clone()) {
+                    self.mongo_doc_dlg
+                        .open_doc(key, collection, read_only, doc, mode);
+                }
+            }
+            QueryAction::MongoViewPrefsChanged(mode, ps) => {
+                self.settings.mongo_view_mode = mode.as_pref().to_string();
+                self.settings.mongo_page_size = ps;
+                self.settings.save();
             }
         }
     }
@@ -1462,6 +1671,100 @@ impl RustDbApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.connection_dialog(ctx);
+        if let Some(action) = crate::mongo_query_builder::show(ctx, &mut self.mongo_vqb) {
+            match action {
+                crate::mongo_query_builder::VqbAction::RunScript(script) => {
+                    if let Some(active) = self.active_tab
+                        && let Some(q) = self.query_mut(active)
+                    {
+                        replace_statement_at_cursor(&mut q.sql, q.selection, &script);
+                        self.run_query(active, script);
+                    } else if let Some(key) = self.current_key() {
+                        self.open_query(&key, None, script.clone());
+                        if let Some(active) = self.active_tab {
+                            self.run_query(active, script);
+                        }
+                    }
+                }
+                crate::mongo_query_builder::VqbAction::RunInNewTab(script) => {
+                    if let Some(key) = self.current_key() {
+                        self.open_query(&key, None, script.clone());
+                        if let Some(active) = self.active_tab {
+                            self.run_query(active, script);
+                        }
+                    }
+                }
+                crate::mongo_query_builder::VqbAction::ApplyToEditor(script) => {
+                    if let Some(active) = self.active_tab
+                        && let Some(q) = self.query_mut(active)
+                    {
+                        replace_statement_at_cursor(&mut q.sql, q.selection, &script);
+                    } else if let Some(key) = self.current_key() {
+                        self.open_query(&key, None, script);
+                    }
+                }
+                crate::mongo_query_builder::VqbAction::ReloadFromEditor => {
+                    if let Some(active) = self.active_tab
+                        && let Some(q) = self.query_mut(active)
+                    {
+                        let cursor_byte = q
+                            .selection
+                            .map(|(_, e)| {
+                                q.sql.char_indices().nth(e).map(|(b, _)| b).unwrap_or(q.sql.len())
+                            })
+                            .unwrap_or(0);
+                        let (_, _, stmt) = rustdb_core::mongo::extract_mongo_statement_at_cursor(
+                            &q.sql,
+                            cursor_byte,
+                        );
+                        if let Some(st) =
+                            rustdb_core::mongo::MongoVqbState::from_mongo_script(stmt)
+                                .or_else(|| rustdb_core::mongo::MongoVqbState::from_mongo_script(&q.sql))
+                        {
+                            self.mongo_vqb.collection = st.collection.clone();
+                            self.mongo_vqb.state = st;
+                            self.toast(false, "Reloaded query from editor".to_string());
+                        } else {
+                            self.toast(
+                                true,
+                                "Could not parse a find() or where() query from the active editor"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(action) = crate::mongo_copy_dialog::show(ctx, &mut self.mongo_copy_dlg) {
+            match action {
+                crate::mongo_copy_dialog::MongoCopyAction::Execute(dlg) => {
+                    self.copy_mongo_collections(&dlg);
+                }
+                crate::mongo_copy_dialog::MongoCopyAction::Preview(script) => {
+                    let key = SessionKey {
+                        conn_id: self.mongo_copy_dlg.dst_conn_id.clone(),
+                        database: self.mongo_copy_dlg.dst_db.clone(),
+                    };
+                    self.open_query(&key, Some("Copy Collections Preview".into()), script);
+                }
+            }
+        }
+        if let Some(action) = crate::mongo_doc_dialog::show(ctx, &mut self.mongo_doc_dlg) {
+            match action {
+                crate::mongo_doc_dialog::MongoDocAction::CopyJson(text) => {
+                    self.ctx.copy_text(text);
+                    self.toast(false, "Copied to clipboard".to_string());
+                }
+                crate::mongo_doc_dialog::MongoDocAction::UpdateDoc {
+                    key,
+                    collection,
+                    id_value,
+                    new_doc,
+                } => {
+                    self.update_mongo_document(key, collection, id_value, new_doc);
+                }
+            }
+        }
         if let Some(dialog) = &mut self.group_dialog
             && let Some(confirmed) = dialogs::group_dialog(ctx, dialog)
         {
@@ -1671,6 +1974,7 @@ impl RustDbApp {
                 self.save_connections();
             }
             Some(Confirm::Quit) if yes => {
+                self.save_workspace();
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1843,6 +2147,108 @@ fn equals_filter(value: &CellValue) -> String {
     filter
 }
 
+/// File-dialog filter label and extension for a query tab's database dialect.
+fn query_file_spec(kind: DbKind) -> (&'static str, &'static str) {
+    match kind {
+        DbKind::Mongo => ("JavaScript", "js"),
+        _ => ("SQL", "sql"),
+    }
+}
+
+/// Default file name for saving a query tab, avoiding duplicate extensions.
+fn default_query_file_name(title: &str, ext: &str) -> String {
+    let suffix = format!(".{ext}");
+    if title.len() > suffix.len()
+        && title[title.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        title.to_string()
+    } else {
+        format!("{title}.{ext}")
+    }
+}
+
+fn build_vqb_fields(
+    columns: &[rustdb_core::model::ColumnInfo],
+    rows: &[Vec<rustdb_core::model::CellValue>],
+) -> Vec<crate::mongo_query_builder::MongoVqbField> {
+    use std::collections::BTreeSet;
+    use rustdb_core::model::CellValue;
+
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let mut seen = BTreeSet::new();
+            for row in rows.iter().take(200) {
+                if seen.len() >= 40 {
+                    break;
+                }
+                if let Some(cell) = row.get(col_idx) {
+                    let s = match cell {
+                        CellValue::Null | CellValue::Bytes(_) => continue,
+                        CellValue::Bool(b) => b.to_string(),
+                        CellValue::Int(i) => i.to_string(),
+                        CellValue::Float(f) => f.to_string(),
+                        CellValue::Text(t) => {
+                            let trimmed = t.trim();
+                            if trimmed.is_empty()
+                                || trimmed.len() > 120
+                                || trimmed.starts_with('{')
+                                || trimmed.starts_with('[')
+                            {
+                                continue;
+                            }
+                            trimmed.to_string()
+                        }
+                    };
+                    seen.insert(s);
+                }
+            }
+            crate::mongo_query_builder::MongoVqbField {
+                name: col.name.clone(),
+                ty: rustdb_core::mongo::MongoVqbType::from_type_hint(&col.data_type),
+                sample_values: seen.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+fn replace_statement_at_cursor(
+    sql: &mut String,
+    selection: Option<(usize, usize)>,
+    replacement: &str,
+) {
+    if sql.trim().is_empty() {
+        *sql = replacement.to_string();
+        return;
+    }
+    if let Some((start_c, end_c)) = selection
+        && start_c != end_c
+    {
+        let (a, b) = if start_c <= end_c {
+            (start_c, end_c)
+        } else {
+            (end_c, start_c)
+        };
+        let sb = sql.char_indices().nth(a).map(|(i, _)| i).unwrap_or(sql.len());
+        let eb = sql.char_indices().nth(b).map(|(i, _)| i).unwrap_or(sql.len());
+        sql.replace_range(sb..eb, replacement);
+        return;
+    }
+    let cursor_byte = selection
+        .map(|(_, e)| sql.char_indices().nth(e).map(|(i, _)| i).unwrap_or(sql.len()))
+        .unwrap_or(sql.len());
+    let (s, e, stmt) = rustdb_core::mongo::extract_mongo_statement_at_cursor(sql, cursor_byte);
+    if !stmt.is_empty() {
+        sql.replace_range(s..e, replacement);
+    } else {
+        if !sql.ends_with('\n') {
+            sql.push('\n');
+        }
+        sql.push_str(replacement);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1898,5 +2304,17 @@ mod tests {
         let dot_path = dir.join(".").join("data.sqlite");
         assert!(paths_match(&file, &dot_path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_file_spec_uses_js_for_mongo_and_sql_otherwise() {
+        assert_eq!(query_file_spec(DbKind::Mongo), ("JavaScript", "js"));
+        assert_eq!(query_file_spec(DbKind::Sqlite), ("SQL", "sql"));
+        assert_eq!(query_file_spec(DbKind::Postgres), ("SQL", "sql"));
+        assert_eq!(default_query_file_name("Query 1", "js"), "Query 1.js");
+        assert_eq!(default_query_file_name("script.js", "js"), "script.js");
+        assert_eq!(default_query_file_name("script.JS", "js"), "script.JS");
+        assert_eq!(default_query_file_name("Query 1", "sql"), "Query 1.sql");
+        assert_eq!(default_query_file_name("query.sql", "sql"), "query.sql");
     }
 }

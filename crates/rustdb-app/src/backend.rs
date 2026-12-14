@@ -35,11 +35,32 @@ impl RustDbApp {
         if !key.database.is_empty() {
             config.database = key.database.clone();
         }
-        let driver = match create_driver(&config) {
-            Ok(d) => d,
-            Err(e) => {
-                self.toast(true, e.to_string());
-                return;
+        let reused_mongo = if config.kind == DbKind::Mongo && !key.database.is_empty() {
+            let base_key = SessionKey {
+                conn_id: key.conn_id.clone(),
+                database: String::new(),
+            };
+            self.sessions.get(&base_key).and_then(|s| {
+                s.driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+                    .map(|m| {
+                        std::sync::Arc::new(m.with_database(&key.database))
+                            as std::sync::Arc<dyn rustdb_core::driver::DbDriver>
+                    })
+            })
+        } else {
+            None
+        };
+        let driver = if let Some(d) = reused_mongo {
+            d
+        } else {
+            match create_driver(&config) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.toast(true, e.to_string());
+                    return;
+                }
             }
         };
         let list_databases = key.database.is_empty();
@@ -120,32 +141,93 @@ impl RustDbApp {
         })
     }
 
-    fn next_id(&mut self) -> u64 {
+    pub(crate) fn next_id(&mut self) -> u64 {
         self.next_tab_id += 1;
         self.next_tab_id
     }
 
     /// Focus the tab of a table, opening it if needed. Returns its id.
     pub fn open_table(&mut self, key: &SessionKey, table: TableInfo) -> Option<u64> {
-        let existing = self.tabs.iter().find_map(|t| match t {
-            WorkspaceTab::Table(t)
-                if t.target.key == *key
-                    && t.table.name == table.name
-                    && t.table.schema == table.schema =>
-            {
-                Some(t.id)
+        self.open_table_with_mode(key, table, false)
+    }
+
+    fn open_table_with_mode(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        new_tab: bool,
+    ) -> Option<u64> {
+        let target = self.target(key)?;
+        if target.kind == DbKind::Mongo {
+            if !new_tab {
+                let existing = self.tabs.iter().find_map(|t| match t {
+                    WorkspaceTab::Query(q) if q.target.key == *key && q.title == table.name => {
+                        Some(q.id)
+                    }
+                    _ => None,
+                });
+                if let Some(id) = existing {
+                    self.activate(id);
+                    return Some(id);
+                }
             }
-            _ => None,
-        });
-        if let Some(id) = existing {
+            let is_plain_ident = !table.name.is_empty()
+                && table.name.chars().enumerate().all(|(i, c)| {
+                    (c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        && (i > 0 || !c.is_ascii_digit())
+                });
+            let coll_expr = if is_plain_ident {
+                format!("db.{}", table.name)
+            } else {
+                format!("db.getCollection({:?})", table.name)
+            };
+            let script = format!(
+                "{coll_expr}.find({{}})\n    .projection({{}})\n    .sort({{_id: -1}})\n    .limit(50)"
+            );
+            let id = self.next_id();
+            let mut tab = QueryTab::new(id, target, table.name, script.clone());
+            tab.editor_height = 120.0;
+            tab.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+            self.tabs.push(WorkspaceTab::Query(Box::new(tab)));
             self.activate(id);
+            self.run_query(id, script);
             return Some(id);
         }
-        let target = self.target(key)?;
+
+        if !new_tab {
+            let existing = self.tabs.iter().find_map(|t| match t {
+                WorkspaceTab::Table(t)
+                    if t.target.key == *key
+                        && t.table.name == table.name
+                        && t.table.schema == table.schema =>
+                {
+                    Some(t.id)
+                }
+                _ => None,
+            });
+            if let Some(id) = existing {
+                self.activate(id);
+                return Some(id);
+            }
+        }
         let id = self.next_id();
-        self.tabs.push(WorkspaceTab::Table(Box::new(TableTab::new(
-            id, target, table,
-        ))));
+        let mut t = TableTab::new(id, target, table);
+        if t.target.kind == DbKind::Mongo {
+            t.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            t.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+        }
+        self.tabs.push(WorkspaceTab::Table(Box::new(t)));
         self.activate(id);
         self.reload(id, false);
         Some(id)
@@ -171,6 +253,17 @@ impl RustDbApp {
         view: TableView,
         focus_column: Option<String>,
     ) {
+        self.open_table_view_with_mode(key, table, view, focus_column, false);
+    }
+
+    pub fn open_table_view_with_mode(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        view: TableView,
+        focus_column: Option<String>,
+        new_tab: bool,
+    ) {
         if self.target(key).is_none() {
             self.pending_opens.push((
                 key.clone(),
@@ -178,12 +271,13 @@ impl RustDbApp {
                     table,
                     view,
                     focus_column,
+                    new_tab,
                 },
             ));
             self.connect(key.clone());
             return;
         }
-        if let Some(id) = self.open_table(key, table)
+        if let Some(id) = self.open_table_with_mode(key, table, new_tab)
             && let Some(t) = self.table_mut(id)
         {
             t.view = view;
@@ -195,7 +289,7 @@ impl RustDbApp {
         }
     }
 
-    pub fn open_query(&mut self, key: &SessionKey, title: Option<String>, sql: String) {
+    pub fn open_query(&mut self, key: &SessionKey, title: Option<String>, mut sql: String) {
         let Some(target) = self.target(key) else {
             if title.is_none() && sql.is_empty() {
                 self.pending_opens.push((key.clone(), PendingAction::NewQuery));
@@ -203,14 +297,26 @@ impl RustDbApp {
             }
             return;
         };
+        if target.kind == DbKind::Mongo && sql.trim().is_empty() {
+            sql = "db.getCollectionNames()".to_string();
+        }
         let id = self.next_id();
         let title = title.unwrap_or_else(|| {
             self.query_count += 1;
             format!("Query {}", self.query_count)
         });
-        self.tabs.push(WorkspaceTab::Query(Box::new(QueryTab::new(
-            id, target, title, sql,
-        ))));
+        let is_mongo = target.kind == DbKind::Mongo;
+        let mut tab = QueryTab::new(id, target, title, sql);
+        if is_mongo {
+            tab.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+        }
+        self.tabs.push(WorkspaceTab::Query(Box::new(tab)));
         self.activate(id);
     }
 
@@ -629,6 +735,7 @@ impl RustDbApp {
         tab.running = Some(Instant::now());
         tab.generation += 1;
         tab.messages.clear();
+        tab.console_logs.clear();
         let (driver, generation, conn_id) = (
             tab.target.driver.clone(),
             tab.generation,
@@ -796,6 +903,33 @@ impl RustDbApp {
                     }
                 }
                 AppEvent::Notice(error, text) => self.toast(error, text),
+                AppEvent::MongoCopied { target, report } => match report {
+                    Ok(msg) => {
+                        self.toast(false, msg);
+                        self.connect(target);
+                    }
+                    Err(e) => {
+                        self.toast(true, format!("MongoDB copy failed: {e}"));
+                    }
+                },
+                AppEvent::MongoDocUpdated(result) => match result {
+                    Ok(msg) => {
+                        self.toast(false, msg);
+                        if let Some(active) = self.active_tab {
+                            if let Some(q) = self.query_mut(active) {
+                                let sql = crate::query_view::sql_to_run(q, false);
+                                if !sql.trim().is_empty() && q.running.is_none() {
+                                    self.run_query(active, sql);
+                                }
+                            } else if self.table_mut(active).is_some() {
+                                self.reload(active, false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.toast(true, format!("MongoDB update failed: {e}"));
+                    }
+                },
             }
         }
     }
@@ -891,7 +1025,8 @@ impl RustDbApp {
                     table,
                     view,
                     focus_column,
-                } => self.open_table_view(&key, table, view, focus_column),
+                    new_tab,
+                } => self.open_table_view_with_mode(&key, table, view, focus_column, new_tab),
                 PendingAction::OpenRoutine(routine) => self.open_routine_or_connect(&key, routine),
                 PendingAction::NewQuery => self.open_query(&key, None, String::new()),
                 PendingAction::NewQueryDesigner => self.open_query_designer(&key, None),
@@ -916,6 +1051,7 @@ impl RustDbApp {
             Err(e) => {
                 if loading == Loading::Reset {
                     tab.rows.clear();
+                    tab.mongo_result = None;
                     tab.grid.reset_view();
                 }
                 tab.error = Some(e.clone());
@@ -926,8 +1062,13 @@ impl RustDbApp {
         let fetched = page.rows.len();
         tab.elapsed_ms = page.elapsed_ms;
         tab.exhausted = (fetched as u64) < PAGE_SIZE;
-        let sql = page.executed_sql.unwrap_or_default();
+        let sql = page.executed_sql.clone().unwrap_or_default();
         let count = if loading == Loading::Reset {
+            tab.mongo_result = if page.mongo.is_some() {
+                Some(page.clone())
+            } else {
+                None
+            };
             tab.columns = merge_columns(&tab.table.columns, page.columns);
             tab.rows = page.rows;
             tab.sql = sql.clone();
@@ -939,6 +1080,12 @@ impl RustDbApp {
                 Some((tab.target.driver.clone(), tab.query(0)))
             }
         } else {
+            if let Some(existing) = &mut tab.mongo_result
+                && let (Some(dst_m), Some(src_m)) = (&mut existing.mongo, page.mongo)
+            {
+                dst_m.docs.extend(src_m.docs);
+                existing.rows.extend(page.rows.clone());
+            }
             tab.rows.extend(page.rows);
             if tab.exhausted {
                 tab.total = Some(tab.rows.len() as u64);
@@ -1024,10 +1171,15 @@ impl RustDbApp {
         let mut log = Vec::new();
         let mut schema_changed = false;
         tab.results.clear();
+        tab.console_logs.clear();
         match result {
             Ok(results) => {
-                for (i, r) in results.into_iter().enumerate() {
+                for (i, mut r) in results.into_iter().enumerate() {
                     let sql = r.executed_sql.clone().unwrap_or_default();
+                    let logs = std::mem::take(&mut r.console_logs);
+                    if !logs.is_empty() {
+                        tab.console_logs.extend(logs);
+                    }
                     let status = match r.affected_rows {
                         Some(n) => format!("{n} rows affected"),
                         None => format!("{} rows", r.rows.len()),
@@ -1041,6 +1193,12 @@ impl RustDbApp {
                     if !r.columns.is_empty() {
                         tab.results.push(ResultSet::new(r));
                     }
+                }
+                if !tab.console_logs.is_empty() {
+                    tab.messages.push((
+                        false,
+                        format!("Console: {} log entries", tab.console_logs.len()),
+                    ));
                 }
                 tab.messages.push((false, format!("Finished in {elapsed} ms")));
                 tab.active_result = if tab.results.is_empty() {
@@ -1063,6 +1221,124 @@ impl RustDbApp {
         if schema_changed {
             self.connect(key);
         }
+    }
+
+    pub fn copy_mongo_collections(&mut self, dlg: &crate::mongo_copy_dialog::MongoCopyDialog) {
+        let src_key = SessionKey {
+            conn_id: dlg.src_conn_id.clone(),
+            database: dlg.src_db.clone(),
+        };
+        let dst_key = SessionKey {
+            conn_id: dlg.dst_conn_id.clone(),
+            database: dlg.dst_db.clone(),
+        };
+
+        let resolve_driver = |key: &SessionKey| -> Result<std::sync::Arc<dyn rustdb_core::driver::DbDriver>, String> {
+            if let Some(session) = self.sessions.get(key) {
+                return Ok(session.driver.clone());
+            }
+            let Some(mut cfg) = self.config(&key.conn_id).cloned() else {
+                return Err(format!("Connection '{}' not found", key.conn_id));
+            };
+            if !key.database.is_empty() {
+                cfg.database = key.database.clone();
+            }
+            create_driver(&cfg).map_err(|e| e.to_string())
+        };
+
+        let src_driver = match resolve_driver(&src_key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, format!("Source driver error: {e}"));
+                return;
+            }
+        };
+        let dst_driver = match resolve_driver(&dst_key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, format!("Target driver error: {e}"));
+                return;
+            }
+        };
+
+        let src_db = dlg.src_db.clone();
+        let dst_db = dlg.dst_db.clone();
+        let mut items = dlg.items.clone();
+        for item in &mut items {
+            item.drop_target = dlg.replace_existing;
+            item.copy_indexes = dlg.restore_indexes;
+            if item.target_db.is_none() && !dst_db.trim().is_empty() {
+                item.target_db = Some(dst_db.clone());
+            }
+        }
+        let conflict_mode = match dlg.conflict_mode {
+            1 => rustdb_drivers::mongo::MongoCopyConflictMode::SkipExisting,
+            2 => rustdb_drivers::mongo::MongoCopyConflictMode::ErrorOnDuplicate,
+            _ => rustdb_drivers::mongo::MongoCopyConflictMode::OverwriteSameId,
+        };
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match (
+                src_driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>()),
+                dst_driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>()),
+            ) {
+                (Some(src), Some(dst)) => rustdb_drivers::mongo::copy_collections_with_mode(
+                    src,
+                    &src_db,
+                    dst,
+                    &dst_db,
+                    &items,
+                    conflict_mode,
+                )
+                .await
+                .map(|r| {
+                    format!(
+                        "Copied {} document(s), {} index(es) across {} collection(s)",
+                        r.copied_docs, r.copied_indexes, r.collections_processed
+                    )
+                })
+                .map_err(|e| e.to_string()),
+                _ => Err("Source or target connection is not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: dst_key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn update_mongo_document(
+        &mut self,
+        key: SessionKey,
+        collection: String,
+        id_value: rustdb_core::mongo::MongoValue,
+        new_doc: rustdb_core::mongo::MongoValue,
+    ) {
+        let Some(driver) = self.sessions.get(&key).map(|s| s.driver.clone()) else {
+            self.toast(true, "Not connected to MongoDB.".to_string());
+            return;
+        };
+        let coll_lit =
+            serde_json::to_string(&collection).unwrap_or_else(|_| format!("{collection:?}"));
+        let id_lit = id_value.to_shell_json(0);
+        let doc_lit = new_doc.to_shell_json(0);
+        let script =
+            format!("db.getCollection({coll_lit}).replaceOne({{ _id: {id_lit} }}, {doc_lit})");
+        self.spawn(async move {
+            let res = driver
+                .execute_script(&script, 1)
+                .await
+                .map(|_| format!("Updated document in `{collection}`"))
+                .map_err(|e| e.to_string());
+            AppEvent::MongoDocUpdated(res)
+        });
     }
 }
 

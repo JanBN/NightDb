@@ -1,11 +1,12 @@
 //! Table tab: data grid, form view, structure, DDL and the master-detail pane.
 use egui::{Frame, Margin, RichText, Stroke, Ui, vec2};
 use rustdb_core::export::{ExportFormat, export};
-use rustdb_core::model::{CellValue, ColumnInfo, TableInfo};
+use rustdb_core::model::{CellValue, ColumnInfo, DbKind, TableInfo};
 
 use crate::editor::code_view;
 use crate::fonts::semibold;
 use crate::grid::{Grid, GridEvent, GridModel, GridOptions, GridState, group, parse_input};
+use crate::mongo_view::{MongoViewAction, show_mongo_results};
 use crate::state::{ChangeDelta, DetailLink, Loading, MAX_DETAIL_KEYS, TableTab, TableView};
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon};
@@ -27,6 +28,16 @@ pub enum TableAction {
     Cancel,
     Toast { error: bool, text: String },
     Export { format: ExportFormat, detail: bool },
+    OpenMongoQueryBuilder,
+    RunMongoExplain,
+    CopyText(String),
+    EditMongoDoc {
+        collection: String,
+        read_only: bool,
+        doc: rustdb_core::mongo::MongoValue,
+        mode: crate::mongo_doc_dialog::MongoDocViewMode,
+    },
+    MongoViewPrefsChanged(crate::mongo_view::MongoViewMode, usize),
 }
 
 /// Tables that reference `table` or are referenced by it.
@@ -186,12 +197,17 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(Space::XS, Space::XS);
 
+        let ddl_label = if tab.target.kind == DbKind::Mongo {
+            "Script"
+        } else {
+            "SQL"
+        };
         let views = [
             (TableView::Data, "Data"),
             (TableView::Form, "Form"),
             (TableView::Json, "JSON"),
             (TableView::Structure, "Structure"),
-            (TableView::Ddl, "SQL"),
+            (TableView::Ddl, ddl_label),
         ];
         if let Some(view) = widgets::segmented(ui, tab.view, &views) {
             tab.view = view;
@@ -226,8 +242,13 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
             let count = tab.change_count();
             let label = format!("Save {count} change{}", if count == 1 { "" } else { "s" });
             ui.add_enabled_ui(!tab.committing, |ui| {
+                let review_hint = if tab.target.kind == DbKind::Mongo {
+                    "Review the script and commit (Ctrl+S)"
+                } else {
+                    "Review the SQL and commit (Ctrl+S)"
+                };
                 if widgets::filled_button(ui, Some(Icon::Check), &label, p.success_fill)
-                    .on_hover_text("Review the SQL and commit (Ctrl+S)")
+                    .on_hover_text(review_hint)
                     .clicked()
                 {
                     actions.push(TableAction::ReviewChanges { detail });
@@ -477,6 +498,59 @@ pub fn delete_selected(tab: &mut TableTab) {
 }
 
 fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAction>) {
+    if tab.target.kind == DbKind::Mongo
+        && let Some(mongo_res) = tab.mongo_result.as_ref()
+        && mongo_res.mongo.is_some()
+    {
+        let mut mongo_actions = Vec::new();
+        show_mongo_results(
+            ui,
+            mongo_res,
+            &tab.table.indexes,
+            &mut tab.mongo_view,
+            &mut mongo_actions,
+        );
+        for ma in mongo_actions {
+            match ma {
+                MongoViewAction::OpenQueryBuilder => {
+                    actions.push(TableAction::OpenMongoQueryBuilder);
+                }
+                MongoViewAction::RunExplain => {
+                    actions.push(TableAction::RunMongoExplain);
+                }
+                MongoViewAction::CopyText(text) => {
+                    actions.push(TableAction::CopyText(text));
+                }
+                MongoViewAction::Refresh => {
+                    actions.push(TableAction::Reload { detail });
+                }
+                MongoViewAction::EditDocument(doc) => {
+                    let coll = mongo_res
+                        .mongo
+                        .as_ref()
+                        .and_then(|m| m.collection.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| tab.table.name.clone());
+                    let mode =
+                        if tab.mongo_view.mode == crate::mongo_view::MongoViewMode::Tree {
+                            crate::mongo_doc_dialog::MongoDocViewMode::Tree
+                        } else {
+                            crate::mongo_doc_dialog::MongoDocViewMode::Json
+                        };
+                    actions.push(TableAction::EditMongoDoc {
+                        collection: coll,
+                        read_only: tab.read_only_reason().is_some(),
+                        doc,
+                        mode,
+                    });
+                }
+                MongoViewAction::ViewPrefsChanged(mode, ps) => {
+                    actions.push(TableAction::MongoViewPrefsChanged(mode, ps));
+                }
+            }
+        }
+        return;
+    }
     let p = Palette::of(ui);
     let editable = tab.read_only_reason().is_none();
     let keys = tab.table.key_columns();

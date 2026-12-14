@@ -9,6 +9,8 @@ use egui_kittest::kittest::Queryable as _;
 use crate::RustDbApp;
 use crate::state::{SessionKey, SessionStatus, WorkspaceTab};
 
+static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 type App = Harness<'static, Option<RustDbApp>>;
 
 fn harness() -> App {
@@ -122,6 +124,7 @@ fn loaded(app: &mut RustDbApp) -> bool {
 
 #[test]
 fn window_walkthrough() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = harness();
     wait(&mut h, "demo schema", |app| {
         app.sessions
@@ -540,6 +543,7 @@ fn window_walkthrough() {
 
 #[test]
 fn query_designer_splitter_resizes() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = harness();
     wait(&mut h, "demo schema", |app| {
         app.sessions
@@ -612,4 +616,117 @@ fn query_designer_splitter_resizes() {
         after_cols_rect.top() > cols_rect.top() + 40.0,
         "bottom pane should move down after drag: before={cols_rect:?}, after={after_cols_rect:?}"
     );
+}
+
+#[test]
+fn restores_open_db_and_tabs_across_restart() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("rustdb-restore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: protected by UI_TEST_LOCK; isolated test directory.
+    unsafe { std::env::set_var("RUSTDB_CONFIG_DIR", &dir) };
+
+    let (key, first_col) = {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_accessibility_check(false)
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut Option<RustDbApp>| match app {
+                    Some(app) => app.frame(ui),
+                    None => *app = Some(RustDbApp::new(ui.ctx())),
+                },
+                None,
+            );
+
+        wait(&mut h, "initial session ready", |a| {
+            a.sessions
+                .values()
+                .any(|s| matches!(s.status, SessionStatus::Ready))
+        });
+
+        let (key, table, first_col) = {
+            let a = app(&mut h);
+            let key = a.sessions.keys().next().unwrap().clone();
+            let table = a.sessions[&key].schema.tables[0].clone();
+            let first_col = table.columns[0].name.clone();
+            (key, table, first_col)
+        };
+
+        {
+            let a = app(&mut h);
+            let tid = a.open_table(&key, table).unwrap();
+            if let Some(t) = a.table_mut(tid) {
+                t.pinned = true;
+                t.filters.insert(first_col.clone(), "NOT NULL".to_string());
+                t.sorts.push(rustdb_core::model::SortSpec {
+                    column: first_col.clone(),
+                    dir: rustdb_core::model::SortDir::Desc,
+                });
+            }
+            a.open_query(
+                &key,
+                Some("Saved Query".to_string()),
+                "SELECT 42;".to_string(),
+            );
+            a.open_er_diagram(&key);
+            // Make the query tab (index 1) active before closing.
+            let qid = a.tabs[1].id();
+            a.activate(qid);
+            a.show_sql_log = true;
+        }
+        h.step();
+        // Dropping `h` drops `RustDbApp` and saves workspace.json.
+        (key, first_col)
+    };
+
+    // Reopen app in the exact same config directory.
+    let mut h2 = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .with_accessibility_check(false)
+        .wgpu()
+        .build_ui_state(
+            |ui, app: &mut Option<RustDbApp>| match app {
+                Some(app) => app.frame(ui),
+                None => *app = Some(RustDbApp::new(ui.ctx())),
+            },
+            None,
+        );
+
+    wait(&mut h2, "restored session ready and table loaded", |a| {
+        a.sessions
+            .get(&key)
+            .is_some_and(|s| matches!(s.status, SessionStatus::Ready))
+            && a.tabs.first().is_some_and(|t| match t {
+                WorkspaceTab::Table(tbl) => tbl.loading.is_none() && !tbl.rows.is_empty(),
+                _ => false,
+            })
+    });
+
+    let a = app(&mut h2);
+    assert_eq!(a.sidebar.selected_source.as_ref(), Some(&key));
+    assert!(a.show_sql_log);
+    assert_eq!(a.tabs.len(), 3);
+    assert_eq!(a.active_tab, Some(a.tabs[1].id()));
+
+    match &a.tabs[0] {
+        WorkspaceTab::Table(t) => {
+            assert!(t.pinned);
+            assert_eq!(t.filters.get(&first_col).map(String::as_str), Some("NOT NULL"));
+            assert_eq!(t.sorts.len(), 1);
+            assert_eq!(t.sorts[0].dir, rustdb_core::model::SortDir::Desc);
+        }
+        _ => panic!("expected first tab to be Table"),
+    }
+    match &a.tabs[1] {
+        WorkspaceTab::Query(q) => {
+            assert_eq!(q.title, "Saved Query");
+            assert_eq!(q.sql, "SELECT 42;");
+        }
+        _ => panic!("expected second tab to be Query"),
+    }
+    assert!(matches!(a.tabs[2], WorkspaceTab::ErDiagram(_)));
+
+    drop(h2);
+    let _ = std::fs::remove_dir_all(&dir);
 }

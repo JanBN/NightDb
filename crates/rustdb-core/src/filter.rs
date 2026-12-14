@@ -523,7 +523,7 @@ pub fn to_sql_where(
 fn placeholder(kind: DbKind, n: usize) -> String {
     match kind {
         DbKind::Sqlite | DbKind::Mysql => "?".to_string(),
-        DbKind::Postgres => format!("${n}"),
+        DbKind::Postgres | DbKind::Mongo => format!("${n}"),
         DbKind::Mssql => format!("@P{n}"),
     }
 }
@@ -549,6 +549,7 @@ fn condition(
         // `sql_variant` cannot be converted to a MAX type.
         DbKind::Mssql if class == TypeClass::Other => format!("CAST({col} AS NVARCHAR(4000))"),
         DbKind::Mssql => format!("CAST({col} AS NVARCHAR(MAX))"),
+        DbKind::Mongo => col.clone(),
     };
 
     let push_param = |p: SqlParam, params: &mut Vec<SqlParam>| -> String {
@@ -558,7 +559,7 @@ fn condition(
 
     let like_op = match kind {
         DbKind::Postgres => "ILIKE",
-        DbKind::Sqlite | DbKind::Mysql | DbKind::Mssql => "LIKE",
+        DbKind::Sqlite | DbKind::Mysql | DbKind::Mssql | DbKind::Mongo => "LIKE",
     };
 
     // PostgreSQL and MySQL escape LIKE with a backslash by default, SQLite and SQL Server do not.

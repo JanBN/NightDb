@@ -1,13 +1,17 @@
 //! SQL editor tab: editor on top, result grids and messages below.
 use egui::{Frame, Margin, RichText, Stroke, Ui};
-use rustdb_core::export::{ExportFormat, export};
+use rustdb_core::export::{ExportFormat, export, export_mongo};
 use rustdb_core::filter::{eval_cell, parse_filter};
-use rustdb_core::model::{CellValue, DatabaseSchema, SortDir, SortSpec};
+use rustdb_core::model::{CellValue, DatabaseSchema, DbKind, IndexInfo, SortDir, SortSpec};
+use rustdb_core::mongo::MongoValue;
 use rustdb_core::sql::statement_at;
 
 use crate::config::History;
 use crate::editor::sql_editor;
 use crate::grid::{Grid, GridEvent, GridModel, GridOptions, group};
+use crate::mongo_view::{
+    MongoViewAction, MongoViewState, collect_table_columns, doc_matches_search, show_mongo_results,
+};
 use crate::state::{QueryTab, ResultSet};
 use crate::theme::{Palette, Space, TextSize};
 use crate::widgets::{self, Icon};
@@ -18,6 +22,16 @@ pub enum QueryAction {
     Open,
     Save { save_as: bool },
     ShowInspector,
+    OpenMongoQueryBuilder,
+    RunMongoExplain(String),
+    CopyText(String),
+    EditMongoDoc {
+        collection: String,
+        read_only: bool,
+        doc: rustdb_core::mongo::MongoValue,
+        mode: crate::mongo_doc_dialog::MongoDocViewMode,
+    },
+    MongoViewPrefsChanged(crate::mongo_view::MongoViewMode, usize),
 }
 
 /// The statement under the cursor, the selection, or the whole script.
@@ -94,7 +108,7 @@ pub fn show(
 
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.bg))
-        .show(ui, |ui| results(ui, tab, actions));
+        .show(ui, |ui| results(ui, tab, schema, actions));
 }
 
 fn toolbar(
@@ -135,6 +149,22 @@ fn toolbar(
             actions.push(QueryAction::Save { save_as: false });
         }
         history_menu(ui, tab, history);
+        if tab.target.kind == DbKind::Mongo {
+            ui.add_space(Space::SM);
+            if widgets::icon_text_button(ui, Icon::Filter, "Query", false, None)
+                .on_hover_text("Open MongoDB Visual Query Builder")
+                .clicked()
+            {
+                actions.push(QueryAction::OpenMongoQueryBuilder);
+            }
+            if widgets::icon_text_button(ui, Icon::Info, "Explain", false, None)
+                .on_hover_text("Run explain() on the current MongoDB query")
+                .clicked()
+                && tab.running.is_none()
+            {
+                actions.push(QueryAction::RunMongoExplain(sql_to_run(tab, false)));
+            }
+        }
         ui.add_space(Space::SM);
         if let Some(started) = tab.running {
             ui.add(egui::Spinner::new().size(14.0));
@@ -297,9 +327,14 @@ fn set_sort(set: &mut ResultSet, column: String, dir: Option<SortDir>, additive:
     }
 }
 
-fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
+fn results(
+    ui: &mut Ui,
+    tab: &mut QueryTab,
+    schema: &DatabaseSchema,
+    actions: &mut Vec<QueryAction>,
+) {
     let p = Palette::of(ui);
-    if tab.results.is_empty() && tab.messages.is_empty() {
+    if tab.results.is_empty() && tab.messages.is_empty() && tab.console_logs.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(
                 RichText::new(if tab.running.is_some() {
@@ -312,6 +347,17 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
         });
         return;
     }
+    let split_console = tab.target.kind == DbKind::Mongo;
+    let console_tabs = if tab.console_logs.is_empty() {
+        0
+    } else if split_console {
+        tab.console_logs.len()
+    } else {
+        1
+    };
+    let console_start = tab.results.len();
+    let messages_idx = console_start + console_tabs;
+
     let mut labels: Vec<(usize, String)> = tab
         .results
         .iter()
@@ -323,8 +369,23 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
             )
         })
         .collect();
-    labels.push((tab.results.len(), "Messages".to_string()));
-    tab.active_result = tab.active_result.min(tab.results.len());
+    if console_tabs > 0 {
+        if split_console {
+            let total = tab.console_logs.len();
+            for i in 0..total {
+                let label = if total == 1 {
+                    "Console".to_string()
+                } else {
+                    format!("Console {}", i + 1)
+                };
+                labels.push((console_start + i, label));
+            }
+        } else {
+            labels.push((console_start, format!("Console · {}", tab.console_logs.len())));
+        }
+    }
+    labels.push((messages_idx, "Messages".to_string()));
+    tab.active_result = tab.active_result.min(messages_idx);
     Frame::new()
         .fill(p.panel_bg)
         .inner_margin(Margin::symmetric(10, 4))
@@ -342,7 +403,7 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(set) = tab.results.get(tab.active_result) {
-                        export_menu(ui, tab.target.kind, set);
+                        export_menu(ui, tab.target.kind, set, &tab.mongo_view);
                     }
                 });
             });
@@ -352,7 +413,12 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
     let kind = tab.target.kind;
     let tab_id = tab.id;
     let index = tab.active_result;
-    if index >= tab.results.len() {
+    if index >= console_start && index < messages_idx {
+        let entry_idx = split_console.then_some(index - console_start);
+        show_console_pane(ui, tab, entry_idx, actions);
+        return;
+    }
+    if index >= messages_idx {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -412,6 +478,75 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.bg))
         .show(ui, |ui| {
+            if tab.results[index].result.mongo.is_some() {
+                let empty: &[IndexInfo] = &[];
+                let indexes = tab.results[index]
+                    .result
+                    .mongo
+                    .as_ref()
+                    .and_then(|m| m.collection.as_deref())
+                    .and_then(|coll| schema.tables.iter().find(|t| t.name == coll))
+                    .map(|t| t.indexes.as_slice())
+                    .unwrap_or(empty);
+                let mut mongo_actions = Vec::new();
+                show_mongo_results(
+                    ui,
+                    &tab.results[index].result,
+                    indexes,
+                    &mut tab.mongo_view,
+                    &mut mongo_actions,
+                );
+                for ma in mongo_actions {
+                    match ma {
+                        MongoViewAction::OpenQueryBuilder => {
+                            actions.push(QueryAction::OpenMongoQueryBuilder);
+                        }
+                        MongoViewAction::RunExplain => {
+                            actions.push(QueryAction::RunMongoExplain(sql_to_run(tab, false)));
+                        }
+                        MongoViewAction::CopyText(text) => {
+                            actions.push(QueryAction::CopyText(text));
+                        }
+                        MongoViewAction::Refresh => {
+                            if tab.running.is_none() {
+                                actions.push(QueryAction::Run(sql_to_run(tab, false)));
+                            }
+                        }
+                        MongoViewAction::EditDocument(doc) => {
+                            let coll = tab.results[index]
+                                .result
+                                .mongo
+                                .as_ref()
+                                .and_then(|m| m.collection.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| tab.title.clone());
+                            let read_only = tab.results[index]
+                                .result
+                                .mongo
+                                .as_ref()
+                                .is_none_or(|m| m.collection.as_deref().unwrap_or("").is_empty());
+                            let mode = if tab.mongo_view.mode
+                                == crate::mongo_view::MongoViewMode::Tree
+                            {
+                                crate::mongo_doc_dialog::MongoDocViewMode::Tree
+                            } else {
+                                crate::mongo_doc_dialog::MongoDocViewMode::Json
+                            };
+                            actions.push(QueryAction::EditMongoDoc {
+                                collection: coll,
+                                read_only,
+                                doc,
+                                mode,
+                            });
+                        }
+                        MongoViewAction::ViewPrefsChanged(mode, ps) => {
+                            actions.push(QueryAction::MongoViewPrefsChanged(mode, ps));
+                        }
+                    }
+                }
+                return;
+            }
+            let set = &mut tab.results[index];
             let mut grid = std::mem::take(&mut set.grid);
             let mut filters = std::mem::take(&mut set.filters);
             let sorts = set.sorts.clone();
@@ -465,10 +600,19 @@ fn results(ui: &mut Ui, tab: &mut QueryTab, actions: &mut Vec<QueryAction>) {
         });
 }
 
-fn export_menu(ui: &mut Ui, kind: rustdb_core::model::DbKind, set: &ResultSet) {
+fn export_menu(
+    ui: &mut Ui,
+    kind: rustdb_core::model::DbKind,
+    set: &ResultSet,
+    mongo_view: &MongoViewState,
+) {
     let button = widgets::icon_text_button(ui, Icon::Download, "Export", false, None);
     egui::Popup::menu(&button).show(|ui| {
-        ui.set_min_width(200.0);
+        ui.set_min_width(220.0);
+        if let Some(mongo) = set.result.mongo.as_ref() {
+            mongo_export_menu(ui, mongo, mongo_view);
+            return;
+        }
         let render = |format| {
             export(
                 format,
@@ -500,4 +644,263 @@ fn export_menu(ui: &mut Ui, kind: rustdb_core::model::DbKind, set: &ResultSet) {
             }
         }
     });
+}
+
+fn mongo_export_menu(
+    ui: &mut Ui,
+    mongo: &rustdb_core::mongo::MongoResult,
+    mongo_view: &MongoViewState,
+) {
+    let total_docs = mongo.docs.len();
+    let page_size = mongo_view.page_size.max(1);
+    let total_pages = total_docs.div_ceil(page_size).max(1);
+    let page = mongo_view.page.min(total_pages - 1);
+    let start = page * page_size;
+    let end = (start + page_size).min(total_docs);
+
+    let page_docs: Vec<&MongoValue> = mongo.docs[start..end]
+        .iter()
+        .filter(|d| doc_matches_search(d, &mongo_view.search))
+        .collect();
+    let all_docs: Vec<&MongoValue> = mongo
+        .docs
+        .iter()
+        .filter(|d| doc_matches_search(d, &mongo_view.search))
+        .collect();
+
+    let visible_cols: Option<Vec<String>> = if mongo_view.hidden_columns.is_empty() {
+        None
+    } else {
+        Some(
+            collect_table_columns(&mongo.docs)
+                .into_iter()
+                .filter(|c| !mongo_view.hidden_columns.contains(c))
+                .collect(),
+        )
+    };
+    let collection = mongo
+        .collection
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("result");
+
+    let page_label = if page_docs.is_empty() {
+        "COPY PAGE (0)".to_string()
+    } else if all_docs.len() == page_docs.len() {
+        format!("COPY ({})", page_docs.len())
+    } else {
+        format!("COPY PAGE ({}–{})", start + 1, end)
+    };
+
+    let render_page = |format| {
+        export_mongo(
+            format,
+            collection,
+            page_docs.iter().copied(),
+            visible_cols.as_deref(),
+        )
+    };
+    let render_all = |format| {
+        export_mongo(
+            format,
+            collection,
+            all_docs.iter().copied(),
+            visible_cols.as_deref(),
+        )
+    };
+    let save_with = |format: ExportFormat, content: String| {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{collection}.{}", format.extension()))
+            .save_file()
+        {
+            let _ = std::fs::write(path, content);
+        }
+    };
+
+    widgets::section_label(ui, &page_label);
+    for format in ExportFormat::ALL_MONGO {
+        if ui.button(format.label()).clicked() {
+            ui.ctx().copy_text(render_page(format));
+            ui.close();
+        }
+    }
+
+    if all_docs.len() > page_docs.len() {
+        ui.separator();
+        ui.menu_button(format!("Copy all ({})…", all_docs.len()), |ui| {
+            for format in ExportFormat::ALL_MONGO {
+                if ui.button(format.label()).clicked() {
+                    ui.ctx().copy_text(render_all(format));
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        widgets::section_label(ui, "SAVE");
+        ui.menu_button(format!("Save page ({})…", page_docs.len()), |ui| {
+            for format in ExportFormat::ALL_MONGO {
+                if ui.button(format!("{} file…", format.label())).clicked() {
+                    save_with(format, render_page(format));
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(format!("Save all ({})…", all_docs.len()), |ui| {
+            for format in ExportFormat::ALL_MONGO {
+                if ui.button(format!("{} file…", format.label())).clicked() {
+                    save_with(format, render_all(format));
+                    ui.close();
+                }
+            }
+        });
+    } else {
+        ui.separator();
+        widgets::section_label(ui, "SAVE");
+        for format in ExportFormat::ALL_MONGO {
+            if ui.button(format!("{} file…", format.label())).clicked() {
+                save_with(format, render_all(format));
+                ui.close();
+            }
+        }
+    }
+}
+
+fn format_console_entry(entry: &str, pretty: bool) -> String {
+    if !pretty {
+        return entry.to_string();
+    }
+    let trimmed = entry.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(formatted) = serde_json::to_string_pretty(&val)
+    {
+        return formatted;
+    }
+    if let Some(idx) = entry.find(['{', '[']) {
+        let tail = entry[idx..].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(tail)
+            && let Ok(formatted) = serde_json::to_string_pretty(&val)
+        {
+            return format!("{}{formatted}", &entry[..idx]);
+        }
+    }
+    entry.to_string()
+}
+
+fn show_console_pane(
+    ui: &mut Ui,
+    tab: &mut QueryTab,
+    entry_idx: Option<usize>,
+    actions: &mut Vec<QueryAction>,
+) {
+    let p = Palette::of(ui);
+    Frame::new()
+        .fill(p.panel_bg)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut tab.console_pretty, "Pretty print");
+                ui.separator();
+                if let Some(idx) = entry_idx {
+                    if ui.button("Copy").clicked() {
+                        if let Some(line) = tab.console_logs.get(idx) {
+                            actions.push(QueryAction::CopyText(format_console_entry(
+                                line,
+                                tab.console_pretty,
+                            )));
+                        }
+                    }
+                    if tab.console_logs.len() > 1 && ui.button("Copy all").clicked() {
+                        let all = tab
+                            .console_logs
+                            .iter()
+                            .map(|line| format_console_entry(line, tab.console_pretty))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        actions.push(QueryAction::CopyText(all));
+                    }
+                    if ui.button("Clear").clicked() && idx < tab.console_logs.len() {
+                        tab.console_logs.remove(idx);
+                        if tab.console_logs.is_empty() {
+                            tab.active_result = tab.results.len();
+                        } else {
+                            let last_console = tab.results.len() + tab.console_logs.len() - 1;
+                            tab.active_result = (tab.results.len() + idx).min(last_console);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = if tab.console_logs.len() == 1 {
+                            "1 entry".to_string()
+                        } else {
+                            format!("Entry {} of {}", idx + 1, tab.console_logs.len())
+                        };
+                        ui.label(RichText::new(status).size(TextSize::XS).color(p.text_dim));
+                    });
+                } else {
+                    if ui.button("Copy all").clicked() {
+                        let all = tab
+                            .console_logs
+                            .iter()
+                            .map(|line| format_console_entry(line, tab.console_pretty))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        actions.push(QueryAction::CopyText(all));
+                    }
+                    if ui.button("Clear").clicked() {
+                        tab.console_logs.clear();
+                        tab.active_result = tab.results.len();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} entries", tab.console_logs.len()))
+                                .size(TextSize::XS)
+                                .color(p.text_dim),
+                        );
+                    });
+                }
+            });
+        });
+    widgets::hline(ui);
+
+    egui::ScrollArea::both()
+        .id_salt(("console-scroll", tab.id, entry_idx))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    if let Some(idx) = entry_idx {
+                        if let Some(line) = tab.console_logs.get(idx) {
+                            let formatted = format_console_entry(line, tab.console_pretty);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(formatted)
+                                        .monospace()
+                                        .size(TextSize::MD)
+                                        .color(p.text),
+                                )
+                                .selectable(true),
+                            );
+                        }
+                    } else {
+                        for (idx, line) in tab.console_logs.iter().enumerate() {
+                            let formatted = format_console_entry(line, tab.console_pretty);
+                            if idx > 0 {
+                                ui.add_space(4.0);
+                                widgets::hline(ui);
+                                ui.add_space(4.0);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(formatted)
+                                        .monospace()
+                                        .size(TextSize::MD)
+                                        .color(p.text),
+                                )
+                                .selectable(true),
+                            );
+                        }
+                    }
+                });
+        });
 }

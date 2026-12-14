@@ -20,7 +20,7 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(base.join("RustDB"))
 }
 
-fn write(name: &str, json: &str) -> std::io::Result<()> {
+pub(crate) fn write(name: &str, json: &str) -> std::io::Result<()> {
     let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings folder"))?;
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(name);
@@ -30,7 +30,7 @@ fn write(name: &str, json: &str) -> std::io::Result<()> {
     std::fs::rename(temp, target)
 }
 
-fn read<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+pub(crate) fn read<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     let path = config_dir()?.join(name);
     let raw = std::fs::read_to_string(&path).ok()?;
     match serde_json::from_str(&raw) {

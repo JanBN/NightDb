@@ -834,6 +834,7 @@ pub fn engine_color(kind: DbKind) -> Color32 {
         DbKind::Postgres => Color32::from_rgb(77, 124, 204),
         DbKind::Mysql => Color32::from_rgb(234, 138, 30),
         DbKind::Mssql => Color32::from_rgb(204, 41, 39),
+        DbKind::Mongo => Color32::from_rgb(16, 170, 80),
     }
 }
 
@@ -918,6 +919,23 @@ pub fn paint_engine_icon_with_color(
                 // Small activity LED on the left of each tier
                 painter.circle_filled(at(-3.0, *y), 0.75 * scale, color);
             }
+        }
+        DbKind::Mongo => {
+            // Stylized MongoDB leaf with central stem/midrib.
+            let leaf = vec![
+                at(0.0, -5.2),
+                at(3.4, -1.6),
+                at(3.2, 2.2),
+                at(0.0, 4.4),
+                at(-3.2, 2.2),
+                at(-3.4, -1.6),
+            ];
+            painter.add(Shape::convex_polygon(
+                leaf.clone(),
+                color.gamma_multiply(0.18),
+                thin,
+            ));
+            line(&[(0.0, -4.4), (0.0, 5.4)], thin);
         }
     }
 }
