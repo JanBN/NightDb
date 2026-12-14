@@ -10,6 +10,7 @@ use rustdb_core::model::{CellValue, ConnectionConfig, DbKind, new_connection_id}
 use rustdb_core::sql::split_statements;
 
 use crate::dialogs::{self, ConnectionForm, FormResult, GroupDialog, GroupDialogTarget};
+use crate::er_diagram_view;
 use crate::fonts::semibold;
 use crate::grid::GridModel;
 use crate::query_designer_view::{self, QueryDesignerAction};
@@ -184,7 +185,7 @@ impl RustDbApp {
         }
     }
 
-    fn new_query_designer(&mut self) {
+    pub(crate) fn new_query_designer(&mut self) {
         match self.current_key() {
             Some(key) => self.open_query_designer(&key, None),
             None => match self.connections.first() {
@@ -283,9 +284,18 @@ impl RustDbApp {
         let p = Palette::of(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Space::SM;
-            let (mark, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-            ui.painter().rect_filled(mark, Radius::MD, p.accent_fill);
-            widgets::paint_icon(ui.painter(), mark, Icon::Database, p.accent_text);
+            let (mark, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            if let Some(tex) = &self.brand_icon {
+                ui.painter().image(
+                    tex.id(),
+                    mark,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                ui.painter().rect_filled(mark, Radius::MD, p.accent_fill);
+                widgets::paint_icon(ui.painter(), mark, Icon::Database, p.accent_text);
+            }
             ui.label(RichText::new("RustDB").font(semibold(TextSize::LG)));
             ui.add_space(Space::MD);
             if widgets::icon_text_button(ui, Icon::Plus, "Connection", false, None)
@@ -519,6 +529,18 @@ impl RustDbApp {
                         );
                     }
                     if let Some(c) = self.config(&key.conn_id) {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(13.0, 14.0), Sense::hover());
+                        if is_colored {
+                            widgets::paint_engine_icon_with_color(
+                                ui.painter(),
+                                icon_rect,
+                                c.kind,
+                                fg,
+                            );
+                        } else {
+                            widgets::paint_engine_icon(ui.painter(), icon_rect, c.kind);
+                        }
                         ui.label(RichText::new(&c.name).font(semibold(TextSize::XS)).color(fg));
                         ui.label(small(format!("{} · {status}", c.kind.label())));
                     }
@@ -672,6 +694,7 @@ impl RustDbApp {
         let mut table_actions = Vec::new();
         let mut query_actions = Vec::new();
         let mut designer_actions = Vec::new();
+        let mut er_actions = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
         match &mut self.tabs[index] {
             WorkspaceTab::Table(t) => {
@@ -699,6 +722,12 @@ impl RustDbApp {
                     query_designer_view::show(ui, d, &schema, &mut designer_actions);
                 });
             }
+            WorkspaceTab::ErDiagram(e) => {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
+                    er_diagram_view::show(ui, e, &schema, &mut er_actions);
+                });
+            }
         }
         for action in table_actions {
             self.table_action(id, action);
@@ -708,6 +737,9 @@ impl RustDbApp {
         }
         for action in designer_actions {
             self.query_designer_action(id, action);
+        }
+        for action in er_actions {
+            self.er_diagram_action(id, action);
         }
     }
 
@@ -1063,6 +1095,7 @@ impl RustDbApp {
             }
             SidebarAction::NewQuery(key) => self.open_query(&key, None, String::new()),
             SidebarAction::NewQueryDesigner(key) => self.open_query_designer(&key, None),
+            SidebarAction::OpenErDiagram(key) => self.open_er_diagram(&key),
             SidebarAction::DesignTable(key, table) => {
                 self.open_query_designer(&key, Some(table));
             }

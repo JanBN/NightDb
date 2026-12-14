@@ -55,6 +55,7 @@ pub enum SidebarAction {
     SettingsChanged,
     NewQuery(SessionKey),
     NewQueryDesigner(SessionKey),
+    OpenErDiagram(SessionKey),
     DesignTable(SessionKey, TableInfo),
     AddToQueryDesigner(SessionKey, TableInfo),
     OpenTable(SessionKey, TableInfo),
@@ -656,6 +657,24 @@ impl Line {
         selected: bool,
         marks: &[usize],
     ) -> Self {
+        Self::show_with_accent(
+            ui, depth, chevron, icon, label, trailing, strong, selected, marks, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_with_accent(
+        ui: &mut Ui,
+        depth: usize,
+        chevron: Option<bool>,
+        icon: Option<(Icon, egui::Color32)>,
+        label: &str,
+        trailing: &str,
+        strong: bool,
+        selected: bool,
+        marks: &[usize],
+        accent_color: Option<egui::Color32>,
+    ) -> Self {
         let p = Palette::of(ui);
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), ROW_H),
@@ -664,7 +683,29 @@ impl Line {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, label)
         });
-        if selected {
+        if let Some(c) = accent_color {
+            let card = rect.shrink2(vec2(0.0, 1.0));
+            let fill = if selected {
+                c.gamma_multiply(0.18)
+            } else if response.hovered() {
+                c.gamma_multiply(0.13)
+            } else {
+                c.gamma_multiply(0.075)
+            };
+            let border = c.gamma_multiply(if selected { 0.42 } else { 0.22 });
+            ui.painter().rect(
+                card,
+                Radius::SM,
+                fill,
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+            let pill = Rect::from_center_size(
+                pos2(card.left() + 3.0, card.center().y),
+                vec2(3.0, (card.height() - 8.0).max(8.0)),
+            );
+            ui.painter().rect_filled(pill, 1.5, c);
+        } else if selected {
             ui.painter().rect_filled(rect, Radius::SM, p.selected);
         } else if response.hovered() {
             ui.painter().rect_filled(rect, Radius::SM, p.hover);
@@ -1511,10 +1552,27 @@ fn show_connections_pane(
                     rustdb_core::model::DbKind::Mysql,
                     rustdb_core::model::DbKind::Mssql,
                 ] {
-                    if ui
-                        .selectable_label(view.engine_filter == Some(kind), kind.label())
-                        .clicked()
-                    {
+                    let active = view.engine_filter == Some(kind);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                    if active {
+                        ui.painter().rect_filled(rect, Radius::SM, p.selected);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, Radius::SM, p.hover);
+                    }
+                    let icon_rect = Rect::from_center_size(
+                        pos2(rect.left() + 12.0, rect.center().y),
+                        vec2(13.0, 13.0),
+                    );
+                    widgets::paint_engine_icon(ui.painter(), icon_rect, kind);
+                    ui.painter().text(
+                        pos2(rect.left() + 24.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        kind.label(),
+                        FontId::proportional(TextSize::SM),
+                        if active { p.accent } else { p.text },
+                    );
+                    if resp.clicked() {
                         view.engine_filter = Some(kind);
                         actions.push(SidebarAction::SettingsChanged);
                         ui.close();
@@ -1644,7 +1702,21 @@ fn show_objects_pane(
     if let Some(key) = selected_source {
         let label = source_label(key, connections);
         if !label.is_empty() {
-            ui.label(RichText::new(label).size(TextSize::XS).color(p.accent));
+            let conn = connections.iter().find(|c| c.id == key.conn_id);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if let Some(c) = conn {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    widgets::paint_engine_icon(ui.painter(), icon_rect, c.kind);
+                    if let Some(rgb) = TabColor::ALL.get(c.color as usize).and_then(|tc| tc.rgb()) {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, rgb);
+                    }
+                }
+                ui.label(RichText::new(label).size(TextSize::XS).color(p.accent));
+            });
         }
     }
 
@@ -1895,7 +1967,10 @@ fn render_rows(
                         ui.painter()
                             .rect(card, Radius::MD, bg, Stroke::new(1.0, border), StrokeKind::Inside);
                         if let Some(c) = group_color {
-                            let bar = Rect::from_min_size(card.min, vec2(3.0, card.height()));
+                            let bar = Rect::from_center_size(
+                                pos2(card.left() + 3.0, card.center().y),
+                                vec2(3.0, (card.height() - 8.0).max(8.0)),
+                            );
                             ui.painter().rect_filled(bar, 1.5, c);
                         }
                         let cy = card.center().y;
@@ -2068,7 +2143,10 @@ fn render_rows(
                             trailing_parts.push(config.tags[0].clone());
                         }
                         let trailing = trailing_parts.join(" · ");
-                        let line = Line::show(
+                        let conn_color = TabColor::ALL
+                            .get(config.color as usize)
+                            .and_then(|c| c.rgb());
+                        let line = Line::show_with_accent(
                             ui,
                             *depth,
                             chevron,
@@ -2078,11 +2156,12 @@ fn render_rows(
                             true,
                             is_selected,
                             marks,
+                            conn_color,
                         );
                         let badge_x = line.rect.left() + 27.0 + (*depth as f32 * INDENT);
                         let badge = Rect::from_center_size(
                             pos2(badge_x, line.rect.center().y),
-                            vec2(20.0, 15.0),
+                            vec2(20.0, 16.0),
                         );
                         widgets::engine_badge(ui, badge, config.kind);
                         // Status dot on the badge corner.
@@ -2105,11 +2184,6 @@ fn render_rows(
                                 vec2(9.0, 9.0),
                             );
                             widgets::paint_icon(ui.painter(), star, Icon::StarFilled, p.modified);
-                        }
-                        if let Some(c) = TabColor::ALL.get(config.color as usize).and_then(|c| c.rgb())
-                        {
-                            let bar = Rect::from_min_size(line.rect.min, vec2(2.5, ROW_H));
-                            ui.painter().rect_filled(bar, 1.0, c);
                         }
                         if line.response.clicked() {
                             if has_dbs && !searching && line.chevron_clicked(*depth) {
@@ -2144,6 +2218,9 @@ fn render_rows(
                                     }
                                     if ui.button("New query designer").clicked() {
                                         picked = Some(SidebarAction::NewQueryDesigner(key.clone()));
+                                    }
+                                    if ui.button("ER Diagram").clicked() {
+                                        picked = Some(SidebarAction::OpenErDiagram(key.clone()));
                                     }
                                     if ui.button("Refresh").clicked() {
                                         picked = Some(SidebarAction::Refresh(key.clone()));
@@ -2307,6 +2384,10 @@ fn render_rows(
                             }
                             if ui.button("New query designer").clicked() {
                                 actions.push(SidebarAction::NewQueryDesigner(key.clone()));
+                                ui.close();
+                            }
+                            if ui.button("ER Diagram").clicked() {
+                                actions.push(SidebarAction::OpenErDiagram(key.clone()));
                                 ui.close();
                             }
                             if ui.button("Refresh").clicked() {

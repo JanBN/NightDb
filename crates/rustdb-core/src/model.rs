@@ -70,6 +70,34 @@ pub struct ConnectionConfig {
     pub connect_count: u32,
     /// Manual ordering index.
     pub sort_order: i32,
+    /// Optional SSH tunnel (bastion) configuration for server connections.
+    pub ssh: SshTunnelConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshTunnelConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: SshAuthMethod,
+    pub password: String,
+    pub private_key_path: String,
+    pub passphrase: String,
+}
+
+impl SshTunnelConfig {
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 { 22 } else { self.port }
+    }
 }
 
 #[allow(clippy::derivable_impls)]
@@ -92,11 +120,16 @@ impl ConnectionConfig {
 
     /// Short human description: file name for SQLite, `user@host:port` otherwise.
     pub fn summary(&self) -> String {
-        match self.kind {
-            DbKind::Sqlite => self.file_path.clone(),
+        let base = match self.kind {
+            DbKind::Sqlite => return self.file_path.clone(),
             // No user name means Windows authentication.
             DbKind::Mssql if self.username.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}@{}:{}", self.username, self.host, self.port),
+        };
+        if self.ssh.enabled && !self.ssh.host.is_empty() {
+            format!("{base} (via SSH {})", self.ssh.host)
+        } else {
+            base
         }
     }
 

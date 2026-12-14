@@ -116,6 +116,7 @@ pub enum PendingAction {
     NewQuery,
     NewQueryDesigner,
     DesignTable(TableInfo),
+    OpenErDiagram,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -740,10 +741,44 @@ impl QueryDesignerTab {
     }
 }
 
+pub struct ErDiagramTab {
+    pub id: u64,
+    pub target: Target,
+    pub title: String,
+    pub pinned: bool,
+    pub color: TabColor,
+    pub diagram: rustdb_core::er_diagram::ErDiagram,
+    pub canvas_pan: egui::Vec2,
+    pub zoom: f32,
+    pub fit_pending: bool,
+}
+
+impl ErDiagramTab {
+    pub fn new(
+        id: u64,
+        target: Target,
+        title: String,
+        schema: &DatabaseSchema,
+    ) -> Self {
+        Self {
+            id,
+            target,
+            title,
+            pinned: false,
+            color: TabColor::None,
+            diagram: rustdb_core::er_diagram::ErDiagram::from_schema(schema, None),
+            canvas_pan: egui::Vec2::ZERO,
+            zoom: 1.0,
+            fit_pending: true,
+        }
+    }
+}
+
 pub enum WorkspaceTab {
     Table(Box<TableTab>),
     Query(Box<QueryTab>),
     QueryDesigner(Box<QueryDesignerTab>),
+    ErDiagram(Box<ErDiagramTab>),
 }
 
 impl WorkspaceTab {
@@ -752,6 +787,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.id,
             WorkspaceTab::Query(q) => q.id,
             WorkspaceTab::QueryDesigner(d) => d.id,
+            WorkspaceTab::ErDiagram(e) => e.id,
         }
     }
 
@@ -760,6 +796,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.table.name.clone(),
             WorkspaceTab::Query(q) => q.title.clone(),
             WorkspaceTab::QueryDesigner(d) => d.title.clone(),
+            WorkspaceTab::ErDiagram(e) => e.title.clone(),
         }
     }
 
@@ -768,6 +805,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => &t.target,
             WorkspaceTab::Query(q) => &q.target,
             WorkspaceTab::QueryDesigner(d) => &d.target,
+            WorkspaceTab::ErDiagram(e) => &e.target,
         }
     }
 
@@ -776,6 +814,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.pinned,
             WorkspaceTab::Query(q) => q.pinned,
             WorkspaceTab::QueryDesigner(d) => d.pinned,
+            WorkspaceTab::ErDiagram(e) => e.pinned,
         }
     }
 
@@ -784,6 +823,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.pinned = pinned,
             WorkspaceTab::Query(q) => q.pinned = pinned,
             WorkspaceTab::QueryDesigner(d) => d.pinned = pinned,
+            WorkspaceTab::ErDiagram(e) => e.pinned = pinned,
         }
     }
 
@@ -792,6 +832,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.color,
             WorkspaceTab::Query(q) => q.color,
             WorkspaceTab::QueryDesigner(d) => d.color,
+            WorkspaceTab::ErDiagram(e) => e.color,
         }
     }
 
@@ -800,6 +841,7 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.color = color,
             WorkspaceTab::Query(q) => q.color = color,
             WorkspaceTab::QueryDesigner(d) => d.color = color,
+            WorkspaceTab::ErDiagram(e) => e.color = color,
         }
     }
 
@@ -808,7 +850,9 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => {
                 t.change_count() + t.detail.as_ref().map_or(0, |d| d.change_count())
             }
-            WorkspaceTab::Query(_) | WorkspaceTab::QueryDesigner(_) => 0,
+            WorkspaceTab::Query(_)
+            | WorkspaceTab::QueryDesigner(_)
+            | WorkspaceTab::ErDiagram(_) => 0,
         }
     }
 }

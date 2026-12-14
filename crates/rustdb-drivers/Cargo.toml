@@ -12,6 +12,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mysql_async.workspace = true
 native-tls = "0.2"
 postgres-native-tls = "0.5"
+makiko.workspace = true
 rustdb-core = { path = "../rustdb-core" }
 serde_json.workspace = true
 tiberius.workspace = true

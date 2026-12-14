@@ -117,11 +117,12 @@ fn connection_meta(
     connections: &[ConnectionConfig],
     key: &SessionKey,
     show_server_name: bool,
-) -> (String, Option<Color32>) {
+) -> (String, Option<Color32>, Option<DbKind>) {
     let conn = connections.iter().find(|c| c.id == key.conn_id);
     let color = conn
         .and_then(|c| TabColor::ALL.get(c.color as usize))
         .and_then(|tc| tc.rgb());
+    let kind = conn.map(|c| c.kind);
     let name = if key.database.is_empty() {
         conn.map(|c| c.name.clone())
             .unwrap_or_else(|| "Connection".to_string())
@@ -131,7 +132,7 @@ fn connection_meta(
     } else {
         key.database.clone()
     };
-    (name, color)
+    (name, color, kind)
 }
 
 pub struct TabManager {
@@ -566,7 +567,7 @@ impl TabManager {
                     let groups = group_tab_indices(tabs, &visible_indices);
                     let num_groups = groups.len();
                     for group in groups {
-                        let (db_label, conn_rgb) = connection_meta(
+                        let (db_label, conn_rgb, conn_kind) = connection_meta(
                             tab_ctx.connections,
                             &group.key,
                             tab_ctx.show_server_name_in_tab_group,
@@ -727,15 +728,23 @@ impl TabManager {
                             let start_x = (hdr_rect.left() + 6.0)
                                 .max(hdr_rect.left() + (group_w - close_btn_area_w - total_content_w) * 0.5);
                             let icon_rect = Rect::from_center_size(
-                                pos2(start_x + 5.5, hdr_rect.center().y),
-                                vec2(11.0, 11.0),
+                                pos2(start_x + 6.0, hdr_rect.center().y),
+                                vec2(12.0, 12.0),
                             );
-                            paint_icon(
-                                ui.painter(),
-                                icon_rect,
-                                Icon::Database,
-                                conn_rgb.unwrap_or(hdr_fg),
-                            );
+                            if let Some(kind) = conn_kind {
+                                crate::widgets::paint_engine_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    kind,
+                                );
+                            } else {
+                                paint_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    Icon::Database,
+                                    conn_rgb.unwrap_or(hdr_fg),
+                                );
+                            }
                             ui.painter().galley(
                                 pos2(
                                     start_x + 15.0,
@@ -1323,7 +1332,7 @@ fn render_single_tab(
                 _ => format!("SELECT * FROM {name} LIMIT 100;"),
             })
         }
-        WorkspaceTab::Query(_) => None,
+        WorkspaceTab::Query(_) | WorkspaceTab::ErDiagram(_) => None,
         WorkspaceTab::QueryDesigner(d) => {
             let sql = d.generated_sql();
             if sql.is_empty() { None } else { Some(sql) }

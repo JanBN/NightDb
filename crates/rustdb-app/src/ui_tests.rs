@@ -537,3 +537,79 @@ fn window_walkthrough() {
     h.step();
     assert!(app(&mut h).sidebar.connections_open);
 }
+
+#[test]
+fn query_designer_splitter_resizes() {
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+    app(&mut h).new_query_designer();
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "qd-01-open");
+
+    let (before_ratio, cols_rect) = {
+        let cols_rect = h
+            .get_all_by_label("Columns")
+            .max_by_key(|n| n.rect().left() as i32)
+            .unwrap()
+            .rect();
+        let tab = app(&mut h)
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                WorkspaceTab::QueryDesigner(d) => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        (tab.split_ratio, cols_rect)
+    };
+    assert!(
+        cols_rect.top() > 400.0,
+        "bottom pane should start below the canvas (~54% height), got {cols_rect:?}"
+    );
+
+    // Drag just above the Columns tab bar (where the splitter is) downward.
+    let drag_start = pos2(cols_rect.center().x, cols_rect.top() - 7.0);
+    let drag_end = pos2(cols_rect.center().x, cols_rect.top() + 80.0);
+    h.event(Event::PointerMoved(drag_start));
+    h.step();
+    button(&mut h, drag_start, true);
+    h.step();
+    h.event(Event::PointerMoved(drag_end));
+    h.step();
+    button(&mut h, drag_end, false);
+    for _ in 0..3 {
+        h.step();
+    }
+    shot(&mut h, "qd-02-after-drag");
+
+    let (after_ratio, after_cols_rect) = {
+        let after_cols_rect = h
+            .get_all_by_label("Columns")
+            .max_by_key(|n| n.rect().left() as i32)
+            .unwrap()
+            .rect();
+        let tab = app(&mut h)
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                WorkspaceTab::QueryDesigner(d) => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        (tab.split_ratio, after_cols_rect)
+    };
+    assert!(
+        after_ratio > before_ratio + 0.05,
+        "splitter drag down should increase split_ratio: before={before_ratio}, after={after_ratio}"
+    );
+    assert!(
+        after_cols_rect.top() > cols_rect.top() + 40.0,
+        "bottom pane should move down after drag: before={cols_rect:?}, after={after_cols_rect:?}"
+    );
+}

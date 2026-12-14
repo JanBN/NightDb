@@ -62,12 +62,16 @@ pub fn show(
     let top_h = (avail_h * tab.split_ratio).clamp(min_top, max_top);
     let avail_w = ui.available_width();
 
-    // Top diagram canvas with explicit height so the splitter below is always reachable.
-    let (canvas_rect, _) = ui.allocate_exact_size(vec2(avail_w, top_h), Sense::hover());
-    ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
-        ui.set_clip_rect(canvas_rect);
-        diagram_canvas(ui, tab, schema);
-    });
+    // Top diagram canvas with explicit height so the splitter below is always placed at top_h.
+    ui.allocate_ui_with_layout(
+        vec2(avail_w, top_h),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_size(vec2(avail_w, top_h));
+            ui.set_clip_rect(ui.max_rect());
+            diagram_canvas(ui, tab, schema);
+        },
+    );
 
     // Explicit draggable horizontal splitter between Diagram and Columns/SQL/Results.
     let (splitter_rect, splitter_resp) =
@@ -101,9 +105,15 @@ pub fn show(
 
     // Bottom pane (Columns / SQL / Results).
     let bottom_rect = ui.available_rect_before_wrap();
-    ui.scope_builder(egui::UiBuilder::new().max_rect(bottom_rect), |ui| {
-        bottom_pane(ui, tab, actions);
-    });
+    ui.allocate_ui_with_layout(
+        bottom_rect.size(),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_size(bottom_rect.size());
+            ui.set_clip_rect(ui.max_rect());
+            bottom_pane(ui, tab, actions);
+        },
+    );
 
     // Modals / Popovers.
     add_table_window(ui, tab, schema);

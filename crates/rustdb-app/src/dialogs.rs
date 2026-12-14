@@ -1,6 +1,6 @@
 //! Modal dialogs: connection editor, change review and confirmations.
 use egui::{RichText, Ui};
-use rustdb_core::model::{ConnectionConfig, DbKind, new_connection_id};
+use rustdb_core::model::{ConnectionConfig, DbKind, SshAuthMethod, new_connection_id};
 
 use crate::editor::code_view;
 use crate::fonts::semibold;
@@ -10,6 +10,7 @@ use crate::widgets::{self, Icon};
 pub struct ConnectionForm {
     pub config: ConnectionConfig,
     port: String,
+    ssh_port: String,
     tags_input: String,
     uri_input: String,
     show_uri_import: bool,
@@ -28,6 +29,7 @@ impl ConnectionForm {
                 ..Default::default()
             },
             port: String::new(),
+            ssh_port: String::new(),
             tags_input: String::new(),
             uri_input: String::new(),
             show_uri_import: false,
@@ -44,6 +46,11 @@ impl ConnectionForm {
                 String::new()
             } else {
                 config.port.to_string()
+            },
+            ssh_port: if config.ssh.port == 0 {
+                String::new()
+            } else {
+                config.ssh.port.to_string()
             },
             tags_input: config.tags_csv(),
             uri_input: String::new(),
@@ -83,6 +90,29 @@ impl ConnectionForm {
                     .parse()
                     .map_err(|_| "Port must be a number between 1 and 65535".to_string())?
             };
+            if c.ssh.enabled {
+                if c.ssh.host.trim().is_empty() {
+                    return Err("Enter the SSH host".into());
+                }
+                if c.ssh.username.trim().is_empty() {
+                    return Err("Enter the SSH username".into());
+                }
+                c.ssh.port = if self.ssh_port.trim().is_empty() {
+                    22
+                } else {
+                    self.ssh_port
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| "SSH port must be a number between 1 and 65535".to_string())?
+                };
+                if c.ssh.auth_method == SshAuthMethod::PrivateKey
+                    && c.ssh.private_key_path.trim().is_empty()
+                {
+                    return Err("Choose an SSH private key file".into());
+                }
+            }
         }
         if c.name.trim().is_empty() {
             c.name = if c.kind == DbKind::Sqlite {
@@ -183,14 +213,61 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
             (DbKind::Mysql, "MySQL / MariaDB"),
             (DbKind::Mssql, "SQL Server"),
         ];
-        if let Some(kind) = widgets::segmented(ui, form.config.kind, &engines) {
-            form.config.kind = kind;
-            form.port.clear();
-            form.test_result = None;
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (kind, label) in engines {
+                let active = form.config.kind == kind;
+                let font = if active {
+                    crate::fonts::semibold(TextSize::SM)
+                } else {
+                    egui::FontId::proportional(TextSize::SM)
+                };
+                let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+                let size = egui::vec2(galley.size().x + 34.0, 26.0);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                let fill = if active {
+                    p.selected
+                } else if resp.hovered() {
+                    p.hover
+                } else {
+                    p.control
+                };
+                let border = if active {
+                    widgets::engine_color(kind).gamma_multiply(0.55)
+                } else {
+                    p.border
+                };
+                ui.painter().rect(
+                    rect,
+                    crate::theme::Radius::SM,
+                    fill,
+                    egui::Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    egui::vec2(13.0, 13.0),
+                );
+                widgets::paint_engine_icon(ui.painter(), icon_rect, kind);
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    if active { p.text } else { p.text_dim },
+                );
+                if resp.clicked() {
+                    form.config.kind = kind;
+                    form.port.clear();
+                    form.test_result = None;
+                }
+            }
+        });
         ui.add_space(Space::MD);
         let c = &mut form.config;
         let mut create = false;
+        egui::ScrollArea::vertical()
+            .max_height(540.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
         egui::Grid::new("connection-fields")
             .num_columns(2)
             .spacing([Space::MD, Space::SM])
@@ -240,6 +317,66 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                     ui.label(RichText::new("TLS").color(p.text_dim));
                     ui.checkbox(&mut c.ssl, "Require an encrypted, verified connection");
                     ui.end_row();
+                    ui.label(RichText::new("SSH Tunnel").color(p.text_dim));
+                    ui.checkbox(&mut c.ssh.enabled, "Connect through an SSH bastion host");
+                    ui.end_row();
+                    if c.ssh.enabled {
+                        field(ui, "SSH Host", &mut c.ssh.host, "bastion.example.com", false);
+                        field(ui, "SSH Port", &mut form.ssh_port, "22", false);
+                        field(ui, "SSH User", &mut c.ssh.username, "ubuntu", false);
+                        ui.label(RichText::new("SSH Auth").color(p.text_dim));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut c.ssh.auth_method,
+                                SshAuthMethod::Password,
+                                "Password",
+                            );
+                            ui.radio_value(
+                                &mut c.ssh.auth_method,
+                                SshAuthMethod::PrivateKey,
+                                "Private key",
+                            );
+                        });
+                        ui.end_row();
+                        match c.ssh.auth_method {
+                            SshAuthMethod::Password => {
+                                field(ui, "SSH Password", &mut c.ssh.password, "", true);
+                            }
+                            SshAuthMethod::PrivateKey => {
+                                ui.label(RichText::new("Key File").color(p.text_dim));
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut c.ssh.private_key_path)
+                                            .hint_text(r"C:\Users\you\.ssh\id_ed25519")
+                                            .desired_width(220.0),
+                                    );
+                                    if widgets::icon_text_button(
+                                        ui,
+                                        Icon::Folder,
+                                        "Browse…",
+                                        false,
+                                        None,
+                                    )
+                                    .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("SSH Keys", &["pem", "key", "pub"])
+                                            .add_filter("All files", &["*"])
+                                            .pick_file()
+                                    {
+                                        c.ssh.private_key_path = path.display().to_string();
+                                    }
+                                });
+                                ui.end_row();
+                                field(
+                                    ui,
+                                    "Passphrase",
+                                    &mut c.ssh.passphrase,
+                                    "Optional key passphrase",
+                                    true,
+                                );
+                            }
+                        }
+                    }
                 }
                 ui.label(RichText::new("Safety").color(p.text_dim));
                 ui.horizontal(|ui| {
@@ -299,6 +436,7 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                 });
                 ui.end_row();
             });
+        });
         if create {
             match form.finished() {
                 Ok(config) => result = FormResult::CreateFile(config),

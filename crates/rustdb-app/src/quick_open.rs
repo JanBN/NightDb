@@ -253,10 +253,8 @@ pub fn show(
                     );
                     widgets::paint_icon(ui.painter(), icon, glyph, color);
 
-                    let mut context = connections
-                        .iter()
-                        .find(|c| c.id == key.conn_id)
-                        .map_or(String::new(), |c| c.name.clone());
+                    let conn = connections.iter().find(|c| c.id == key.conn_id);
+                    let mut context = conn.map_or(String::new(), |c| c.name.clone());
                     if !key.database.is_empty() {
                         context = format!("{context} / {}", key.database);
                     }
@@ -277,11 +275,21 @@ pub fn show(
                         context,
                         p.text_dim,
                     );
+                    let text_right_limit = if let Some(c) = conn {
+                        let eng_rect = egui::Rect::from_center_size(
+                            pos2(right - 12.0, rect.center().y),
+                            vec2(12.0, 12.0),
+                        );
+                        widgets::paint_engine_icon(ui.painter(), eng_rect, c.kind);
+                        right - 22.0
+                    } else {
+                        right
+                    };
 
                     // A long name must not run under the context on the right.
                     let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
                         rect.min,
-                        pos2(right - Space::SM, rect.bottom()),
+                        pos2(text_right_limit - Space::SM, rect.bottom()),
                     ));
                     let name = painter.layout_job(marked(
                         &entry.label,

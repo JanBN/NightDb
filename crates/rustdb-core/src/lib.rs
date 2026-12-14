@@ -1,5 +1,6 @@
 pub mod changes;
 pub mod driver;
+pub mod er_diagram;
 pub mod export;
 pub mod filter;
 pub mod model;

@@ -620,7 +620,7 @@ pub fn tab_strip(
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(middle)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
     child.set_clip_rect(middle.intersect(ui.clip_rect()));
     child.spacing_mut().scroll = tab_scroll_style();
@@ -636,7 +636,7 @@ pub fn tab_strip(
                     ui.scroll_with_delta(vec2(dy, 0.0));
                 }
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 add_tabs(ui);
             });
@@ -827,25 +827,113 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, items: &[(T, &str
     clicked
 }
 
-/// Small coloured engine mark used for connections.
-pub fn engine_badge(ui: &Ui, rect: Rect, kind: DbKind) {
-    let color = match kind {
+/// Signature brand colour for a database engine.
+pub fn engine_color(kind: DbKind) -> Color32 {
+    match kind {
         DbKind::Sqlite => Color32::from_rgb(56, 139, 253),
-        DbKind::Postgres => Color32::from_rgb(99, 102, 241),
+        DbKind::Postgres => Color32::from_rgb(77, 124, 204),
         DbKind::Mysql => Color32::from_rgb(234, 138, 30),
         DbKind::Mssql => Color32::from_rgb(204, 41, 39),
+    }
+}
+
+/// Paint a crisp, engine-specific vector icon centered in `rect` using its brand colour.
+pub fn paint_engine_icon(painter: &Painter, rect: Rect, kind: DbKind) {
+    paint_engine_icon_with_color(painter, rect, kind, engine_color(kind));
+}
+
+/// Paint a crisp, engine-specific vector icon centered in `rect` with an explicit colour.
+pub fn paint_engine_icon_with_color(
+    painter: &Painter,
+    rect: Rect,
+    kind: DbKind,
+    color: Color32,
+) {
+    let c = rect.center();
+    let scale = (rect.size().min_elem() / 16.0).clamp(0.65, 1.8);
+    let at = |x: f32, y: f32| pos2(c.x + x * scale, c.y + y * scale);
+    let s = Stroke::new((1.45 * scale).max(1.1), color);
+    let thin = Stroke::new((1.15 * scale).max(0.95), color);
+    let line = |pts: &[(f32, f32)], stroke: Stroke| {
+        painter.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     };
-    ui.painter().rect_filled(rect, Radius::SM, color.gamma_multiply(0.18));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        match kind {
-            DbKind::Sqlite => "SL",
-            DbKind::Postgres => "PG",
-            DbKind::Mysql => "MY",
-            DbKind::Mssql => "MS",
-        },
-        semibold(9.5),
-        color,
+
+    match kind {
+        DbKind::Sqlite => {
+            // Document/cylinder base with diagonal feather quill motif.
+            let body = Rect::from_min_max(at(-4.5, -5.0), at(4.5, 5.0));
+            painter.rect_filled(body, 2.0 * scale, color.gamma_multiply(0.14));
+            painter.rect_stroke(body, 2.0 * scale, thin, StrokeKind::Middle);
+            // Feather spine & barbs
+            line(&[(-2.5, 3.0), (2.8, -3.2)], s);
+            line(&[(-0.2, 0.2), (-2.2, -1.0)], thin);
+            line(&[(1.2, -1.4), (-0.8, -2.5)], thin);
+        }
+        DbKind::Postgres => {
+            // Stylized elephant head, ear & curved trunk.
+            let head = Rect::from_min_max(at(-4.2, -4.5), at(3.8, 1.8));
+            painter.rect_filled(head, 3.0 * scale, color.gamma_multiply(0.14));
+            painter.rect_stroke(head, 3.0 * scale, thin, StrokeKind::Middle);
+            // Ear on the left
+            line(&[(-2.8, -3.2), (-5.2, -1.2), (-4.6, 1.8), (-2.5, 1.5)], thin);
+            // Trunk curving down and right
+            line(&[(1.4, 1.6), (1.4, 4.6), (3.4, 5.0), (4.2, 3.8)], s);
+            // Eye dot
+            painter.circle_filled(at(1.2, -1.8), 0.95 * scale, color);
+        }
+        DbKind::Mysql => {
+            // Stylized leaping dolphin arc & dorsal fin.
+            let arc_pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    let x = -5.0 + t * 9.8;
+                    let y = 3.2 - (t * std::f32::consts::PI).sin() * 6.4;
+                    at(x, y)
+                })
+                .collect();
+            painter.add(Shape::line(arc_pts, s));
+            // Belly curve
+            let belly_pts: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let t = i as f32 / 12.0;
+                    let x = -3.4 + t * 6.8;
+                    let y = 3.6 - (t * std::f32::consts::PI).sin() * 3.0;
+                    at(x, y)
+                })
+                .collect();
+            painter.add(Shape::line(belly_pts, thin));
+            // Dorsal fin
+            line(&[(-0.6, -2.8), (-2.2, -5.2), (1.2, -2.6)], thin);
+            // Tail fluke
+            line(&[(4.5, 2.8), (5.6, 1.4)], thin);
+            line(&[(4.5, 2.8), (5.4, 4.4)], thin);
+        }
+        DbKind::Mssql => {
+            // Three-tier red server/database stack.
+            for (idx, y) in [-3.8_f32, -0.5, 2.8].iter().enumerate() {
+                let tier = Rect::from_min_max(at(-4.8, *y - 1.2), at(4.8, *y + 1.2));
+                let alpha = if idx == 0 { 0.24 } else { 0.14 };
+                painter.rect_filled(tier, 1.4 * scale, color.gamma_multiply(alpha));
+                painter.rect_stroke(tier, 1.4 * scale, thin, StrokeKind::Middle);
+                // Small activity LED on the left of each tier
+                painter.circle_filled(at(-3.0, *y), 0.75 * scale, color);
+            }
+        }
+    }
+}
+
+/// Small coloured engine mark used for connections.
+pub fn engine_badge(ui: &Ui, rect: Rect, kind: DbKind) {
+    let color = engine_color(kind);
+    ui.painter()
+        .rect_filled(rect, Radius::SM, color.gamma_multiply(0.14));
+    ui.painter().rect_stroke(
+        rect,
+        Radius::SM,
+        Stroke::new(1.0, color.gamma_multiply(0.32)),
+        StrokeKind::Inside,
     );
+    let icon_size = (rect.size().min_elem() - 2.0).clamp(10.0, 18.0);
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(icon_size, icon_size));
+    paint_engine_icon_with_color(ui.painter(), icon_rect, kind, color);
 }

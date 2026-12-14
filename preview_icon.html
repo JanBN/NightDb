@@ -3,17 +3,17 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>RustDB — 150 SVG App Icon Concepts</title>
+<title>RustDB — Varianty ikony #151</title>
 <style>
   :root {
-    --bg: #0b0f17;
-    --surface: #131a26;
-    --surface-hover: #1a2333;
-    --border: #243044;
-    --text: #e2e8f0;
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-hover: #273549;
+    --border: #334155;
+    --text: #f1f5f9;
     --muted: #94a3b8;
     --accent: #f97316;
-    --accent-soft: rgba(249, 115, 22, 0.14);
+    --accent-soft: rgba(249, 115, 22, 0.16);
   }
   * { box-sizing: border-box; }
   body {
@@ -27,7 +27,7 @@
     position: sticky;
     top: 0;
     z-index: 30;
-    background: rgba(11, 15, 23, 0.9);
+    background: rgba(15, 23, 42, 0.92);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border);
     padding: 14px 24px;
@@ -38,8 +38,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    max-width: 1500px;
-    margin: 0 auto 12px;
+    max-width: 1540px;
+    margin: 0 auto 10px;
   }
   .title-wrap h1 {
     margin: 0;
@@ -52,11 +52,11 @@
   .badge {
     font-size: 12px;
     font-weight: 600;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
-    border: 1px solid rgba(249, 115, 22, 0.35);
+    border: 1px solid rgba(249, 115, 22, 0.4);
   }
   .title-wrap p {
     margin: 3px 0 0;
@@ -76,7 +76,7 @@
     padding: 7px 12px;
     border-radius: 8px;
     font-size: 13px;
-    width: 210px;
+    width: 200px;
     outline: none;
   }
   input[type="search"]:focus { border-color: var(--accent); }
@@ -94,7 +94,7 @@
     padding: 6px 10px;
     font-size: 12px;
     cursor: pointer;
-    font-weight: 500;
+    font-weight: 600;
   }
   .btn-group button.active {
     background: var(--accent);
@@ -104,7 +104,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    max-width: 1500px;
+    max-width: 1540px;
     margin: 0 auto;
   }
   .cat-pill {
@@ -117,7 +117,7 @@
     cursor: pointer;
     transition: all .15s;
   }
-  .cat-pill:hover { color: var(--text); border-color: #3b4d6b; }
+  .cat-pill:hover { color: var(--text); border-color: #475569; }
   .cat-pill.active {
     background: var(--accent-soft);
     color: var(--accent);
@@ -125,13 +125,13 @@
     font-weight: 600;
   }
   main {
-    max-width: 1500px;
+    max-width: 1540px;
     margin: 0 auto;
     padding: 20px 24px 60px;
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
     gap: 14px;
   }
   .card {
@@ -165,8 +165,8 @@
     color: var(--muted);
   }
   .preview-box {
-    width: 112px;
-    height: 112px;
+    width: 116px;
+    height: 116px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -174,20 +174,19 @@
     margin: 12px 0 10px;
     transition: background .15s;
   }
-  body.bg-light .preview-box { background: #f1f5f9; }
+  body.bg-light .preview-box { background: #f8fafc; }
+  body.bg-dark .preview-box { background: #090d16; }
   body.bg-checker .preview-box {
+    background-color: #1e293b;
     background-image:
-      linear-gradient(45deg, #1e293b 25%, transparent 25%),
-      linear-gradient(-45deg, #1e293b 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, #1e293b 75%),
-      linear-gradient(-45deg, transparent 75%, #1e293b 75%);
+      linear-gradient(45deg, #293548 25%, transparent 25%),
+      linear-gradient(-45deg, #293548 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #293548 75%),
+      linear-gradient(-45deg, transparent 75%, #293548 75%);
     background-size: 16px 16px;
     background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   }
-  .preview-box svg {
-    display: block;
-    transition: width .15s, height .15s;
-  }
+  .preview-box svg { display: block; transition: width .15s, height .15s; }
   .card-name {
     font-size: 12px;
     font-weight: 600;
@@ -201,7 +200,6 @@
     text-align: center;
   }
 
-  /* Modal */
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -253,7 +251,7 @@
     justify-content: space-around;
     gap: 12px;
   }
-  .size-panel.dark { background: #0b0f17; border: 1px solid var(--border); }
+  .size-panel.dark { background: #090d16; border: 1px solid var(--border); }
   .size-panel.light { background: #f8fafc; color: #0f172a; }
   .size-item {
     display: flex;
@@ -270,7 +268,7 @@
     justify-content: flex-end;
   }
   .action-btn {
-    background: #1e293b;
+    background: #0f172a;
     border: 1px solid var(--border);
     color: var(--text);
     padding: 8px 14px;
@@ -303,25 +301,25 @@
   .toast.show { opacity: 1; transform: translateY(0); }
 </style>
 </head>
-<body>
+<body class="bg-checker">
 <header>
   <div class="header-top">
     <div class="title-wrap">
-      <h1>RustDB Icon Gallery <span class="badge">150 SVG návrhov</span></h1>
-      <p>Klikni na ikonu pre detail v rôznych veľkostiach (16px – 128px). Po výbere mi napíš číslo (napr. <strong>#042</strong>).</p>
+      <h1>RustDB — Varianty ikony #151 <span class="badge">48 variantov</span></h1>
+      <p>Všetky varianty vychádzajú z #151 (voľný 3D valec bez pozadia). Klikni pre náhľad 16px–104px a napíš mi ID (napr. <strong>V17</strong>).</p>
     </div>
     <div class="controls">
-      <input id="search" type="search" placeholder="Hľadať názov alebo #číslo..." />
+      <input id="search" type="search" placeholder="Hľadať variant alebo V..." />
       <div class="btn-group" id="size-group" title="Veľkosť náhľadu">
         <button data-size="32">32px</button>
         <button data-size="48">48px</button>
         <button data-size="64">64px</button>
-        <button data-size="88" class="active">88px</button>
+        <button data-size="96" class="active">96px</button>
       </div>
       <div class="btn-group" id="bg-group" title="Pozadie náhľadu">
-        <button data-bg="dark" class="active">Dark</button>
+        <button data-bg="checker" class="active">Transparent</button>
         <button data-bg="light">Light</button>
-        <button data-bg="checker">Grid</button>
+        <button data-bg="dark">Dark</button>
       </div>
     </div>
   </div>
@@ -335,7 +333,7 @@
 <div class="modal-backdrop" id="modal">
   <div class="modal">
     <div class="modal-head">
-      <h2 id="modal-title">#001 — Name</h2>
+      <h2 id="modal-title">V01 — Name</h2>
       <button class="close-btn" id="modal-close">Zavrieť ✕</button>
     </div>
     <div class="sizes-row">
@@ -344,7 +342,7 @@
     </div>
     <div class="modal-actions">
       <button class="action-btn" id="copy-svg">Kopírovať SVG</button>
-      <button class="action-btn primary" id="select-icon">Vybrať túto ikonu (skopíruje číslo)</button>
+      <button class="action-btn primary" id="select-icon">Vybrať tento variant (skopíruje ID)</button>
     </div>
   </div>
 </div>
@@ -352,336 +350,138 @@
 <div class="toast" id="toast">Skopírované!</div>
 
 <script>
-const CATEGORIES = [
-  "All",
-  "Database Cylinders",
-  "Rust Gear + DB",
-  "Data Grid & Tables",
-  "Speed & Lightning",
-  "Forge & Crustacean",
-  "Monograms (R / DB)",
-  "Hex & Isometric",
-  "SQL & Inspector",
-  "Vault & Native",
-  "Minimalist & Swiss"
-];
-
-// Helper to build SVG wrapper with unique gradient IDs per icon
 let _gid = 0;
 function uid(prefix = "g") { return `${prefix}_${++_gid}`; }
-
-function svgWrap(inner, bg = null) {
-  return `<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">${bg ? bg : ""}${inner}</svg>`;
+function svgWrap(inner) {
+  return `<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">${inner}</svg>`;
 }
-
-function squircle(fill, stroke = "none", sw = 0) {
-  return `<rect x="8" y="8" width="112" height="112" rx="26" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`;
-}
-
-function hexBg(fill, stroke = "none", sw = 0) {
-  return `<polygon points="64,6 114,35 114,93 64,122 14,93 14,35" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"/>`;
-}
-
-function circleBg(fill, stroke = "none", sw = 0) {
-  return `<circle cx="64" cy="64" r="56" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`;
-}
-
 function gradLin(id, c1, c2, x1="0%", y1="0%", x2="100%", y2="100%") {
   return `<defs><linearGradient id="${id}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>`;
 }
-
-function grad3(id, c1, c2, c3, x1="0%", y1="0%", x2="100%", y2="100%") {
-  return `<defs><linearGradient id="${id}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"><stop offset="0%" stop-color="${c1}"/><stop offset="50%" stop-color="${c2}"/><stop offset="100%" stop-color="${c3}"/></linearGradient></defs>`;
+function gradH(id, c1, c2, c3) {
+  return `<defs><linearGradient id="${id}" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="${c1}"/><stop offset="35%" stop-color="${c2}"/><stop offset="100%" stop-color="${c3}"/></linearGradient></defs>`;
 }
-
+function dbCylinder(cx, topY, rx, ry, h, bodyFill, topFill, stroke = "none", sw = 0) {
+  const botY = topY + h;
+  return `<path d="M${cx - rx},${topY} L${cx - rx},${botY} A${rx},${ry} 0 0,0 ${cx + rx},${botY} L${cx + rx},${topY} Z" fill="${bodyFill}" stroke="${stroke}" stroke-width="${sw}"/><ellipse cx="${cx}" cy="${topY}" rx="${rx}" ry="${ry}" fill="${topFill}" stroke="${stroke}" stroke-width="${sw}"/>`;
+}
+function dbStack(cx, y, rx, ry, gap, count, bodyFill, topFill, stroke = "none", sw = 0, hRatio = 0.72) {
+  let s = "";
+  for (let i = count - 1; i >= 0; i--) {
+    s += dbCylinder(cx, y + i * gap, rx, ry, gap * hRatio, bodyFill, topFill, stroke, sw);
+  }
+  return s;
+}
 function gearPath(cx, cy, rOuter, rInner, teeth, holeR = 0) {
   let d = "";
   const step = (Math.PI * 2) / (teeth * 2);
   for (let i = 0; i < teeth * 2; i++) {
-    const a1 = i * step - step * 0.35;
-    const a2 = i * step + step * 0.35;
+    const a1 = i * step - step * 0.35, a2 = i * step + step * 0.35;
     const r = i % 2 === 0 ? rOuter : rInner;
-    const x1 = cx + Math.cos(a1) * r;
-    const y1 = cy + Math.sin(a1) * r;
-    const x2 = cx + Math.cos(a2) * r;
-    const y2 = cy + Math.sin(a2) * r;
+    const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
+    const x2 = cx + Math.cos(a2) * r, y2 = cy + Math.sin(a2) * r;
     d += (i === 0 ? `M${x1.toFixed(1)},${y1.toFixed(1)} ` : `L${x1.toFixed(1)},${y1.toFixed(1)} `) + `L${x2.toFixed(1)},${y2.toFixed(1)} `;
   }
   d += "Z";
-  if (holeR > 0) {
-    d += ` M${cx + holeR},${cy} A${holeR},${holeR} 0 1,0 ${cx - holeR},${cy} A${holeR},${holeR} 0 1,0 ${cx + holeR},${cy} Z`;
-  }
+  if (holeR > 0) d += ` M${cx + holeR},${cy} A${holeR},${holeR} 0 1,0 ${cx - holeR},${cy} A${holeR},${holeR} 0 1,0 ${cx + holeR},${cy} Z`;
   return d;
-}
-
-function dbCylinder(cx, topY, rx, ry, h, bodyFill, topFill, stroke = "none", sw = 0) {
-  const botY = topY + h;
-  return `
-    <path d="M${cx - rx},${topY} L${cx - rx},${botY} A${rx},${ry} 0 0,0 ${cx + rx},${botY} L${cx + rx},${topY} Z" fill="${bodyFill}" stroke="${stroke}" stroke-width="${sw}"/>
-    <ellipse cx="${cx}" cy="${topY}" rx="${rx}" ry="${ry}" fill="${topFill}" stroke="${stroke}" stroke-width="${sw}"/>
-  `;
-}
-
-function dbStack(cx, y, rx, ry, gap, count, fill, topFill, stroke = "none", sw = 0) {
-  let s = "";
-  for (let i = count - 1; i >= 0; i--) {
-    const yy = y + i * gap;
-    s += dbCylinder(cx, yy, rx, ry, gap * 0.72, fill, topFill, stroke, sw);
-  }
-  return s;
 }
 
 const ICONS = [];
 function add(cat, name, svg) {
-  const id = String(ICONS.length + 1).padStart(3, "0");
+  const id = "V" + String(ICONS.length + 1).padStart(2, "0");
   ICONS.push({ id, cat, name, svg });
 }
 
 // ============================================================================
-// 1. DATABASE CYLINDERS (001 - 015)
+// 1. FARBY & GRADIENTY (V01 - V12)
 // ============================================================================
 (() => {
-  const C = "Database Cylinders";
+  const C = "Farby & Gradienty";
   let g;
 
-  g = uid(); add(C, "Classic Rust Stack", svgWrap(gradLin(g, "#1e293b", "#0f172a") + squircle(`url(#${g})`, "#334155", 2) + dbStack(64, 34, 32, 10, 22, 3, "#ea580c", "#fb923c")));
-  g = uid(); add(C, "Copper Glow Cylinder", svgWrap(gradLin(g, "#ff7e38", "#b91c1c") + squircle(`url(#${g})`) + dbStack(64, 34, 30, 9, 21, 3, "rgba(255,255,255,0.22)", "#fff")));
-  g = uid(); add(C, "Cyan Core Stack", svgWrap(gradLin(g, "#0f172a", "#090d16") + squircle(`url(#${g})`, "#1e293b", 2) + dbStack(64, 34, 32, 10, 22, 3, "#0284c7", "#38bdf8") + `<circle cx="86" cy="52" r="3" fill="#fff"/><circle cx="86" cy="74" r="3" fill="#fff"/>`));
-  g = uid(); add(C, "Ringed Disks", svgWrap(squircle("#111827", "#374151", 2) + `<ellipse cx="64" cy="36" rx="34" ry="11" fill="none" stroke="#f97316" stroke-width="5"/><path d="M30,36 v22 a34,11 0 0,0 68,0 v-22" fill="none" stroke="#fb923c" stroke-width="5"/><path d="M30,58 v22 a34,11 0 0,0 68,0 v-22" fill="none" stroke="#ea580c" stroke-width="5"/>`));
-  g = uid(); add(C, "Segmented Slices", svgWrap(gradLin(g, "#f97316", "#c2410c") + squircle(`url(#${g})`) + `<ellipse cx="64" cy="35" rx="30" ry="9" fill="#fff"/><rect x="34" y="45" width="60" height="12" rx="6" fill="#fff" opacity=".9"/><rect x="34" y="63" width="60" height="12" rx="6" fill="#fff" opacity=".75"/><rect x="34" y="81" width="60" height="12" rx="6" fill="#fff" opacity=".6"/>`));
-  g = uid(); add(C, "Floating Trio", svgWrap(squircle("#0f172a") + dbCylinder(64, 78, 30, 9, 14, "#334155", "#475569") + dbCylinder(64, 56, 30, 9, 14, "#ea580c", "#fb923c") + dbCylinder(64, 34, 30, 9, 14, "#f59e0b", "#fcd34d")));
-  g = uid(); add(C, "Emerald Vault Stack", svgWrap(gradLin(g, "#064e3b", "#022c22") + squircle(`url(#${g})`, "#10b981", 2) + dbStack(64, 34, 30, 9, 21, 3, "#10b981", "#6ee7b7")));
-  g = uid(); add(C, "Split Half Cylinder", svgWrap(squircle("#18181b") + `<path d="M32,38 A32,10 0 0,1 64,28 L64,96 A32,10 0 0,1 32,86 Z" fill="#f97316"/><path d="M64,28 A32,10 0 0,1 96,38 L96,86 A32,10 0 0,1 64,96 Z" fill="#38bdf8"/><ellipse cx="64" cy="38" rx="32" ry="10" fill="#fed7aa" opacity=".85"/>`));
-  g = uid(); add(C, "Indigo Glass DB", svgWrap(gradLin(g, "#4f46e5", "#7c3aed") + squircle(`url(#${g})`) + dbStack(64, 34, 30, 9, 21, 3, "rgba(255,255,255,0.28)", "rgba(255,255,255,0.85)", "#fff", 1.5)));
-  g = uid(); add(C, "Twin Sync Cylinders", svgWrap(squircle("#0f172a", "#334155", 2) + dbStack(44, 40, 19, 6, 16, 3, "#f97316", "#fdba74") + dbStack(84, 40, 19, 6, 16, 3, "#0ea5e9", "#7dd3fc")));
-  g = uid(); add(C, "Notched Data Drum", svgWrap(squircle("#1e1b4b") + dbCylinder(64, 34, 32, 11, 56, "#4338ca", "#818cf8") + `<path d="M40,56 H88 M40,72 H88" stroke="#1e1b4b" stroke-width="5" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Neon Wire Cylinder", svgWrap(squircle("#09090b", "#27272a", 2) + `<ellipse cx="64" cy="34" rx="30" ry="10" fill="none" stroke="#f97316" stroke-width="3.5"/><path d="M34,34 v54 a30,10 0 0,0 60,0 v-54" fill="none" stroke="#f97316" stroke-width="3.5"/><path d="M34,52 a30,10 0 0,0 60,0 M34,70 a30,10 0 0,0 60,0" fill="none" stroke="#38bdf8" stroke-width="3"/>`));
-  g = uid(); add(C, "Silver & Rust Stack", svgWrap(squircle("#1e293b") + dbCylinder(64, 72, 32, 10, 18, "#64748b", "#94a3b8") + dbCylinder(64, 52, 32, 10, 18, "#94a3b8", "#cbd5e1") + dbCylinder(64, 32, 32, 10, 18, "#ea580c", "#fb923c")));
-  g = uid(); add(C, "Circle Badge Stack", svgWrap(gradLin(g, "#f97316", "#db2777") + circleBg(`url(#${g})`) + dbStack(64, 36, 28, 8, 19, 3, "rgba(15,23,42,0.55)", "#fff")));
-  g = uid(); add(C, "Wide Enterprise Drum", svgWrap(squircle("#090d16", "#f97316", 2.5) + dbStack(64, 38, 38, 11, 20, 3, "#1e293b", "#f97316", "#fb923c", 1.5)));
+  g = uid(); add(C, "Original #151 Copper", svgWrap(gradLin(g,"#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "3D Cylindrical Shading", svgWrap(gradH(g,"#9a3412","#fb923c","#7c2d12") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fdba74")));
+  g = uid(); add(C, "Molten Sunset", svgWrap(gradLin(g,"#fbbf24","#dc2626") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fef08a")));
+  g = uid(); add(C, "Rust + Slate Base", svgWrap(dbCylinder(64,74,42,13,19,"#334155","#64748b") + dbCylinder(64,48,42,13,19,"#c2410c","#fb923c") + dbCylinder(64,22,42,13,19,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Rust + Cyan Crown", svgWrap(dbCylinder(64,74,42,13,19,"#c2410c","#fb923c") + dbCylinder(64,48,42,13,19,"#ea580c","#fdba74") + dbCylinder(64,22,42,13,19,"#0284c7","#7dd3fc")));
+  g = uid(); add(C, "Obsidian + Orange Rims", svgWrap(dbStack(64,22,42,13,26,3,"#1e293b","#f97316","#fb923c",1.5)));
+  g = uid(); add(C, "Titanium Silver + Rust Top", svgWrap(dbCylinder(64,74,42,13,19,"#475569","#94a3b8") + dbCylinder(64,48,42,13,19,"#64748b","#cbd5e1") + dbCylinder(64,22,42,13,19,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Oceanic Cobalt", svgWrap(gradH(g,"#1e3a8a","#38bdf8","#1d4ed8") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#bae6fd")));
+  g = uid(); add(C, "Emerald Jade", svgWrap(gradH(g,"#064e3b","#34d399","#047857") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#a7f3d0")));
+  g = uid(); add(C, "Royal Indigo", svgWrap(gradH(g,"#312e81","#818cf8","#4338ca") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#e0e7ff")));
+  g = uid(); add(C, "Bronze & Gold", svgWrap(gradH(g,"#78350f","#fbbf24","#92400e") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fef3c7")));
+  g = uid(); add(C, "Monochrome Graphite", svgWrap(gradH(g,"#18181b","#71717a","#27272a") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#e4e4e7")));
 })();
 
 // ============================================================================
-// 2. RUST GEAR + DB (016 - 030)
+// 2. TVAR & PROPORCIE (V13 - V24)
 // ============================================================================
 (() => {
-  const C = "Rust Gear + DB";
+  const C = "Tvar & Proporcie";
   let g;
 
-  g = uid(); add(C, "Rust Cog + Core DB", svgWrap(squircle("#0f172a", "#334155", 2) + `<path d="${gearPath(64, 64, 48, 37, 10, 26)}" fill="#ea580c" fill-rule="evenodd"/>` + dbStack(64, 46, 17, 5.5, 13, 3, "#f8fafc", "#38bdf8")));
-  g = uid(); add(C, "Orange Badge Gear", svgWrap(gradLin(g, "#f97316", "#b45309") + squircle(`url(#${g})`) + `<path d="${gearPath(64, 64, 44, 34, 8, 22)}" fill="#0f172a" fill-rule="evenodd"/>` + `<circle cx="64" cy="64" r="14" fill="#fff"/>`));
-  g = uid(); add(C, "Corner Gear + Cylinder", svgWrap(squircle("#111827") + `<path d="${gearPath(86, 42, 26, 20, 8, 9)}" fill="#f97316" fill-rule="evenodd"/>` + dbStack(52, 46, 26, 8, 17, 3, "#334155", "#38bdf8")));
-  g = uid(); add(C, "Half Gear Half DB", svgWrap(squircle("#18181b", "#3f3f46", 2) + `<path d="${gearPath(46, 64, 34, 26, 8, 12)}" fill="#f97316" fill-rule="evenodd"/>` + dbStack(82, 42, 22, 7, 17, 3, "#0284c7", "#7dd3fc")));
-  g = uid(); add(C, "Industrial Rust Wheel", svgWrap(circleBg("#1e293b", "#f97316", 4) + `<path d="${gearPath(64, 64, 42, 33, 12, 20)}" fill="#fb923c" fill-rule="evenodd"/>` + dbCylinder(64, 52, 13, 4.5, 22, "#0f172a", "#38bdf8")));
-  g = uid(); add(C, "Twin Gears + Table", svgWrap(squircle("#090d16") + `<path d="${gearPath(44, 46, 24, 18, 7, 8)}" fill="#f97316" fill-rule="evenodd"/>` + `<path d="${gearPath(82, 78, 24, 18, 7, 8)}" fill="#38bdf8" fill-rule="evenodd"/>` + `<rect x="34" y="64" width="32" height="28" rx="5" fill="#e2e8f0"/><path d="M34,74 H66 M50,64 V92" stroke="#090d16" stroke-width="2.5"/>`));
-  g = uid(); add(C, "Stealth Gear Outline", svgWrap(squircle("#0f172a") + `<path d="${gearPath(64, 64, 46, 36, 9, 25)}" fill="none" stroke="#f97316" stroke-width="3.5"/>` + dbStack(64, 46, 16, 5, 12, 3, "#38bdf8", "#bae6fd")));
-  g = uid(); add(C, "Amber Forge Cog", svgWrap(gradLin(g, "#f59e0b", "#ea580c") + squircle(`url(#${g})`) + `<path d="${gearPath(64, 64, 42, 32, 10, 0)}" fill="#fff" opacity=".2"/>` + dbStack(64, 40, 24, 7, 17, 3, "#1e293b", "#fff")));
-  g = uid(); add(C, "Precision 16-Tooth", svgWrap(squircle("#111827") + `<path d="${gearPath(64, 64, 48, 41, 16, 30)}" fill="#94a3b8" fill-rule="evenodd"/>` + `<circle cx="64" cy="64" r="24" fill="#ea580c"/>` + dbCylinder(64, 52, 12, 4, 22, "#fff", "#fed7aa")));
-  g = uid(); add(C, "Cyan Gear + Rust DB", svgWrap(squircle("#082f49") + `<path d="${gearPath(64, 64, 46, 36, 8, 24)}" fill="#0ea5e9" fill-rule="evenodd"/>` + dbStack(64, 47, 15, 5, 12, 3, "#f97316", "#fed7aa")));
-  g = uid(); add(C, "3D Layered Cog", svgWrap(squircle("#1e1b4b") + `<path d="${gearPath(66, 68, 42, 33, 8, 18)}" fill="#312e81" fill-rule="evenodd"/>` + `<path d="${gearPath(62, 62, 42, 33, 8, 18)}" fill="#f97316" fill-rule="evenodd"/>` + `<circle cx="62" cy="62" r="12" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Gear Cutout Squircle", svgWrap(gradLin(g, "#ea580c", "#dc2626") + squircle(`url(#${g})`) + `<path d="${gearPath(64, 64, 38, 29, 8, 15)}" fill="#fff" fill-rule="evenodd"/>` + `<circle cx="64" cy="64" r="9" fill="#ea580c"/>`));
-  g = uid(); add(C, "Split Gear & Bolt", svgWrap(squircle("#0f172a", "#f97316", 2) + `<path d="${gearPath(64, 64, 44, 34, 10, 22)}" fill="#334155" fill-rule="evenodd"/>` + `<polygon points="68,34 48,68 62,68 56,94 80,58 66,58" fill="#f97316"/>`));
-  g = uid(); add(C, "Micro Cog Matrix", svgWrap(squircle("#18181b") + `<path d="${gearPath(46, 46, 20, 15, 6, 7)}" fill="#f97316" fill-rule="evenodd"/><path d="${gearPath(82, 46, 20, 15, 6, 7)}" fill="#fb923c" fill-rule="evenodd"/><path d="${gearPath(46, 82, 20, 15, 6, 7)}" fill="#38bdf8" fill-rule="evenodd"/><path d="${gearPath(82, 82, 20, 15, 6, 7)}" fill="#94a3b8" fill-rule="evenodd"/>`));
-  g = uid(); add(C, "Dark Rust Emblem", svgWrap(gradLin(g, "#27272a", "#09090b") + hexBg(`url(#${g})`, "#f97316", 3) + `<path d="${gearPath(64, 64, 36, 28, 8, 16)}" fill="#f97316" fill-rule="evenodd"/>` + `<ellipse cx="64" cy="64" rx="10" ry="4" fill="#fff"/>`));
+  g = uid(); add(C, "Wide Chubby Stack", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,24,48,15,25,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "Slim Tall Stack", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,18,32,10,28,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "Deep 3D Perspective", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,24,42,18,24,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "2-Tier Compact", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,30,44,14,34,2,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "4-Tier Enterprise", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,18,40,11,21,4,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "Tapered Pyramid", svgWrap(dbCylinder(64,76,48,14,20,"#9a3412","#ea580c") + dbCylinder(64,49,38,11,20,"#c2410c","#fb923c") + dbCylinder(64,22,28,9,20,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Inverted Funnel", svgWrap(dbCylinder(64,76,28,9,20,"#9a3412","#ea580c") + dbCylinder(64,49,38,11,20,"#c2410c","#fb923c") + dbCylinder(64,22,48,14,20,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Tilted -10° Dynamic", svgWrap(`<g transform="rotate(-10 64 64)">` + gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,40,12,26,3,`url(#${g})`,"#fed7aa") + `</g>`));
+  g = uid(); add(C, "Tilted +10° Dynamic", svgWrap(`<g transform="rotate(10 64 64)">` + gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,40,12,26,3,`url(#${g})`,"#fed7aa") + `</g>`));
+  g = uid(); add(C, "Floating + Drop Shadow", svgWrap(`<ellipse cx="64" cy="112" rx="38" ry="8" fill="#000" opacity="0.35"/>` + gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,18,40,12,25,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "Ultra-Flat Discs", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,28,46,12,22,3,`url(#${g})`,"#fed7aa","none",0,0.55)));
+  g = uid(); add(C, "Thick Chunky Tiers", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,18,40,12,28,3,`url(#${g})`,"#fed7aa","none",0,0.82)));
 })();
 
 // ============================================================================
-// 3. DATA GRID & TABLES (031 - 045)
+// 3. ŠTÝL & RUSTDB DETAILY (V25 - V36)
 // ============================================================================
 (() => {
-  const C = "Data Grid & Tables";
+  const C = "Štýl & Detaily";
   let g;
 
-  g = uid(); add(C, "Active Cell Grid", svgWrap(squircle("#0f172a", "#334155", 2) + `<rect x="26" y="28" width="76" height="72" rx="10" fill="#1e293b" stroke="#475569" stroke-width="2"/><path d="M26,48 H102 M26,66 H102 M26,84 H102 M52,28 V100 M78,28 V100" stroke="#334155" stroke-width="2"/><rect x="52" y="48" width="26" height="18" fill="#f97316"/>`));
-  g = uid(); add(C, "Rust Header Sheet", svgWrap(gradLin(g, "#f97316", "#ea580c") + squircle(`url(#${g})`) + `<rect x="26" y="30" width="76" height="68" rx="9" fill="#0f172a"/><path d="M26,39 a9,9 0 0,1 9,-9 h58 a9,9 0 0,1 9,9 v11 H26 Z" fill="#38bdf8"/><path d="M26,68 H102 M26,84 H102 M54,50 V98 M80,50 V98" stroke="#334155" stroke-width="2"/>`));
-  g = uid(); add(C, "Sorted Column Grid", svgWrap(squircle("#111827") + `<rect x="24" y="28" width="80" height="72" rx="8" fill="#1e293b"/><rect x="24" y="28" width="80" height="18" rx="6" fill="#f97316"/><path d="M50,46 V100 M78,46 V100 M24,64 H104 M24,82 H104" stroke="#334155" stroke-width="2"/><polygon points="90,34 95,41 85,41" fill="#fff"/>`));
-  g = uid(); add(C, "Isometric Table", svgWrap(squircle("#090d16") + `<g transform="translate(64,64) skewX(-18) scale(1,0.82)"><rect x="-34" y="-34" width="68" height="68" rx="8" fill="#1e293b" stroke="#f97316" stroke-width="3"/><path d="M-34,-12 H34 M-34,12 H34 M-10,-34 V34 M14,-34 V34" stroke="#475569" stroke-width="2.5"/><rect x="-10" y="-12" width="24" height="24" fill="#38bdf8" opacity=".9"/></g>`));
-  g = uid(); add(C, "3x3 Neon Matrix", svgWrap(squircle("#0f172a", "#1e293b", 2) + [0,1,2].map(r=>[0,1,2].map(c=>`<rect x="${28+c*26}" y="${28+r*26}" width="20" height="20" rx="5" fill="${r===1&&c===1?"#f97316":r===0?"#38bdf8":"#334155"}"/>`).join("")).join("")));
-  g = uid(); add(C, "Speed Rows", svgWrap(gradLin(g, "#0284c7", "#1d4ed8") + squircle(`url(#${g})`) + `<rect x="26" y="32" width="76" height="12" rx="4" fill="#fff"/><rect x="26" y="50" width="56" height="12" rx="4" fill="#fed7aa"/><rect x="26" y="68" width="68" height="12" rx="4" fill="#fff" opacity=".8"/><rect x="26" y="86" width="44" height="12" rx="4" fill="#fb923c"/>`));
-  g = uid(); add(C, "Grid + DB Corner", svgWrap(squircle("#18181b") + `<rect x="24" y="26" width="68" height="68" rx="8" fill="#27272a" stroke="#52525b" stroke-width="2"/><path d="M24,46 H92 M24,66 H92 M48,26 V94 M70,26 V94" stroke="#52525b" stroke-width="2"/>` + dbStack(86, 62, 20, 6.5, 13, 3, "#f97316", "#fdba74")));
-  g = uid(); add(C, "Highlighted Row", svgWrap(squircle("#0f172a") + `<rect x="24" y="30" width="80" height="14" rx="4" fill="#334155"/><rect x="24" y="50" width="80" height="18" rx="4" fill="#f97316"/><rect x="24" y="74" width="80" height="14" rx="4" fill="#334155"/><rect x="24" y="92" width="80" height="10" rx="4" fill="#1e293b"/>`));
-  g = uid(); add(C, "Filter + Table", svgWrap(squircle("#1e293b", "#f97316", 2) + `<rect x="28" y="30" width="72" height="68" rx="8" fill="#0f172a"/><path d="M28,50 H100 M28,70 H100 M52,30 V98 M76,30 V98" stroke="#334155" stroke-width="2"/><polygon points="40,38 88,38 70,58 70,84 58,90 58,58" fill="#f97316" opacity=".92"/>`));
-  g = uid(); add(C, "Minimalist 4-Cell", svgWrap(gradLin(g, "#ea580c", "#f59e0b") + squircle(`url(#${g})`) + `<rect x="28" y="28" width="32" height="32" rx="7" fill="#fff"/><rect x="68" y="28" width="32" height="32" rx="7" fill="#fff" opacity=".6"/><rect x="28" y="68" width="32" height="32" rx="7" fill="#fff" opacity=".6"/><rect x="68" y="68" width="32" height="32" rx="7" fill="#0f172a"/>`));
-  g = uid(); add(C, "Emerald Spreadsheet", svgWrap(squircle("#022c22", "#10b981", 2) + `<rect x="26" y="30" width="76" height="68" rx="8" fill="#064e3b"/><path d="M26,48 H102 M26,66 H102 M26,84 H102 M52,30 V98" stroke="#10b981" stroke-width="2"/><rect x="54" y="50" width="46" height="14" fill="#34d399"/>`));
-  g = uid(); add(C, "Split Pane Grid", svgWrap(squircle("#0f172a") + `<rect x="22" y="28" width="24" height="72" rx="6" fill="#334155"/><rect x="52" y="28" width="54" height="72" rx="6" fill="#1e293b" stroke="#f97316" stroke-width="2"/><path d="M52,48 H106 M52,66 H106 M52,84 H106 M78,28 V100" stroke="#475569" stroke-width="2"/>`));
-  g = uid(); add(C, "Bento Data Blocks", svgWrap(squircle("#09090b") + `<rect x="24" y="24" width="48" height="36" rx="8" fill="#f97316"/><rect x="78" y="24" width="26" height="36" rx="8" fill="#38bdf8"/><rect x="24" y="66" width="26" height="38" rx="8" fill="#334155"/><rect x="56" y="66" width="48" height="38" rx="8" fill="#e2e8f0"/>`));
-  g = uid(); add(C, "Diff / Changeset Grid", svgWrap(squircle("#1e293b") + `<rect x="26" y="30" width="76" height="18" rx="5" fill="#22c55e" opacity=".85"/><rect x="26" y="54" width="76" height="18" rx="5" fill="#f59e0b" opacity=".9"/><rect x="26" y="78" width="76" height="18" rx="5" fill="#ef4444" opacity=".85"/><circle cx="38" cy="39" r="3" fill="#fff"/><circle cx="38" cy="63" r="3" fill="#fff"/><circle cx="38" cy="87" r="3" fill="#fff"/>`));
-  g = uid(); add(C, "Columnar Bars", svgWrap(squircle("#0f172a", "#38bdf8", 2) + `<rect x="28" y="34" width="16" height="60" rx="5" fill="#38bdf8"/><rect x="56" y="24" width="16" height="70" rx="5" fill="#f97316"/><rect x="84" y="46" width="16" height="48" rx="5" fill="#94a3b8"/>`));
+  g = uid(); add(C, "Glossy Specular Highlight", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<path d="M32,34 V96" stroke="#fff" stroke-width="5" stroke-linecap="round" opacity="0.32"/>`));
+  g = uid(); add(C, "Beveled Top Inner Ring", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fb923c") + `<ellipse cx="64" cy="22" rx="32" ry="9" fill="#fed7aa"/><ellipse cx="64" cy="22" rx="22" ry="6" fill="#ea580c"/>`));
+  g = uid(); add(C, "LED Status Dots", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<circle cx="92" cy="40" r="4" fill="#22c55e"/><circle cx="92" cy="66" r="4" fill="#fde047"/><circle cx="92" cy="92" r="4" fill="#38bdf8"/>`));
+  g = uid(); add(C, "Lightning Bolt Badge", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<polygon points="72,34 52,66 64,66 58,96 82,60 68,60" fill="#fff" stroke="#9a3412" stroke-width="2" stroke-linejoin="round"/>`));
+  g = uid(); add(C, "Gear Halo Behind", svgWrap(`<path d="${gearPath(64,58,54,44,10,0)}" fill="#334155" opacity="0.85"/>` + gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,24,38,11,24,3,`url(#${g})`,"#fed7aa")));
+  g = uid(); add(C, "Embossed R Front", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<text x="64" y="84" text-anchor="middle" font-family="Inter,sans-serif" font-weight="900" font-size="38" fill="#fff" opacity="0.92">R</text>`));
+  g = uid(); add(C, "Split Dual-Tone (Rust/Cyan)", svgWrap(`<path d="M22,26 A42,13 0 0,1 64,13 L64,110 A42,13 0 0,1 22,97 Z" fill="#ea580c"/><path d="M64,13 A42,13 0 0,1 106,26 L106,97 A42,13 0 0,1 64,110 Z" fill="#0284c7"/><ellipse cx="64" cy="26" rx="42" ry="13" fill="#fed7aa"/><path d="M22,52 a42,13 0 0,0 84,0 M22,78 a42,13 0 0,0 84,0" fill="none" stroke="#0f172a" stroke-width="4"/>`));
+  g = uid(); add(C, "Crisp White Rim Outlines", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa","#fff",1.5)));
+  g = uid(); add(C, "Dark Contrast Outlines", svgWrap(gradH(g,"#c2410c","#fb923c","#ea580c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa","#0f172a",2.5)));
+  g = uid(); add(C, "Glassmorphic Translucent", svgWrap(dbStack(64,22,42,13,26,3,"rgba(249,115,22,0.55)","rgba(254,215,170,0.85)","#fed7aa",1.5)));
+  g = uid(); add(C, "Data Slots on Front", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<rect x="44" y="38" width="40" height="5" rx="2.5" fill="#7c2d12"/><rect x="44" y="64" width="40" height="5" rx="2.5" fill="#7c2d12"/><rect x="44" y="90" width="40" height="5" rx="2.5" fill="#7c2d12"/>`));
+  g = uid(); add(C, "Top Grid Emblem", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,42,13,26,3,`url(#${g})`,"#fed7aa") + `<path d="M44,22 H84 M54,16 V28 M74,16 V28" stroke="#c2410c" stroke-width="2" opacity="0.7"/>`));
 })();
 
 // ============================================================================
-// 4. SPEED & LIGHTNING (046 - 060)
+// 4. ROZOSTUPY, REZY & KOMPOZÍCIA (V37 - V48)
 // ============================================================================
 (() => {
-  const C = "Speed & Lightning";
+  const C = "Rozostupy & Rezy";
   let g;
 
-  g = uid(); add(C, "Bolt Over Cylinder", svgWrap(squircle("#0f172a") + dbStack(64, 34, 30, 9, 21, 3, "#334155", "#475569") + `<polygon points="72,20 44,66 62,66 54,106 86,58 68,58" fill="#f97316" stroke="#0f172a" stroke-width="3" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Electric Rust Flash", svgWrap(gradLin(g, "#f97316", "#dc2626") + squircle(`url(#${g})`) + `<polygon points="74,22 40,68 62,68 52,106 88,58 66,58" fill="#fff"/>`));
-  g = uid(); add(C, "Turbo DB Gauge", svgWrap(squircle("#090d16", "#334155", 2) + `<path d="M28,84 A40,40 0 1,1 100,84" fill="none" stroke="#334155" stroke-width="8" stroke-linecap="round"/><path d="M28,84 A40,40 0 0,1 88,36" fill="none" stroke="#f97316" stroke-width="8" stroke-linecap="round"/><line x1="64" y1="74" x2="88" y2="46" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/><circle cx="64" cy="74" r="7" fill="#fff"/>`));
-  g = uid(); add(C, "Supersonic Disks", svgWrap(squircle("#111827") + `<path d="M20,42 H54 M16,64 H48 M24,86 H54" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/>` + dbStack(78, 36, 24, 8, 19, 3, "#ea580c", "#fb923c")));
-  g = uid(); add(C, "Flash Grid", svgWrap(squircle("#1e1b4b") + `<rect x="26" y="28" width="76" height="72" rx="10" fill="#312e81"/><path d="M26,52 H102 M26,76 H102 M52,28 V100 M76,28 V100" stroke="#4338ca" stroke-width="2"/><polygon points="70,30 48,66 64,66 56,98 82,60 66,60" fill="#fbbf24"/>`));
-  g = uid(); add(C, "Kinetic Arrow DB", svgWrap(gradLin(g, "#0ea5e9", "#2563eb") + squircle(`url(#${g})`) + dbStack(54, 40, 24, 7, 17, 3, "rgba(255,255,255,0.28)", "#fff") + `<path d="M76,46 L98,64 L76,82" fill="none" stroke="#fbbf24" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Zap Cylinder Cut", svgWrap(squircle("#18181b") + `<path d="M36,36 A28,9 0 0,1 92,36 V88 A28,9 0 0,1 36,88 Z" fill="#f97316"/><polygon points="68,26 48,64 62,64 56,100 80,58 66,58" fill="#18181b"/>`));
-  g = uid(); add(C, "Cyan Bolt Hexagon", svgWrap(hexBg("#0f172a", "#38bdf8", 3) + `<polygon points="70,24 44,66 62,66 54,104 84,58 66,58" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Fast Forward Query", svgWrap(squircle("#0f172a") + `<polygon points="30,38 62,64 30,90" fill="#f97316"/><polygon points="62,38 94,64 62,90" fill="#fb923c"/>`));
-  g = uid(); add(C, "Rocket Cylinder", svgWrap(squircle("#090d16") + `<path d="M64,20 C82,36 86,58 82,82 H46 C42,58 46,36 64,20 Z" fill="#e2e8f0"/><ellipse cx="64" cy="54" rx="10" ry="10" fill="#38bdf8"/><path d="M46,68 L32,84 L46,82 Z M82,68 L96,84 L82,82 Z" fill="#f97316"/><polygon points="54,84 74,84 64,106" fill="#fbbf24"/>`));
-  g = uid(); add(C, "Pulse Waveform DB", svgWrap(squircle("#111827", "#f97316", 2) + `<polyline points="18,64 38,64 48,34 62,94 76,44 86,64 110,64" fill="none" stroke="#f97316" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Hyper-Ring Bolt", svgWrap(circleBg("#0f172a", "#f97316", 5) + `<circle cx="64" cy="64" r="38" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="12 8"/><polygon points="68,32 48,64 62,64 56,96 80,60 66,60" fill="#fff"/>`));
-  g = uid(); add(C, "Warp Stripes", svgWrap(gradLin(g, "#ea580c", "#9a3412") + squircle(`url(#${g})`) + `<path d="M24,42 H92 M34,64 H104 M24,86 H82" stroke="#fff" stroke-width="8" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Sparkle Node", svgWrap(squircle("#020617") + `<path d="M64,22 Q64,64 106,64 Q64,64 64,106 Q64,64 22,64 Q64,64 64,22 Z" fill="#f97316"/><circle cx="64" cy="64" r="10" fill="#fff"/>`));
-  g = uid(); add(C, "Nitro Cylinder", svgWrap(squircle("#0f172a") + dbStack(64, 34, 30, 9, 21, 3, "#1e293b", "#38bdf8", "#38bdf8", 1.5) + `<polygon points="94,24 74,54 86,54 80,80 104,48 92,48" fill="#fbbf24"/>`));
-})();
-
-// ============================================================================
-// 5. FORGE & CRUSTACEAN (061 - 075)
-// ============================================================================
-(() => {
-  const C = "Forge & Crustacean";
-  let g;
-
-  g = uid(); add(C, "Crab Claws + DB", svgWrap(squircle("#0f172a", "#334155", 2) + `<path d="M26,44 C18,62 24,84 42,90 C34,74 34,58 42,48 Z M102,44 C110,62 104,84 86,90 C94,74 94,58 86,48 Z" fill="#f97316"/>` + dbStack(64, 42, 20, 6.5, 16, 3, "#38bdf8", "#bae6fd")));
-  g = uid(); add(C, "Geometric Crustacean", svgWrap(gradLin(g, "#ea580c", "#b91c1c") + squircle(`url(#${g})`) + `<ellipse cx="64" cy="70" rx="26" ry="20" fill="#fff"/><path d="M38,60 L22,42 L34,34 L46,50 M90,60 L106,42 L94,34 L82,50" stroke="#fff" stroke-width="6" stroke-linecap="round" fill="none"/><circle cx="54" cy="64" r="3.5" fill="#0f172a"/><circle cx="74" cy="64" r="3.5" fill="#0f172a"/>`));
-  g = uid(); add(C, "Anvil + Data Stack", svgWrap(squircle("#18181b") + `<path d="M26,64 H102 L90,82 H42 L26,64 Z M46,82 H82 L88,98 H40 Z" fill="#94a3b8"/>` + dbStack(64, 30, 22, 6.5, 12, 2, "#f97316", "#fdba74")));
-  g = uid(); add(C, "Molten Rust Ingot", svgWrap(squircle("#09090b", "#ea580c", 2) + `<polygon points="36,42 92,42 104,86 24,86" fill="#ea580c"/><polygon points="42,46 86,46 94,78 34,78" fill="#fb923c"/><path d="M48,58 H80 M44,68 H84" stroke="#09090b" stroke-width="4" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Claw Grip Hexagon", svgWrap(hexBg("#1e293b", "#f97316", 3) + `<path d="M36,40 C26,56 30,78 46,86 L48,68 C40,62 38,52 44,44 Z M92,40 C102,56 98,78 82,86 L80,68 C88,62 90,52 84,44 Z" fill="#f97316"/><circle cx="64" cy="64" r="14" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Ferris Minimalist", svgWrap(squircle("#111827") + `<path d="M34,76 C34,50 94,50 94,76 Z" fill="#f97316"/><path d="M30,68 L18,52 M36,56 L26,40 M98,68 L110,52 M92,56 L102,40" stroke="#fb923c" stroke-width="5" stroke-linecap="round"/><circle cx="54" cy="64" r="4" fill="#fff"/><circle cx="74" cy="64" r="4" fill="#fff"/>`));
-  g = uid(); add(C, "Forge Flame + DB", svgWrap(squircle("#0f172a") + `<path d="M64,20 C78,38 92,52 88,76 C84,96 72,104 64,104 C56,104 44,96 40,76 C36,52 50,38 64,20 Z" fill="#ea580c"/><path d="M64,42 C72,54 78,64 76,78 C74,90 68,94 64,94 C60,94 54,90 52,78 C50,64 56,54 64,42 Z" fill="#fbbf24"/>` + `<ellipse cx="64" cy="76" rx="14" ry="5" fill="#0f172a"/>`));
-  g = uid(); add(C, "Hammer & Table", svgWrap(squircle("#1e293b") + `<rect x="30" y="34" width="68" height="60" rx="8" fill="#0f172a" stroke="#475569" stroke-width="2"/><path d="M46,78 L78,46" stroke="#94a3b8" stroke-width="7" stroke-linecap="round"/><rect x="68" y="36" width="24" height="14" rx="3" transform="rotate(45 80 43)" fill="#f97316"/>`));
-  g = uid(); add(C, "Rust Oxide Shield", svgWrap(squircle("#0f172a") + `<path d="M64,22 L98,36 V64 C98,86 82,100 64,108 C46,100 30,86 30,64 V36 Z" fill="#c2410c" stroke="#fb923c" stroke-width="3"/><circle cx="64" cy="62" r="16" fill="#0f172a"/><ellipse cx="64" cy="62" rx="10" ry="4" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Copper Rivet Plate", svgWrap(gradLin(g, "#b45309", "#78350f") + squircle(`url(#${g})`, "#f59e0b", 2) + `<circle cx="24" cy="24" r="4" fill="#fde68a"/><circle cx="104" cy="24" r="4" fill="#fde68a"/><circle cx="24" cy="104" r="4" fill="#fde68a"/><circle cx="104" cy="104" r="4" fill="#fde68a"/>` + dbStack(64, 38, 28, 8, 19, 3, "#1c1917", "#fbbf24")));
-  g = uid(); add(C, "Crab Claw Circle", svgWrap(circleBg("#f97316") + `<path d="M40,42 C24,58 28,84 48,92 L50,72 C40,66 38,54 46,46 Z M88,42 C104,58 100,84 80,92 L78,72 C88,66 90,54 82,46 Z" fill="#0f172a"/><rect x="54" y="46" width="20" height="36" rx="4" fill="#fff"/>`));
-  g = uid(); add(C, "Ember Core", svgWrap(squircle("#09090b") + `<circle cx="64" cy="64" r="38" fill="#7c2d12"/><circle cx="64" cy="64" r="26" fill="#ea580c"/><circle cx="64" cy="64" r="14" fill="#fde047"/>`));
-  g = uid(); add(C, "Steel & Rust Gear", svgWrap(squircle("#1e293b") + `<path d="${gearPath(64, 64, 46, 36, 10, 22)}" fill="#cbd5e1" fill-rule="evenodd"/>` + `<path d="M48,50 C42,60 44,74 54,80 M80,50 C86,60 84,74 74,80" stroke="#ea580c" stroke-width="5" stroke-linecap="round" fill="none"/>`));
-  g = uid(); add(C, "Sparks & Grid", svgWrap(squircle("#0f172a") + `<rect x="30" y="44" width="68" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="2"/><path d="M64,22 L68,36 L82,30 L70,42 L82,52 L66,48 L60,62 L56,48 L42,52 L54,42 L42,30 L56,36 Z" fill="#fb923c"/>`));
-  g = uid(); add(C, "Forged R-Claw", svgWrap(squircle("#18181b", "#f97316", 2) + `<path d="M40,94 V34 H68 C82,34 88,44 88,54 C88,64 80,70 68,70 H40 M66,70 L88,94" fill="none" stroke="#f97316" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>`));
-})();
-
-// ============================================================================
-// 6. MONOGRAMS (R / DB) (076 - 090)
-// ============================================================================
-(() => {
-  const C = "Monograms (R / DB)";
-  let g;
-
-  g = uid(); add(C, "Bold Architectural R", svgWrap(gradLin(g, "#f97316", "#c2410c") + squircle(`url(#${g})`) + `<path d="M40,96 V32 H68 C82,32 90,40 90,52 C90,63 82,70 68,70 H52 L88,96" fill="none" stroke="#fff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "R + Data Cylinder", svgWrap(squircle("#0f172a", "#334155", 2) + `<path d="M36,94 V34 H62 C76,34 82,42 82,52 C82,62 74,68 62,68 H36 M62,68 L84,94" fill="none" stroke="#f97316" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>` + dbStack(90, 34, 14, 4.5, 11, 2, "#38bdf8", "#bae6fd")));
-  g = uid(); add(C, "DB Monogram Badge", svgWrap(squircle("#111827") + `<text x="64" y="79" text-anchor="middle" font-family="Inter,Segoe UI,sans-serif" font-weight="900" font-size="52" fill="#f97316" letter-spacing="-2">DB</text>` + `<rect x="28" y="88" width="72" height="6" rx="3" fill="#38bdf8"/>`));
-  g = uid(); add(C, "RDB Stack Emblem", svgWrap(gradLin(g, "#1e293b", "#090d16") + squircle(`url(#${g})`, "#f97316", 2.5) + `<text x="64" y="75" text-anchor="middle" font-family="Inter,Segoe UI,sans-serif" font-weight="900" font-size="38" fill="#fff">R<tspan fill="#f97316">DB</tspan></text>`));
-  g = uid(); add(C, "Negative Space R", svgWrap(squircle("#f97316") + `<rect x="28" y="28" width="72" height="72" rx="16" fill="#0f172a"/><text x="64" y="83" text-anchor="middle" font-family="Inter,Segoe UI,sans-serif" font-weight="900" font-size="58" fill="#f97316">R</text>`));
-  g = uid(); add(C, "Slash-Cut R", svgWrap(squircle("#09090b") + `<path d="M38,96 V32 H68 C82,32 88,40 88,52 C88,64 80,70 66,70 H38 M64,70 L88,96" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="square"/><line x1="26" y1="86" x2="102" y2="42" stroke="#f97316" stroke-width="6"/>`));
-  g = uid(); add(C, "Data Bars R", svgWrap(squircle("#0f172a") + `<rect x="34" y="32" width="12" height="64" rx="4" fill="#f97316"/><rect x="52" y="32" width="38" height="12" rx="4" fill="#38bdf8"/><rect x="52" y="56" width="38" height="12" rx="4" fill="#38bdf8"/><rect x="78" y="42" width="12" height="20" rx="4" fill="#f97316"/><polygon points="56,68 72,68 90,96 74,96" fill="#e2e8f0"/>`));
-  g = uid(); add(C, "Hexagon R", svgWrap(hexBg("#ea580c") + `<path d="M44,90 V38 H66 C78,38 84,45 84,54 C84,63 78,68 66,68 H44 M64,68 L84,90" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Circle R-Tech", svgWrap(circleBg("#0f172a", "#38bdf8", 4) + `<path d="M44,88 V40 H66 C78,40 84,46 84,55 C84,64 76,69 66,69 H44 M64,69 L84,88" fill="none" stroke="#f97316" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Neon Outline R", svgWrap(squircle("#020617", "#1e293b", 2) + `<path d="M40,94 V34 H68 C82,34 88,42 88,52 C88,62 80,68 68,68 H40 M66,68 L88,94" fill="none" stroke="#38bdf8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Dual Tone R-D", svgWrap(squircle("#1e293b") + `<path d="M28,90 V38 H48 C58,38 62,44 62,52 C62,60 56,64 48,64 H28 M46,64 L62,90" fill="none" stroke="#f97316" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/><path d="M72,38 H84 C96,38 102,48 102,64 C102,80 96,90 84,90 H72 Z" fill="none" stroke="#38bdf8" stroke-width="9" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Minimal Serif R", svgWrap(squircle("#fafaf9") + `<text x="64" y="88" text-anchor="middle" font-family="Georgia,serif" font-weight="700" font-size="76" fill="#ea580c">R</text>`));
-  g = uid(); add(C, "Terminal R_", svgWrap(squircle("#090d16", "#22c55e", 2) + `<text x="34" y="82" font-family="ui-monospace,monospace" font-weight="800" font-size="56" fill="#22c55e">R_</text>`));
-  g = uid(); add(C, "RustDB Pill", svgWrap(squircle("#0f172a") + `<rect x="20" y="42" width="88" height="44" rx="22" fill="#f97316"/><text x="64" y="72" text-anchor="middle" font-family="Inter,sans-serif" font-weight="900" font-size="24" fill="#fff">RustDB</text>`));
-  g = uid(); add(C, "Isometric R", svgWrap(gradLin(g, "#312e81", "#1e1b4b") + squircle(`url(#${g})`) + `<g transform="translate(64,64) skewY(-12)"><path d="M-22,26 V-26 H6 C18,-26 24,-18 24,-8 C24,2 16,8 4,8 H-22 M2,8 L24,26" fill="none" stroke="#fbbf24" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></g>`));
-})();
-
-// ============================================================================
-// 7. HEX & ISOMETRIC (091 - 105)
-// ============================================================================
-(() => {
-  const C = "Hex & Isometric";
-  let g;
-
-  g = uid(); add(C, "Isometric Data Cube", svgWrap(squircle("#0f172a") + `<polygon points="64,22 102,44 64,66 26,44" fill="#fb923c"/><polygon points="26,44 64,66 64,106 26,84" fill="#ea580c"/><polygon points="102,44 64,66 64,106 102,84" fill="#9a3412"/>`));
-  g = uid(); add(C, "Wireframe Cube", svgWrap(squircle("#090d16", "#334155", 2) + `<polygon points="64,24 100,44 100,84 64,104 28,84 28,44" fill="none" stroke="#38bdf8" stroke-width="4" stroke-linejoin="round"/><path d="M28,44 L64,64 L100,44 M64,64 V104" stroke="#f97316" stroke-width="4" stroke-linejoin="round"/>`));
-  g = uid(); add(C, "Hexagon DB Core", svgWrap(hexBg("#0f172a", "#f97316", 3.5) + dbStack(64, 38, 26, 8, 17, 3, "#f97316", "#fed7aa")));
-  g = uid(); add(C, "Layered Hex Plates", svgWrap(squircle("#111827") + `<polygon points="64,46 98,64 64,82 30,64" fill="#334155"/><polygon points="64,34 98,52 64,70 30,52" fill="#38bdf8"/><polygon points="64,22 98,40 64,58 30,40" fill="#f97316"/>` + `<polygon points="64,58 98,76 64,94 30,76" fill="#475569" opacity=".6"/>`));
-  g = uid(); add(C, "Ruby Data Gem", svgWrap(squircle("#18181b") + `<polygon points="44,28 84,28 102,52 64,102 26,52" fill="#dc2626"/><polygon points="44,28 84,28 76,52 52,52" fill="#fca5a5"/><polygon points="26,52 52,52 64,102" fill="#f97316"/><polygon points="102,52 76,52 64,102" fill="#991b1b"/>`));
-  g = uid(); add(C, "Nested Hexagons", svgWrap(hexBg("#f97316") + `<polygon points="64,22 100,43 100,85 64,106 28,85 28,43" fill="#0f172a"/><polygon points="64,38 86,51 86,77 64,90 42,77 42,51" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Isometric 3-Stack", svgWrap(squircle("#020617") + `<g stroke="#020617" stroke-width="2"><polygon points="64,22 94,38 64,54 34,38" fill="#fb923c"/><polygon points="34,38 64,54 64,68 34,52" fill="#ea580c"/><polygon points="94,38 64,54 64,68 94,52" fill="#c2410c"/><polygon points="34,58 64,74 64,88 34,72" fill="#0ea5e9"/><polygon points="94,58 64,74 64,88 94,72" fill="#0369a1"/><polygon points="34,78 64,94 64,108 34,92" fill="#475569"/><polygon points="94,78 64,94 64,108 94,92" fill="#334155"/></g>`));
-  g = uid(); add(C, "Hex Mesh Nodes", svgWrap(hexBg("#0f172a", "#38bdf8", 3) + `<circle cx="64" cy="36" r="7" fill="#f97316"/><circle cx="40" cy="78" r="7" fill="#f97316"/><circle cx="88" cy="78" r="7" fill="#f97316"/><path d="M64,36 L40,78 L88,78 Z" fill="none" stroke="#fff" stroke-width="3"/>`));
-  g = uid(); add(C, "Octagon Bolt DB", svgWrap(squircle("#1e293b") + `<polygon points="46,24 82,24 104,46 104,82 82,104 46,104 24,82 24,46" fill="#f97316"/>` + dbStack(64, 42, 22, 6.5, 15, 3, "#0f172a", "#fff")));
-  g = uid(); add(C, "Prism Triangle", svgWrap(squircle("#09090b") + `<polygon points="64,22 104,96 24,96" fill="none" stroke="#f97316" stroke-width="6" stroke-linejoin="round"/><polygon points="64,46 84,84 44,84" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Cube Matrix 2x2", svgWrap(squircle("#0f172a") + `<polygon points="64,26 84,38 64,50 44,38" fill="#f97316"/><polygon points="40,46 60,58 40,70 20,58" fill="#38bdf8"/><polygon points="88,46 108,58 88,70 68,58" fill="#38bdf8"/><polygon points="64,66 84,78 64,90 44,78" fill="#e2e8f0"/>`));
-  g = uid(); add(C, "Gradient Hex Badge", svgWrap(gradLin(g, "#f97316", "#8b5cf6") + hexBg(`url(#${g})`) + `<rect x="44" y="44" width="40" height="40" rx="8" fill="none" stroke="#fff" stroke-width="5"/><circle cx="64" cy="64" r="8" fill="#fff"/>`));
-  g = uid(); add(C, "Crystal Shard DB", svgWrap(squircle("#0f172a") + `<polygon points="64,18 92,48 80,104 48,104 36,48" fill="#0ea5e9"/><polygon points="64,18 92,48 64,64 36,48" fill="#bae6fd"/><polygon points="64,64 92,48 80,104 64,104" fill="#0369a1"/>`));
-  g = uid(); add(C, "Hexagon Split", svgWrap(squircle("#18181b") + `<polygon points="64,20 100,41 64,62 28,41" fill="#f97316"/><polygon points="28,45 62,65 62,106 28,86" fill="#38bdf8"/><polygon points="100,45 66,65 66,106 100,86" fill="#64748b"/>`));
-  g = uid(); add(C, "Holo Cube", svgWrap(gradLin(g, "#06b6d4", "#3b82f6") + squircle(`url(#${g})`) + `<polygon points="64,26 98,46 98,82 64,102 30,82 30,46" fill="none" stroke="#fff" stroke-width="4"/><polygon points="64,40 86,53 86,75 64,88 42,75 42,53" fill="#fff" opacity=".3"/>`));
-})();
-
-// ============================================================================
-// 8. SQL & INSPECTOR (106 - 120)
-// ============================================================================
-(() => {
-  const C = "SQL & Inspector";
-  let g;
-
-  g = uid(); add(C, "Terminal Prompt + DB", svgWrap(squircle("#090d16", "#334155", 2) + `<rect x="22" y="28" width="84" height="72" rx="10" fill="#1e293b"/><polyline points="36,48 52,60 36,72" fill="none" stroke="#f97316" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><line x1="60" y1="72" x2="88" y2="72" stroke="#38bdf8" stroke-width="6" stroke-linecap="round"/>`));
-  g = uid(); add(C, "SQL Tag Brackets", svgWrap(gradLin(g, "#0f172a", "#1e293b") + squircle(`url(#${g})`, "#f97316", 2) + `<polyline points="42,42 22,64 42,86" fill="none" stroke="#f97316" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><polyline points="86,42 106,64 86,86" fill="none" stroke="#f97316" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><line x1="72" y1="36" x2="56" y2="92" stroke="#38bdf8" stroke-width="6" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Magnifier on Rows", svgWrap(squircle("#0f172a") + `<rect x="24" y="32" width="60" height="10" rx="4" fill="#334155"/><rect x="24" y="50" width="50" height="10" rx="4" fill="#334155"/><rect x="24" y="68" width="56" height="10" rx="4" fill="#334155"/><circle cx="72" cy="64" r="22" fill="#0f172a" stroke="#f97316" stroke-width="6"/><line x1="88" y1="80" x2="104" y2="96" stroke="#fb923c" stroke-width="8" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Play Query + DB", svgWrap(squircle("#111827") + dbStack(52, 36, 26, 8, 19, 3, "#334155", "#475569") + `<circle cx="84" cy="78" r="22" fill="#22c55e"/><polygon points="78,68 94,78 78,88" fill="#fff"/>`));
-  g = uid(); add(C, "Curly Braces JSON", svgWrap(gradLin(g, "#6366f1", "#4f46e5") + squircle(`url(#${g})`) + `<path d="M46,32 C36,32 36,42 36,52 C36,60 28,64 28,64 C28,64 36,68 36,76 C36,86 36,96 46,96 M82,32 C92,32 92,42 92,52 C92,60 100,64 100,64 C100,64 92,68 92,76 C92,86 92,96 82,96" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round"/><circle cx="64" cy="64" r="7" fill="#fbbf24"/>`));
-  g = uid(); add(C, "SQL Badge", svgWrap(squircle("#f97316") + `<rect x="22" y="38" width="84" height="52" rx="12" fill="#0f172a"/><text x="64" y="73" text-anchor="middle" font-family="ui-monospace,monospace" font-weight="900" font-size="30" fill="#fff">SQL</text>`));
-  g = uid(); add(C, "Query Funnel", svgWrap(squircle("#0f172a", "#38bdf8", 2) + `<polygon points="26,32 102,32 74,66 74,96 54,104 54,66" fill="#38bdf8"/><rect x="30" y="24" width="68" height="8" rx="4" fill="#f97316"/>`));
-  g = uid(); add(C, "Inspector Eye + DB", svgWrap(squircle("#1e293b") + `<path d="M20,64 Q64,26 108,64 Q64,102 20,64 Z" fill="#0f172a" stroke="#f97316" stroke-width="4"/><circle cx="64" cy="64" r="16" fill="#38bdf8"/><circle cx="64" cy="64" r="7" fill="#0f172a"/>`));
-  g = uid(); add(C, "Prompt >_ Orange", svgWrap(gradLin(g, "#ea580c", "#9a3412") + squircle(`url(#${g})`) + `<polyline points="34,44 56,64 34,84" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/><line x1="64" y1="84" x2="94" y2="84" stroke="#fff" stroke-width="9" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Key + Schema", svgWrap(squircle("#090d16") + `<circle cx="46" cy="64" r="16" fill="none" stroke="#fbbf24" stroke-width="6"/><path d="M62,64 H100 M86,64 V78 M98,64 V74" stroke="#fbbf24" stroke-width="6" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Schema Tree Nodes", svgWrap(squircle("#0f172a") + `<rect x="26" y="28" width="24" height="16" rx="4" fill="#f97316"/><rect x="68" y="54" width="34" height="14" rx="4" fill="#38bdf8"/><rect x="68" y="80" width="34" height="14" rx="4" fill="#94a3b8"/><path d="M38,44 V87 H68 M38,61 H68" fill="none" stroke="#475569" stroke-width="4" stroke-linecap="round"/>`));
-  g = uid(); add(C, "ER Relation Link", svgWrap(squircle("#18181b") + `<rect x="22" y="30" width="32" height="28" rx="5" fill="#f97316"/><rect x="74" y="70" width="32" height="28" rx="5" fill="#38bdf8"/><path d="M54,44 H64 V84 H74" fill="none" stroke="#fff" stroke-width="4"/>`));
-  g = uid(); add(C, "Filter Bar + Cursor", svgWrap(squircle("#0f172a") + `<rect x="22" y="42" width="84" height="24" rx="6" fill="#1e293b" stroke="#f97316" stroke-width="3"/><line x1="34" y1="54" x2="72" y2="54" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/><line x1="80" y1="48" x2="80" y2="60" stroke="#fff" stroke-width="3"/><rect x="22" y="74" width="84" height="16" rx="4" fill="#334155"/>`));
-  g = uid(); add(C, "Code & Data Split", svgWrap(squircle("#020617") + `<rect x="22" y="28" width="38" height="72" rx="6" fill="#1e293b"/><rect x="66" y="28" width="40" height="72" rx="6" fill="#ea580c"/><path d="M30,44 H50 M30,56 H46 M30,68 H52" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/><path d="M74,46 H98 M74,62 H98 M74,78 H98" stroke="#fff" stroke-width="4" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Regex / Star Query", svgWrap(squircle("#1e1b4b") + `<path d="M64,26 V102 M31,45 L97,83 M97,45 L31,83" stroke="#f97316" stroke-width="9" stroke-linecap="round"/><circle cx="64" cy="64" r="12" fill="#38bdf8"/>`));
-})();
-
-// ============================================================================
-// 9. VAULT & NATIVE (121 - 135)
-// ============================================================================
-(() => {
-  const C = "Vault & Native";
-  let g;
-
-  g = uid(); add(C, "Vault Door DB", svgWrap(squircle("#1e293b", "#64748b", 2) + `<circle cx="64" cy="64" r="40" fill="#0f172a" stroke="#94a3b8" stroke-width="5"/><circle cx="64" cy="64" r="16" fill="#f97316"/><path d="M64,34 V48 M64,80 V94 M34,64 H48 M80,64 H94" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Local-First House DB", svgWrap(squircle("#0f172a") + `<polygon points="64,22 104,54 94,54 94,98 34,98 34,54 24,54" fill="#1e293b" stroke="#f97316" stroke-width="4" stroke-linejoin="round"/>` + dbStack(64, 52, 18, 5.5, 13, 3, "#f97316", "#fed7aa")));
-  g = uid(); add(C, "Native CPU Chip + DB", svgWrap(squircle("#090d16") + `<rect x="34" y="34" width="60" height="60" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="3"/><path d="M48,22 V34 M64,22 V34 M80,22 V34 M48,94 V106 M64,94 V106 M80,94 V106 M22,48 H34 M22,64 H34 M22,80 H34 M94,48 H106 M94,64 H106 M94,80 H106" stroke="#f97316" stroke-width="4" stroke-linecap="round"/>` + dbCylinder(64, 50, 14, 4.5, 22, "#f97316", "#fed7aa")));
-  g = uid(); add(C, "Armored Shield", svgWrap(gradLin(g, "#0f172a", "#1e293b") + squircle(`url(#${g})`) + `<path d="M64,22 L98,34 V62 C98,86 80,100 64,106 C48,100 30,86 30,62 V34 Z" fill="#ea580c"/>` + dbStack(64, 44, 18, 5.5, 13, 3, "#fff", "#fed7aa")));
-  g = uid(); add(C, "Padlock Data", svgWrap(squircle("#022c22") + `<path d="M44,54 V40 A20,20 0 0,1 84,40 V54" fill="none" stroke="#34d399" stroke-width="8"/><rect x="32" y="54" width="64" height="46" rx="10" fill="#10b981"/><circle cx="64" cy="74" r="7" fill="#022c22"/>`));
-  g = uid(); add(C, "Desktop Window + DB", svgWrap(squircle("#111827") + `<rect x="22" y="28" width="84" height="72" rx="8" fill="#1e293b" stroke="#475569" stroke-width="2"/><rect x="22" y="28" width="84" height="16" rx="6" fill="#f97316"/><circle cx="32" cy="36" r="3" fill="#fff"/><circle cx="42" cy="36" r="3" fill="#fff"/>` + dbStack(64, 54, 20, 6, 13, 3, "#38bdf8", "#bae6fd")));
-  g = uid(); add(C, "Hard Drive Platter", svgWrap(squircle("#0f172a") + `<rect x="28" y="22" width="72" height="84" rx="10" fill="#334155"/><circle cx="64" cy="54" r="24" fill="#0f172a" stroke="#f97316" stroke-width="4"/><circle cx="64" cy="54" r="7" fill="#38bdf8"/><polygon points="64,54 88,88 76,92" fill="#f97316"/>`));
-  g = uid(); add(C, "Zero-Latency Chip", svgWrap(gradLin(g, "#f97316", "#ea580c") + squircle(`url(#${g})`) + `<rect x="34" y="34" width="60" height="60" rx="12" fill="#0f172a"/><text x="64" y="72" text-anchor="middle" font-family="ui-monospace,monospace" font-weight="900" font-size="24" fill="#38bdf8">0ms</text>`));
-  g = uid(); add(C, "Compass Local", svgWrap(circleBg("#0f172a", "#f97316", 4) + `<polygon points="64,26 78,64 64,102 50,64" fill="#38bdf8"/><polygon points="64,26 78,64 50,64" fill="#f97316"/><circle cx="64" cy="64" r="5" fill="#fff"/>`));
-  g = uid(); add(C, "Anchor Native", svgWrap(squircle("#082f49") + `<circle cx="64" cy="36" r="8" fill="none" stroke="#f97316" stroke-width="5"/><path d="M64,44 V96 M46,56 H82 M32,74 C32,96 96,96 96,74" fill="none" stroke="#38bdf8" stroke-width="6" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Layered Window Tabs", svgWrap(squircle("#0f172a") + `<rect x="24" y="28" width="44" height="16" rx="5" fill="#f97316"/><rect x="24" y="40" width="80" height="60" rx="8" fill="#1e293b" stroke="#475569" stroke-width="2"/><path d="M36,58 H92 M36,72 H92 M36,86 H72" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Safe Box Grid", svgWrap(squircle("#18181b", "#f97316", 2.5) + `<rect x="30" y="30" width="68" height="68" rx="10" fill="#27272a"/><circle cx="64" cy="64" r="18" fill="none" stroke="#f97316" stroke-width="5"/><circle cx="64" cy="64" r="6" fill="#fff"/>`));
-  g = uid(); add(C, "Encrypted Cylinder", svgWrap(squircle("#0f172a") + dbStack(64, 34, 28, 9, 20, 3, "#1e293b", "#38bdf8", "#38bdf8", 1.5) + `<rect x="50" y="54" width="28" height="22" rx="4" fill="#f97316"/><path d="M56,54 V48 A8,8 0 0,1 72,48 V54" fill="none" stroke="#f97316" stroke-width="4"/>`));
-  g = uid(); add(C, "Server Rack Mini", svgWrap(squircle("#090d16") + `<rect x="28" y="28" width="72" height="20" rx="5" fill="#1e293b" stroke="#334155" stroke-width="2"/><rect x="28" y="54" width="72" height="20" rx="5" fill="#1e293b" stroke="#f97316" stroke-width="2"/><rect x="28" y="80" width="72" height="20" rx="5" fill="#1e293b" stroke="#334155" stroke-width="2"/><circle cx="88" cy="38" r="3.5" fill="#22c55e"/><circle cx="88" cy="64" r="3.5" fill="#f97316"/><circle cx="88" cy="90" r="3.5" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Rust Crate Box", svgWrap(squircle("#1c1917") + `<rect x="28" y="28" width="72" height="72" rx="8" fill="#ea580c"/><path d="M28,28 L100,100 M100,28 L28,100" stroke="#7c2d12" stroke-width="6"/><rect x="38" y="38" width="52" height="52" rx="4" fill="none" stroke="#fed7aa" stroke-width="4"/>`));
-})();
-
-// ============================================================================
-// 10. MINIMALIST & SWISS (136 - 150)
-// ============================================================================
-(() => {
-  const C = "Minimalist & Swiss";
-  let g;
-
-  g = uid(); add(C, "Bauhaus Stack", svgWrap(squircle("#fafaf9") + `<circle cx="48" cy="48" r="22" fill="#ea580c"/><rect x="52" y="52" width="48" height="48" rx="6" fill="#0f172a"/><circle cx="76" cy="76" r="12" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Orbital Data Rings", svgWrap(squircle("#020617") + `<ellipse cx="64" cy="64" rx="44" ry="16" transform="rotate(-30 64 64)" fill="none" stroke="#f97316" stroke-width="4"/><ellipse cx="64" cy="64" rx="44" ry="16" transform="rotate(30 64 64)" fill="none" stroke="#38bdf8" stroke-width="4"/><circle cx="64" cy="64" r="11" fill="#fff"/>`));
-  g = uid(); add(C, "Dot Matrix Cylinder", svgWrap(squircle("#0f172a") + [0,1,2,3,4].map(r=>[0,1,2,3].map(c=>`<circle cx="${37+c*18}" cy="${32+r*16}" r="${r===0||r===4?5:6}" fill="${r<2?"#f97316":r===2?"#fb923c":"#38bdf8"}"/>`).join("")).join("")));
-  g = uid(); add(C, "Swiss Cross Grid", svgWrap(squircle("#dc2626") + `<rect x="54" y="28" width="20" height="72" rx="4" fill="#fff"/><rect x="28" y="54" width="72" height="20" rx="4" fill="#fff"/>`));
-  g = uid(); add(C, "Mono-Line Infinity DB", svgWrap(squircle("#09090b") + `<path d="M36,48 C24,48 24,80 36,80 C50,80 78,48 92,48 C104,48 104,80 92,80 C78,80 50,48 36,48 Z" fill="none" stroke="#f97316" stroke-width="8" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Concentric Target", svgWrap(circleBg("#0f172a") + `<circle cx="64" cy="64" r="42" fill="none" stroke="#334155" stroke-width="6"/><circle cx="64" cy="64" r="28" fill="none" stroke="#f97316" stroke-width="6"/><circle cx="64" cy="64" r="14" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Diagonal Ribbon", svgWrap(squircle("#111827") + `<path d="M26,86 L54,30 L74,30 L46,86 Z" fill="#f97316"/><path d="M54,98 L82,42 L102,42 L74,98 Z" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Nordic Layers", svgWrap(squircle("#1e293b") + `<rect x="28" y="34" width="72" height="14" rx="7" fill="#f8fafc"/><rect x="28" y="57" width="72" height="14" rx="7" fill="#f97316"/><rect x="28" y="80" width="72" height="14" rx="7" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Minimalist Discs", svgWrap(gradLin(g, "#0f172a", "#1e293b") + squircle(`url(#${g})`) + `<ellipse cx="64" cy="42" rx="34" ry="12" fill="#f97316"/><ellipse cx="64" cy="64" rx="34" ry="12" fill="#fb923c" opacity=".85"/><ellipse cx="64" cy="86" rx="34" ry="12" fill="#38bdf8" opacity=".85"/>`));
-  g = uid(); add(C, "Quarter Circle Grid", svgWrap(squircle("#090d16") + `<path d="M28,28 H62 V62 H28 Z" fill="#f97316" rx="6"/><circle cx="82" cy="45" r="17" fill="#38bdf8"/><circle cx="45" cy="83" r="17" fill="#94a3b8"/><path d="M66,66 H100 V100 H66 Z" fill="#f8fafc"/>`));
-  g = uid(); add(C, "Aperture Data", svgWrap(circleBg("#0f172a") + `<circle cx="64" cy="64" r="44" fill="none" stroke="#f97316" stroke-width="4"/><path d="M64,20 L76,56 M102,42 L68,60 M102,86 L68,68 M64,108 L52,72 M26,86 L60,68 M26,42 L60,60" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Pure Gradient Squircle", svgWrap(grad3(g, "#f97316", "#ec4899", "#6366f1") + squircle(`url(#${g})`) + `<ellipse cx="64" cy="44" rx="26" ry="9" fill="#fff"/><path d="M38,56 a26,9 0 0,0 52,0 v14 a26,9 0 0,1 -52,0 Z" fill="#fff" opacity=".85"/><path d="M38,76 a26,9 0 0,0 52,0 v10 a26,9 0 0,1 -52,0 Z" fill="#fff" opacity=".65"/>`));
-  g = uid(); add(C, "Zen Circle + Line", svgWrap(squircle("#fafaf9") + `<circle cx="64" cy="64" r="34" fill="none" stroke="#0f172a" stroke-width="10"/><line x1="22" y1="64" x2="106" y2="64" stroke="#ea580c" stroke-width="8" stroke-linecap="round"/>`));
-  g = uid(); add(C, "Twin Pillars", svgWrap(squircle("#0f172a") + `<rect x="34" y="28" width="22" height="72" rx="11" fill="#f97316"/><rect x="72" y="28" width="22" height="72" rx="11" fill="#38bdf8"/>`));
-  g = uid(); add(C, "Obsidian Dot", svgWrap(squircle("#000000", "#27272a", 2) + `<circle cx="64" cy="64" r="24" fill="#f97316"/><circle cx="64" cy="64" r="9" fill="#000"/>`));
+  g = uid(); add(C, "Zero-Gap Solid Stack", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,24,42,13,24,3,`url(#${g})`,"#fed7aa","none",0,0.96)));
+  g = uid(); add(C, "Wide Floating Gap", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,18,40,12,30,3,`url(#${g})`,"#fed7aa","none",0,0.52)));
+  g = uid(); add(C, "Glowing Core Between Tiers", svgWrap(dbCylinder(64,76,42,13,20,"#334155","#f97316") + `<ellipse cx="64" cy="64" rx="32" ry="9" fill="#fde047"/>` + dbCylinder(64,48,42,13,20,"#475569","#f97316") + dbCylinder(64,20,42,13,20,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Hovering Top Lid", svgWrap(dbCylinder(64,76,42,13,20,"#c2410c","#fb923c") + dbCylinder(64,50,42,13,20,"#ea580c","#fdba74") + `<ellipse cx="64" cy="20" rx="42" ry="13" fill="#fed7aa"/>`));
+  g = uid(); add(C, "Diagonal Slash Cut", svgWrap(`<path d="M22,26 A42,13 0 0,1 106,26 V54 L22,76 Z" fill="#ea580c"/><path d="M22,82 L106,60 V98 A42,13 0 0,1 22,98 Z" fill="#fb923c"/><ellipse cx="64" cy="26" rx="42" ry="13" fill="#fed7aa"/>`));
+  g = uid(); add(C, "Staggered Offset Stack", svgWrap(dbCylinder(70,74,38,12,20,"#9a3412","#ea580c") + dbCylinder(58,48,38,12,20,"#c2410c","#fb923c") + dbCylinder(64,22,38,12,20,"#ea580c","#fed7aa")));
+  g = uid(); add(C, "Bold 16px-Ready Sticker", svgWrap(gradH(g,"#c2410c","#f97316","#ea580c") + dbStack(64,22,40,12,26,3,`url(#${g})`,"#fff","#0f172a",4)));
+  g = uid(); add(C, "Wireframe + Solid Top", svgWrap(`<ellipse cx="64" cy="22" rx="42" ry="13" fill="#fb923c"/><path d="M22,22 v76 a42,13 0 0,0 84,0 v-76" fill="none" stroke="#f97316" stroke-width="6"/><path d="M22,48 a42,13 0 0,0 84,0 M22,74 a42,13 0 0,0 84,0" fill="none" stroke="#fb923c" stroke-width="5"/>`));
+  g = uid(); add(C, "Twin Mini-Stacks", svgWrap(dbStack(40,28,24,8,22,3,"#ea580c","#fed7aa") + dbStack(88,42,24,8,22,3,"#0284c7","#7dd3fc")));
+  g = uid(); add(C, "Play Triangle Overlay", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(56,22,38,12,26,3,`url(#${g})`,"#fed7aa") + `<circle cx="88" cy="84" r="24" fill="#22c55e" stroke="#0f172a" stroke-width="3"/><polygon points="81,72 101,84 81,96" fill="#fff"/>`));
+  g = uid(); add(C, "Checkmark Verified DB", svgWrap(gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(56,22,38,12,26,3,`url(#${g})`,"#fed7aa") + `<circle cx="88" cy="84" r="24" fill="#38bdf8" stroke="#0f172a" stroke-width="3"/><polyline points="76,84 84,92 100,76" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`));
+  g = uid(); add(C, "Orbital Ring Around #151", svgWrap(`<ellipse cx="64" cy="64" rx="56" ry="18" transform="rotate(-20 64 64)" fill="none" stroke="#38bdf8" stroke-width="5"/>` + gradH(g,"#9a3412","#fb923c","#c2410c") + dbStack(64,22,36,11,26,3,`url(#${g})`,"#fed7aa")));
 })();
 
 // ============================================================================
 // UI RENDER & INTERACTIONS
 // ============================================================================
 let activeCat = "All";
-let previewSize = 88;
+let previewSize = 96;
 let selectedId = null;
 let modalIcon = null;
 
@@ -699,7 +499,8 @@ function showToast(msg) {
 }
 
 function renderCats() {
-  catsEl.innerHTML = CATEGORIES.map(c => {
+  const cats = ["All", ...new Set(ICONS.map(i => i.cat))];
+  catsEl.innerHTML = cats.map(c => {
     const count = c === "All" ? ICONS.length : ICONS.filter(i => i.cat === c).length;
     return `<button class="cat-pill ${c === activeCat ? "active" : ""}" data-cat="${c}">${c} (${count})</button>`;
   }).join("");
@@ -717,12 +518,12 @@ function renderGrid() {
   const filtered = ICONS.filter(i => {
     if (activeCat !== "All" && i.cat !== activeCat) return false;
     if (!q) return true;
-    return i.name.toLowerCase().includes(q) || i.id.includes(q) || i.cat.toLowerCase().includes(q);
+    return i.name.toLowerCase().includes(q) || i.id.toLowerCase().includes(q) || i.cat.toLowerCase().includes(q);
   });
 
   gridEl.innerHTML = filtered.map(i => `
     <div class="card ${selectedId === i.id ? "selected" : ""}" data-id="${i.id}">
-      <span class="card-num">#${i.id}</span>
+      <span class="card-num">${i.id}</span>
       <div class="preview-box">${i.svg}</div>
       <div class="card-name">${i.name}</div>
       <div class="card-cat">${i.cat}</div>
@@ -741,7 +542,7 @@ function renderGrid() {
 
 function openModal(icon) {
   modalIcon = icon;
-  document.getElementById("modal-title").textContent = `#${icon.id} — ${icon.name} (${icon.cat})`;
+  document.getElementById("modal-title").textContent = `${icon.id} — ${icon.name} (${icon.cat})`;
   const sizes = [16, 32, 64, 104];
   const makePanel = (el) => {
     el.innerHTML = sizes.map(sz => `
@@ -763,14 +564,14 @@ modalEl.onclick = (e) => { if (e.target === modalEl) modalEl.classList.remove("o
 document.getElementById("copy-svg").onclick = () => {
   if (!modalIcon) return;
   navigator.clipboard.writeText(modalIcon.svg);
-  showToast(`SVG #${modalIcon.id} skopírované!`);
+  showToast(`SVG ${modalIcon.id} skopírované!`);
 };
 
 document.getElementById("select-icon").onclick = () => {
   if (!modalIcon) return;
   selectedId = modalIcon.id;
-  navigator.clipboard.writeText(`#${modalIcon.id} (${modalIcon.name})`);
-  showToast(`Vybraná #${modalIcon.id} (${modalIcon.name}) — skopírované!`);
+  navigator.clipboard.writeText(`${modalIcon.id} (${modalIcon.name})`);
+  showToast(`Vybraný variant ${modalIcon.id} (${modalIcon.name})!`);
   modalEl.classList.remove("open");
   renderGrid();
 };
@@ -790,7 +591,7 @@ document.getElementById("bg-group").querySelectorAll("button").forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll("#bg-group button").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
-    document.body.className = btn.dataset.bg === "dark" ? "" : "bg-" + btn.dataset.bg;
+    document.body.className = "bg-" + btn.dataset.bg;
   };
 });
 

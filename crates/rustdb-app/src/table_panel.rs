@@ -487,27 +487,72 @@ fn reference_row(
     let icon =
         egui::Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(14.0, 14.0));
     widgets::paint_icon(ui.painter(), icon, Icon::Table, p.accent);
-    let hint = ui.painter().layout_no_wrap(
-        format!("{} = {}", link.detail_col, link.master_col),
-        FontId::proportional(TextSize::XS),
-        p.text_dim,
-    );
-    let hint_x = rect.right() - hint.size().x - 6.0;
-    let clip = egui::Rect::from_min_max(rect.min, pos2(hint_x - 6.0, rect.bottom()));
-    ui.painter().with_clip_rect(clip).text(
-        pos2(rect.left() + 22.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        &link.table,
+    let left_x = rect.left() + 22.0;
+    let right_x = rect.right() - 6.0;
+    let avail = (right_x - left_x).max(0.0);
+    let gap = 6.0;
+    let hint_text = format!("{} = {}", link.detail_col, link.master_col);
+    let table_full = ui.painter().layout_no_wrap(
+        link.table.clone(),
         FontId::proportional(TextSize::SM),
         p.text,
     );
-    ui.painter()
-        .galley(pos2(hint_x, rect.center().y - hint.size().y / 2.0), hint, p.text_dim);
-    let tip = if selected {
+    let hint_full = ui.painter().layout_no_wrap(
+        hint_text.clone(),
+        FontId::proportional(TextSize::XS),
+        p.text_dim,
+    );
+    let (table_galley, hint_galley) = if table_full.size().x + gap + hint_full.size().x <= avail {
+        (table_full, hint_full)
+    } else {
+        let table_max = (avail * 0.6)
+            .max(avail - hint_full.size().x - gap)
+            .min(avail);
+        let table_galley = if table_full.size().x <= table_max {
+            table_full
+        } else {
+            elided_galley(
+                ui.painter(),
+                link.table.clone(),
+                FontId::proportional(TextSize::SM),
+                p.text,
+                table_max,
+            )
+        };
+        let hint_max = (avail - table_galley.size().x - gap).max(0.0);
+        let hint_galley = if hint_full.size().x <= hint_max {
+            hint_full
+        } else {
+            elided_galley(
+                ui.painter(),
+                hint_text.clone(),
+                FontId::proportional(TextSize::XS),
+                p.text_dim,
+                hint_max,
+            )
+        };
+        (table_galley, hint_galley)
+    };
+    let clipped = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    clipped.galley(
+        pos2(left_x, rect.center().y - table_galley.size().y / 2.0),
+        table_galley.clone(),
+        p.text,
+    );
+    if hint_galley.size().x > 0.0 && avail > table_galley.size().x + gap {
+        let hint_x = (right_x - hint_galley.size().x).max(left_x + table_galley.size().x + gap);
+        clipped.galley(
+            pos2(hint_x, rect.center().y - hint_galley.size().y / 2.0),
+            hint_galley,
+            p.text_dim,
+        );
+    }
+    let action_tip = if selected {
         "Click to close the detail"
     } else {
         "Show matching rows below"
     };
+    let tip = format!("{} ({})\n{action_tip}", link.table, hint_text);
     if response.on_hover_text(tip).clicked() {
         actions.push(if selected {
             TableAction::CloseDetail
@@ -515,4 +560,28 @@ fn reference_row(
             TableAction::OpenDetail(link.clone())
         });
     }
+}
+
+fn elided_galley(
+    painter: &egui::Painter,
+    text: String,
+    font_id: FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text,
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
 }

@@ -5,6 +5,7 @@ mod catalog;
 mod config;
 mod dialogs;
 mod editor;
+mod er_diagram_view;
 mod fonts;
 mod grid;
 mod inspector;
@@ -99,6 +100,7 @@ pub struct RustDbApp {
     pub quick_open: Option<QuickOpen>,
     pub toasts: Vec<(Instant, bool, String)>,
     pub quitting: bool,
+    pub brand_icon: Option<egui::TextureHandle>,
 }
 
 impl RustDbApp {
@@ -171,6 +173,7 @@ impl RustDbApp {
             quick_open: None,
             toasts,
             quitting: false,
+            brand_icon: load_brand_texture(ctx),
         };
         // Local files open instantly; servers wait until they are asked for.
         if let Some(first) = app.connections.first()
@@ -220,12 +223,36 @@ impl eframe::App for RustDbApp {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = load_app_icon()?;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture("rustdb_brand_icon", color_img, egui::TextureOptions::LINEAR))
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([800.0, 500.0])
+        .with_title("RustDB");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([800.0, 500.0])
-            .with_title("RustDB"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

@@ -236,6 +236,60 @@ impl RustDbApp {
         self.activate(id);
     }
 
+    pub fn open_er_diagram(&mut self, key: &SessionKey) {
+        if let Some(existing) = self.tabs.iter().find_map(|t| match t {
+            WorkspaceTab::ErDiagram(e) if e.target.key == *key => Some(e.id),
+            _ => None,
+        }) {
+            self.activate(existing);
+            return;
+        }
+        let Some(target) = self.target(key) else {
+            self.pending_opens
+                .push((key.clone(), PendingAction::OpenErDiagram));
+            self.connect(key.clone());
+            return;
+        };
+        let schema = self
+            .sessions
+            .get(key)
+            .map(|s| s.schema.clone())
+            .unwrap_or_default();
+        let db_label = if key.database.is_empty() {
+            self.config(&key.conn_id)
+                .map_or_else(|| "ER Diagram".to_string(), |c| format!("ER: {}", c.name))
+        } else {
+            format!("ER: {}", key.database)
+        };
+        let id = self.next_id();
+        let tab = ErDiagramTab::new(id, target, db_label, &schema);
+        self.tabs.push(WorkspaceTab::ErDiagram(Box::new(tab)));
+        self.activate(id);
+    }
+
+    pub fn er_diagram_action(
+        &mut self,
+        id: u64,
+        action: crate::er_diagram_view::ErDiagramAction,
+    ) {
+        let Some(key) = self
+            .tabs
+            .iter()
+            .find(|t| t.id() == id)
+            .map(|t| t.target().key.clone())
+        else {
+            return;
+        };
+        match action {
+            crate::er_diagram_view::ErDiagramAction::OpenTable(table) => {
+                self.open_table(&key, table);
+            }
+            crate::er_diagram_view::ErDiagramAction::RefreshSchema => {
+                self.connect(key);
+            }
+        }
+    }
+
     pub fn open_routine_or_connect(
         &mut self,
         key: &SessionKey,
@@ -809,6 +863,10 @@ impl RustDbApp {
                 WorkspaceTab::QueryDesigner(d) if d.target.key == key => {
                     d.target.driver = driver.clone();
                 }
+                WorkspaceTab::ErDiagram(e) if e.target.key == key => {
+                    e.target.driver = driver.clone();
+                    e.diagram.sync_schema(&schema);
+                }
                 _ => {}
             }
         }
@@ -838,6 +896,7 @@ impl RustDbApp {
                 PendingAction::NewQuery => self.open_query(&key, None, String::new()),
                 PendingAction::NewQueryDesigner => self.open_query_designer(&key, None),
                 PendingAction::DesignTable(tbl) => self.open_query_designer(&key, Some(tbl)),
+                PendingAction::OpenErDiagram => self.open_er_diagram(&key),
             }
         }
     }
