@@ -1,0 +1,221 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backend;
+mod config;
+mod dialogs;
+mod editor;
+mod fonts;
+mod grid;
+mod inspector;
+mod markdown;
+mod open_vsx;
+mod quick_open;
+mod query_view;
+mod settings;
+mod shell;
+mod sidebar;
+mod state;
+mod table_panel;
+mod table_view;
+mod tabs;
+mod theme;
+mod theme_store;
+mod vscode_theme;
+mod widgets;
+
+#[cfg(test)]
+mod ui_tests;
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
+
+use eframe::egui;
+use rustdb_core::changes::RowChange;
+use rustdb_core::model::{ConnectionConfig, DbKind};
+use rustdb_drivers::sample::ensure_sample_sqlite;
+
+use crate::config::History;
+use crate::dialogs::ConnectionForm;
+use crate::inspector::Inspector;
+use crate::quick_open::QuickOpen;
+use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
+use crate::sidebar::SidebarState;
+use crate::state::{AppEvent, Session, SessionKey, SqlLogEntry, WorkspaceTab};
+use crate::tabs::TabManager;
+use crate::theme_store::ThemeBrowserState;
+
+/// A question that must be answered before something is thrown away.
+pub enum Confirm {
+    Reload { tab: u64, count: usize },
+    CloseTab { tab: u64, count: usize },
+    DeleteConnection { id: String, name: String },
+    Quit,
+}
+
+/// Staged changes awaiting approval.
+pub struct Review {
+    pub tab: u64,
+    pub sql: String,
+    pub kind: DbKind,
+    pub changes: Vec<RowChange>,
+    pub committing: bool,
+    pub error: Option<String>,
+}
+
+pub struct RustDbApp {
+    pub ctx: egui::Context,
+    pub rt: tokio::runtime::Runtime,
+    pub tx: Sender<AppEvent>,
+    pub rx: Receiver<AppEvent>,
+    pub connections: Vec<ConnectionConfig>,
+    pub sessions: HashMap<SessionKey, Session>,
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_tab: Option<u64>,
+    pub next_tab_id: u64,
+    pub query_count: u32,
+    pub tab_manager: TabManager,
+    pub sidebar: SidebarState,
+    pub inspector: Inspector,
+    pub history: History,
+    pub sql_log: Vec<SqlLogEntry>,
+    pub show_sidebar: bool,
+    /// The columns / filters / references sidebar of table tabs.
+    pub show_table_panel: bool,
+    pub table_panel: table_panel::TablePanel,
+    pub show_sql_log: bool,
+    pub settings: AppSettings,
+    pub settings_modal: SettingsModal,
+    pub theme_browser: ThemeBrowserState,
+    pub form: Option<ConnectionForm>,
+    pub review: Option<Review>,
+    pub confirm: Option<Confirm>,
+    pub quick_open: Option<QuickOpen>,
+    pub toasts: Vec<(Instant, bool, String)>,
+    pub quitting: bool,
+}
+
+impl RustDbApp {
+    pub fn new(ctx: &egui::Context) -> Self {
+        fonts::install(ctx);
+        theme::setup(ctx);
+        let settings = AppSettings::load();
+        apply_current_theme(ctx, &settings);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to create tokio runtime");
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let mut toasts = Vec::new();
+        let connections = config::load_connections().unwrap_or_else(|| {
+            // First start: a demo database to click around in.
+            let Some(dir) = config::config_dir() else {
+                return Vec::new();
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("sample.sqlite").display().to_string();
+            if let Err(e) = ensure_sample_sqlite(&path) {
+                toasts.push((Instant::now(), true, e.to_string()));
+                return Vec::new();
+            }
+            let list = vec![ConnectionConfig::new_sqlite("Demo shop", &path)];
+            if let Err(e) = config::save_connections(&list) {
+                toasts.push((Instant::now(), true, e));
+            }
+            list
+        });
+
+        let mut app = Self {
+            ctx: ctx.clone(),
+            rt,
+            tx,
+            rx,
+            connections,
+            sessions: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 0,
+            query_count: 0,
+            tab_manager: TabManager::default(),
+            sidebar: SidebarState::default(),
+            inspector: Inspector::default(),
+            history: History::load(),
+            sql_log: Vec::new(),
+            show_sidebar: true,
+            show_table_panel: true,
+            table_panel: Default::default(),
+            show_sql_log: false,
+            settings,
+            settings_modal: SettingsModal::default(),
+            theme_browser: ThemeBrowserState::new(),
+            form: None,
+            review: None,
+            confirm: None,
+            quick_open: None,
+            toasts,
+            quitting: false,
+        };
+        // Local files open instantly; servers wait until they are asked for.
+        if let Some(first) = app.connections.first()
+            && first.kind == DbKind::Sqlite
+        {
+            let key = SessionKey {
+                conn_id: first.id.clone(),
+                database: String::new(),
+            };
+            app.connect(key);
+        }
+        app
+    }
+
+    pub fn apply_theme(&self, ctx: &egui::Context) {
+        apply_current_theme(ctx, &self.settings);
+    }
+
+    pub fn open_theme_store(&mut self, ctx: &egui::Context) {
+        if self.theme_browser.open {
+            self.close_themes_browser(ctx);
+        } else {
+            self.theme_browser.open = true;
+        }
+    }
+
+    pub fn close_themes_browser(&mut self, ctx: &egui::Context) {
+        self.theme_browser.open = false;
+        if self.theme_browser.live_preview && self.theme_browser.live_preview_dirty {
+            self.theme_browser.live_preview_dirty = false;
+            self.apply_theme(ctx);
+        }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.form.is_some()
+            || self.review.is_some()
+            || self.confirm.is_some()
+            || self.quick_open.is_some()
+            || self.settings_modal.open
+    }
+}
+
+impl eframe::App for RustDbApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_title("RustDB"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RustDB",
+        options,
+        Box::new(|cc| Ok(Box::new(RustDbApp::new(&cc.egui_ctx)))),
+    )
+}

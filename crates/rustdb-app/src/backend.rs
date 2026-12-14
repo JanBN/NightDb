@@ -1,0 +1,729 @@
+//! Background database work and the handling of its results.
+use std::time::Instant;
+
+use rustdb_core::changes::preview_sql;
+use rustdb_core::export::{ExportFormat, export};
+use rustdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
+use rustdb_drivers::create_driver;
+
+use crate::state::*;
+use crate::{Confirm, Review, RustDbApp};
+
+const LOG_LIMIT: usize = 500;
+const EXPORT_CHUNK: u64 = 20_000;
+
+impl RustDbApp {
+    /// Run a future on the database runtime and deliver its event to the UI.
+    fn spawn(&self, work: impl std::future::Future<Output = AppEvent> + Send + 'static) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(work.await);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn config(&self, conn_id: &str) -> Option<&ConnectionConfig> {
+        self.connections.iter().find(|c| c.id == conn_id)
+    }
+
+    /// Open (or re-read) one database of a connection.
+    pub fn connect(&mut self, key: SessionKey) {
+        let Some(mut config) = self.config(&key.conn_id).cloned() else {
+            return;
+        };
+        if !key.database.is_empty() {
+            config.database = key.database.clone();
+        }
+        let driver = match create_driver(&config) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e.to_string());
+                return;
+            }
+        };
+        let list_databases = key.database.is_empty();
+        let previous = self.sessions.remove(&key);
+        let (schema, databases) =
+            previous.map_or_else(Default::default, |s| (s.schema, s.databases));
+        self.sessions.insert(
+            key.clone(),
+            Session {
+                status: SessionStatus::Connecting,
+                driver: driver.clone(),
+                schema,
+                databases,
+            },
+        );
+        self.sidebar.expand(key.clone());
+        self.spawn(async move {
+            match driver.list_schema().await {
+                Ok(schema) => {
+                    let databases = if list_databases {
+                        driver.list_databases().await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    AppEvent::SessionReady {
+                        key,
+                        driver,
+                        schema,
+                        databases,
+                    }
+                }
+                Err(e) => AppEvent::SessionFailed {
+                    key,
+                    error: e.to_string(),
+                },
+            }
+        });
+    }
+
+    pub fn disconnect(&mut self, conn_id: &str) {
+        self.sessions.retain(|k, _| k.conn_id != conn_id);
+    }
+
+    pub fn test_connection(&mut self, config: ConnectionConfig) {
+        self.spawn(async move {
+            let result = match create_driver(&config) {
+                Ok(driver) => driver
+                    .list_schema()
+                    .await
+                    .map(|s| format!("Connected. {} tables and views.", s.tables.len()))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            AppEvent::Tested(result)
+        });
+    }
+
+    /// Session driver for `key`; connects first when needed.
+    pub fn target(&mut self, key: &SessionKey) -> Option<Target> {
+        if !self.sessions.contains_key(key) {
+            self.connect(key.clone());
+        }
+        let config = self.config(&key.conn_id)?;
+        let (kind, read_only) = (config.kind, config.read_only);
+        let driver = self.sessions.get(key)?.driver.clone();
+        Some(Target {
+            key: key.clone(),
+            driver,
+            kind,
+            read_only,
+        })
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.next_tab_id += 1;
+        self.next_tab_id
+    }
+
+    /// Focus the tab of a table, opening it if needed. Returns its id.
+    pub fn open_table(&mut self, key: &SessionKey, table: TableInfo) -> Option<u64> {
+        let existing = self.tabs.iter().find_map(|t| match t {
+            WorkspaceTab::Table(t)
+                if t.target.key == *key
+                    && t.table.name == table.name
+                    && t.table.schema == table.schema =>
+            {
+                Some(t.id)
+            }
+            _ => None,
+        });
+        if let Some(id) = existing {
+            self.activate(id);
+            return Some(id);
+        }
+        let target = self.target(key)?;
+        let id = self.next_id();
+        self.tabs.push(WorkspaceTab::Table(Box::new(TableTab::new(
+            id, target, table,
+        ))));
+        self.activate(id);
+        self.reload(id, false);
+        Some(id)
+    }
+
+    pub fn activate(&mut self, id: u64) {
+        self.active_tab = Some(id);
+        self.tab_manager.scroll_to_active_tab = true;
+    }
+
+    pub fn open_query(&mut self, key: &SessionKey, title: Option<String>, sql: String) {
+        let Some(target) = self.target(key) else {
+            return;
+        };
+        let id = self.next_id();
+        let title = title.unwrap_or_else(|| {
+            self.query_count += 1;
+            format!("Query {}", self.query_count)
+        });
+        self.tabs.push(WorkspaceTab::Query(Box::new(QueryTab::new(
+            id, target, title, sql,
+        ))));
+        self.activate(id);
+    }
+
+    /// The session a new query should use: the active tab's, else any connected one.
+    pub fn current_key(&self) -> Option<SessionKey> {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
+            .map(|t| t.target().key.clone())
+            .or_else(|| {
+                self.connections.iter().find_map(|c| {
+                    self.sessions
+                        .keys()
+                        .find(|k| k.conn_id == c.id)
+                        .cloned()
+                })
+            })
+    }
+
+    /// A table tab or detail pane, including recently closed ones.
+    pub fn table_mut(&mut self, id: u64) -> Option<&mut TableTab> {
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+        {
+            if let WorkspaceTab::Table(t) = tab {
+                if t.id == id {
+                    return Some(t);
+                }
+                if t.detail.as_ref().is_some_and(|d| d.id == id) {
+                    return t.detail.as_deref_mut();
+                }
+            }
+        }
+        None
+    }
+
+    pub fn query_mut(&mut self, id: u64) -> Option<&mut QueryTab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+            .find_map(|t| match t {
+                WorkspaceTab::Query(q) if q.id == id => Some(&mut **q),
+                _ => None,
+            })
+    }
+
+    /// Fetch the first page again; asks before throwing staged changes away.
+    pub fn reload(&mut self, id: u64, discard: bool) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.has_changes() && !discard {
+            let count = tab.change_count();
+            self.confirm = Some(Confirm::Reload { tab: id, count });
+            return;
+        }
+        tab.discard_changes();
+        tab.generation += 1;
+        tab.applied_filters = tab.filters.clone();
+        tab.applied_search = tab.search.clone();
+        tab.applied_sorts = tab.sorts.clone();
+        tab.error = None;
+        tab.total = None;
+        tab.loading = Some(Loading::Reset);
+        tab.exhausted = false;
+        let (driver, query, generation) =
+            (tab.target.driver.clone(), tab.query(0), tab.generation);
+        self.spawn(async move {
+            AppEvent::Page {
+                tab: id,
+                generation,
+                result: driver.fetch_table(&query).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn load_more(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.loading.is_some() || tab.exhausted {
+            return;
+        }
+        tab.loading = Some(Loading::Append);
+        tab.error = None;
+        let query = tab.query(tab.rows.len() as u64);
+        let (driver, generation) = (tab.target.driver.clone(), tab.generation);
+        self.spawn(async move {
+            AppEvent::Page {
+                tab: id,
+                generation,
+                result: driver.fetch_table(&query).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn cancel(&mut self, driver: std::sync::Arc<dyn rustdb_core::driver::DbDriver>) {
+        self.rt.spawn(async move { driver.cancel().await });
+    }
+
+    pub fn review_changes(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if !tab.has_changes() || tab.committing || tab.read_only_reason().is_some() {
+            return;
+        }
+        let changes = tab.changes();
+        let sql = preview_sql(
+            tab.target.kind,
+            tab.table.schema.as_deref(),
+            &tab.table.name,
+            &changes,
+        );
+        let kind = tab.target.kind;
+        self.review = Some(Review {
+            tab: id,
+            sql,
+            kind,
+            changes,
+            committing: false,
+            error: None,
+        });
+    }
+
+    pub fn commit_review(&mut self) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        if review.committing {
+            return;
+        }
+        review.committing = true;
+        review.error = None;
+        let id = review.tab;
+        let sql = review.sql.clone();
+        let changes = review.changes.clone();
+        self.start_commit(id, &sql, changes);
+    }
+
+    pub fn commit(&mut self, review: Review) {
+        self.start_commit(review.tab, &review.sql, review.changes);
+    }
+
+    fn start_commit(
+        &mut self,
+        id: u64,
+        sql: &str,
+        changes: Vec<rustdb_core::changes::RowChange>,
+    ) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        tab.committing = true;
+        tab.error = None;
+        let driver = tab.target.driver.clone();
+        let schema = tab.table.schema.clone();
+        let table = tab.table.name.clone();
+        self.log(sql, 0, format!("{} changes", changes.len()), false);
+        self.spawn(async move {
+            AppEvent::Applied {
+                tab: id,
+                result: driver
+                    .apply_changes(schema.as_deref(), &table, &changes)
+                    .await
+                    .map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn fetch_ddl(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.ddl.is_some() {
+            return;
+        }
+        tab.ddl = Some(Ok("Loading…".into()));
+        let (driver, table) = (tab.target.driver.clone(), tab.table.clone());
+        self.spawn(async move {
+            AppEvent::Ddl {
+                tab: id,
+                result: driver.table_ddl(&table).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    /// Write every row matching the current filters to a file.
+    pub fn export_all(&mut self, id: u64, format: ExportFormat) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.{}", tab.table.name, format.extension()))
+            .save_file()
+        else {
+            return;
+        };
+        let driver = tab.target.driver.clone();
+        let kind = tab.target.kind;
+        let table = tab.table.name.clone();
+        let columns = tab.columns.clone();
+        let visible = tab.grid.visible();
+        let mut query = tab.query(0);
+        query.limit = EXPORT_CHUNK;
+        self.toast(false, "Exporting…".into());
+        self.spawn(async move {
+            let mut rows = Vec::new();
+            loop {
+                query.offset = rows.len() as u64;
+                match driver.fetch_table(&query).await {
+                    Ok(page) => {
+                        let last = (page.rows.len() as u64) < EXPORT_CHUNK;
+                        rows.extend(page.rows);
+                        if last {
+                            break;
+                        }
+                    }
+                    Err(e) => return AppEvent::Notice(true, e.to_string()),
+                }
+            }
+            let text = export(
+                format,
+                kind,
+                &table,
+                &columns,
+                &visible,
+                rows.iter().map(Vec::as_slice),
+            );
+            match std::fs::write(&path, text) {
+                Ok(()) => AppEvent::Notice(
+                    false,
+                    format!("Exported {} rows to {}", rows.len(), path.display()),
+                ),
+                Err(e) => AppEvent::Notice(true, format!("Export failed: {e}")),
+            }
+        });
+    }
+
+    pub fn run_query(&mut self, id: u64, sql: String) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        tab.running = Some(Instant::now());
+        tab.generation += 1;
+        tab.messages.clear();
+        let (driver, generation, conn_id) = (
+            tab.target.driver.clone(),
+            tab.generation,
+            tab.target.key.conn_id.clone(),
+        );
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        self.history.push(&connection, &sql);
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, MAX_QUERY_ROWS)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::Script {
+                tab: id,
+                generation,
+                result,
+            }
+        });
+    }
+
+    pub fn log(&mut self, sql: &str, elapsed_ms: u128, status: String, is_error: bool) {
+        self.sql_log.push(SqlLogEntry {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            sql: sql.to_string(),
+            elapsed_ms,
+            status,
+            is_error,
+        });
+        let extra = self.sql_log.len().saturating_sub(LOG_LIMIT);
+        self.sql_log.drain(..extra);
+    }
+
+    pub fn toast(&mut self, error: bool, text: String) {
+        self.toasts.push((Instant::now(), error, text));
+    }
+
+    pub fn process_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                AppEvent::SessionReady {
+                    key,
+                    driver,
+                    schema,
+                    databases,
+                } => self.session_ready(key, driver, schema, databases),
+                AppEvent::SessionFailed { key, error } => {
+                    self.log(&format!("Connect {}", key.database), 0, error.clone(), true);
+                    if let Some(s) = self.sessions.get_mut(&key) {
+                        s.status = SessionStatus::Failed(error);
+                    }
+                }
+                AppEvent::Page {
+                    tab,
+                    generation,
+                    result,
+                } => {
+                    self.page_loaded(tab, generation, result);
+                    // New master rows mean the detail pane may show the wrong record.
+                    self.sync_detail(tab);
+                }
+                AppEvent::Count {
+                    tab,
+                    generation,
+                    total,
+                } => {
+                    if let Some(t) = self.table_mut(tab)
+                        && t.generation == generation
+                    {
+                        t.total = Some(total);
+                    }
+                }
+                AppEvent::Script {
+                    tab,
+                    generation,
+                    result,
+                } => self.script_done(tab, generation, result),
+                AppEvent::Applied { tab, result } => {
+                    if let Some(t) = self.table_mut(tab) {
+                        t.committing = false;
+                    }
+                    match result {
+                        Ok(affected) => {
+                            if self.review.as_ref().is_some_and(|r| r.tab == tab) {
+                                self.review = None;
+                            }
+                            if let Some(t) = self.table_mut(tab) {
+                                t.discard_changes();
+                                self.toast(false, format!(
+                                    "Saved, {affected} row{} affected",
+                                    if affected == 1 { "" } else { "s" }
+                                ));
+                                self.reload(tab, true);
+                            }
+                        }
+                        Err(e) => {
+                            self.log("COMMIT", 0, e.clone(), true);
+                            if let Some(review) = &mut self.review
+                                && review.tab == tab
+                            {
+                                review.committing = false;
+                                review.error = Some(format!("Nothing was saved. {e}"));
+                            } else if let Some(t) = self.table_mut(tab) {
+                                t.error = Some(format!("Nothing was saved. {e}"));
+                            }
+                        }
+                    }
+                }
+                AppEvent::Ddl { tab, result } => {
+                    if let Some(t) = self.table_mut(tab) {
+                        t.ddl = Some(result);
+                    }
+                }
+                AppEvent::Tested(result) => {
+                    if let Some(form) = &mut self.form {
+                        form.testing = false;
+                        form.test_result = Some(result);
+                    }
+                }
+                AppEvent::Notice(error, text) => self.toast(error, text),
+            }
+        }
+    }
+
+    fn session_ready(
+        &mut self,
+        key: SessionKey,
+        driver: std::sync::Arc<dyn rustdb_core::driver::DbDriver>,
+        schema: rustdb_core::model::DatabaseSchema,
+        databases: Vec<String>,
+    ) {
+        let schema = std::sync::Arc::new(schema);
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        session.status = SessionStatus::Ready;
+        session.schema = schema.clone();
+        session.databases = databases;
+        session.driver = driver.clone();
+        // Bring open tabs up to date with the re-read schema.
+        let mut changed = Vec::new();
+        for tab in &mut self.tabs {
+            match tab {
+                WorkspaceTab::Table(t) if t.target.key == key => {
+                    t.target.driver = driver.clone();
+                    if let Some(info) = schema
+                        .tables
+                        .iter()
+                        .find(|x| x.name == t.table.name && x.schema == t.table.schema)
+                    {
+                        let same: Vec<&str> =
+                            t.table.columns.iter().map(|c| c.name.as_str()).collect();
+                        if same != info.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+                        {
+                            changed.push(t.id);
+                            t.columns = info.columns.clone();
+                            t.grid.reset_layout();
+                        }
+                        t.table = info.clone();
+                        t.ddl = None;
+                    }
+                }
+                WorkspaceTab::Query(q) if q.target.key == key => q.target.driver = driver.clone(),
+                _ => {}
+            }
+        }
+        for id in changed {
+            self.reload(id, true);
+        }
+    }
+
+    fn page_loaded(&mut self, id: u64, generation: u64, result: Result<QueryResult, String>) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.generation != generation {
+            return;
+        }
+        let Some(loading) = tab.loading.take() else {
+            return;
+        };
+        let page = match result {
+            Ok(page) => page,
+            Err(e) => {
+                if loading == Loading::Reset {
+                    tab.rows.clear();
+                    tab.grid.reset_view();
+                }
+                tab.error = Some(e.clone());
+                self.log("SELECT", 0, e, true);
+                return;
+            }
+        };
+        let fetched = page.rows.len();
+        tab.elapsed_ms = page.elapsed_ms;
+        tab.exhausted = (fetched as u64) < PAGE_SIZE;
+        let sql = page.executed_sql.unwrap_or_default();
+        let count = if loading == Loading::Reset {
+            tab.columns = merge_columns(&tab.table.columns, page.columns);
+            tab.rows = page.rows;
+            tab.sql = sql.clone();
+            tab.grid.reset_view();
+            if tab.exhausted {
+                tab.total = Some(fetched as u64);
+                None
+            } else {
+                Some((tab.target.driver.clone(), tab.query(0)))
+            }
+        } else {
+            tab.rows.extend(page.rows);
+            if tab.exhausted {
+                tab.total = Some(tab.rows.len() as u64);
+            }
+            None
+        };
+        self.log(&sql, page.elapsed_ms, format!("{fetched} rows"), false);
+        if let Some((driver, query)) = count {
+            // Counting can be slow on large tables, so the rows are shown first.
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            self.rt.spawn(async move {
+                if let Ok(total) = driver.count_table(&query).await {
+                    let _ = tx.send(AppEvent::Count {
+                        tab: id,
+                        generation,
+                        total,
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn script_done(&mut self, id: u64, generation: u64, result: Result<Vec<QueryResult>, String>) {
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        if tab.generation != generation {
+            return;
+        }
+        let elapsed = tab
+            .running
+            .take()
+            .map_or(0, |t| t.elapsed().as_millis());
+        let key = tab.target.key.clone();
+        let mut log = Vec::new();
+        let mut schema_changed = false;
+        tab.results.clear();
+        match result {
+            Ok(results) => {
+                for (i, r) in results.into_iter().enumerate() {
+                    let sql = r.executed_sql.clone().unwrap_or_default();
+                    let status = match r.affected_rows {
+                        Some(n) => format!("{n} rows affected"),
+                        None => format!("{} rows", r.rows.len()),
+                    };
+                    tab.messages.push((
+                        false,
+                        format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
+                    ));
+                    schema_changed |= changes_schema(&sql);
+                    log.push((sql, r.elapsed_ms, status, false));
+                    if !r.columns.is_empty() {
+                        tab.results.push(ResultSet::new(r));
+                    }
+                }
+                tab.messages.push((false, format!("Finished in {elapsed} ms")));
+                tab.active_result = if tab.results.is_empty() {
+                    tab.results.len()
+                } else {
+                    0
+                };
+            }
+            Err(e) => {
+                tab.messages.push((true, e.clone()));
+                tab.active_result = 0;
+                log.push((tab.sql.clone(), elapsed, e, true));
+                // Earlier statements of the script may have run.
+                schema_changed = changes_schema(&tab.sql);
+            }
+        }
+        for (sql, ms, status, error) in log {
+            self.log(&sql, ms, status, error);
+        }
+        if schema_changed {
+            self.connect(key);
+        }
+    }
+}
+
+/// Column metadata of the table, in the order the server returned the columns.
+fn merge_columns(table: &[ColumnInfo], result: Vec<ColumnInfo>) -> Vec<ColumnInfo> {
+    if result.is_empty() {
+        return table.to_vec();
+    }
+    result
+        .into_iter()
+        .map(|c| {
+            table
+                .iter()
+                .find(|t| t.name == c.name)
+                .cloned()
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
+fn changes_schema(sql: &str) -> bool {
+    rustdb_core::sql::tokenize(sql, DbKind::Sqlite)
+        .into_iter()
+        .filter(|(kind, _)| *kind == rustdb_core::sql::TokenKind::Keyword)
+        .any(|(_, range)| {
+            ["CREATE", "DROP", "ALTER", "RENAME"]
+                .iter()
+                .any(|k| sql[range.clone()].eq_ignore_ascii_case(k))
+        })
+}

@@ -1,0 +1,510 @@
+//! Headless end-to-end run of the whole window. Screenshots are written to
+//! `target/ui-shots` when `RUSTDB_SHOTS` is set.
+use std::time::{Duration, Instant};
+
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+
+use crate::RustDbApp;
+use crate::state::{SessionKey, SessionStatus, WorkspaceTab};
+
+type App = Harness<'static, Option<RustDbApp>>;
+
+fn harness() -> App {
+    let dir = std::env::temp_dir().join(format!("rustdb-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: set before the app spawns any thread; there is a single UI test.
+    unsafe { std::env::set_var("RUSTDB_CONFIG_DIR", &dir) };
+    Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .wgpu()
+        .build_ui_state(
+            |ui, app: &mut Option<RustDbApp>| match app {
+                Some(app) => app.frame(ui),
+                // Fonts installed now are usable from the next frame.
+                None => *app = Some(RustDbApp::new(ui.ctx())),
+            },
+            None,
+        )
+}
+
+fn app(h: &mut App) -> &mut RustDbApp {
+    h.state_mut().as_mut().expect("app started")
+}
+
+/// Run frames until `done`, giving background queries time to answer.
+fn wait(h: &mut App, what: &str, mut done: impl FnMut(&mut RustDbApp) -> bool) {
+    let start = Instant::now();
+    loop {
+        h.step();
+        if h.state().is_some() && done(app(h)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+fn shot(h: &mut App, name: &str) {
+    if std::env::var_os("RUSTDB_SHOTS").is_none() {
+        return;
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/ui-shots");
+    std::fs::create_dir_all(dir).unwrap();
+    h.render()
+        .expect("render")
+        .save(format!("{dir}/{name}.png"))
+        .unwrap();
+}
+
+fn button(h: &mut App, pos: Pos2, pressed: bool) {
+    h.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+}
+
+fn click(h: &mut App, pos: Pos2) {
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    button(h, pos, true);
+    h.step();
+    button(h, pos, false);
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn drag(h: &mut App, from: Pos2, to: Pos2) {
+    h.event(Event::PointerMoved(from));
+    h.step();
+    button(h, from, true);
+    h.step();
+    for i in 1..=8 {
+        let t = i as f32 / 8.0;
+        h.event(Event::PointerMoved(from + (to - from) * t));
+        h.step();
+    }
+    button(h, to, false);
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn key(h: &mut App, key: Key, modifiers: Modifiers) {
+    h.event(Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    h.step();
+}
+
+fn table<'a>(h: &'a mut App) -> &'a mut crate::state::TableTab {
+    let app = app(h);
+    let id = app.active_tab.expect("a tab");
+    app.table_mut(id).expect("a table tab")
+}
+
+fn loaded(app: &mut RustDbApp) -> bool {
+    app.active_tab
+        .and_then(|id| app.table_mut(id))
+        .is_some_and(|t| t.loading.is_none())
+}
+
+#[test]
+fn window_walkthrough() {
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+    shot(&mut h, "01-start");
+
+    app(&mut h).show_table_panel = false;
+
+    // Explorer search: columns are found, Enter opens the table at the match.
+    app(&mut h).sidebar.focus_search = true;
+    h.step();
+    h.step();
+    h.event(Event::Text("amount".into()));
+    h.step();
+    h.step();
+    shot(&mut h, "s1-search-column");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    wait(&mut h, "column from search", loaded);
+    assert_eq!(table(&mut h).table.name, "orders");
+    let column = table(&mut h).columns.iter().position(|c| c.name == "amount").unwrap();
+    assert!(table(&mut h).grid.is_picked(column));
+    shot(&mut h, "s2-opened-column");
+    for (name, text) in [
+        ("s3-search-names", "cust"),
+        ("s4-search-type", "type:int"),
+        ("s5-search-nothing", "zzz"),
+    ] {
+        app(&mut h).sidebar.search = text.into();
+        h.step();
+        h.step();
+        shot(&mut h, name);
+    }
+    app(&mut h).sidebar.search.clear();
+    app(&mut h).tabs.clear();
+    app(&mut h).active_tab = None;
+    h.step();
+    let (key_, events) = {
+        let app = app(&mut h);
+        let key_ = SessionKey {
+            conn_id: app.connections[0].id.clone(),
+            database: String::new(),
+        };
+        let events = app.sessions[&key_]
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name == "events")
+            .unwrap()
+            .clone();
+        (key_, events)
+    };
+    app(&mut h).open_table(&key_, events);
+    wait(&mut h, "first page", loaded);
+    assert_eq!(table(&mut h).rows.len(), 1000);
+    shot(&mut h, "02-grid");
+
+    // Scrolling to the end loads the next block of 1000.
+    table(&mut h).grid.select(999, 0);
+    h.step();
+    wait(&mut h, "second page", |app| {
+        app.active_tab
+            .and_then(|id| app.table_mut(id))
+            .is_some_and(|t| t.rows.len() >= 2000 && t.loading.is_none())
+    });
+    shot(&mut h, "03-lazy");
+
+    // Clicking a header sorts: ascending, then descending.
+    let header = pos2(795.0, 149.0);
+    click(&mut h, header);
+    wait(&mut h, "sort asc", loaded);
+    assert_eq!(table(&mut h).sorts.len(), 1);
+    assert!(table(&mut h).sql.contains("ORDER BY \"duration_ms\" ASC"), "{}", table(&mut h).sql);
+    std::thread::sleep(Duration::from_millis(400));
+    click(&mut h, header);
+    wait(&mut h, "sort desc", loaded);
+    assert!(table(&mut h).sql.contains("ORDER BY \"duration_ms\" DESC"));
+    let t = table(&mut h);
+    assert!(t.value(0, 4).as_f64().unwrap() >= t.value(1, 4).as_f64().unwrap());
+    shot(&mut h, "04-sorted");
+
+    // The filter menu opens next to the button that was clicked.
+    click(&mut h, pos2(643.0, 179.0));
+    shot(&mut h, "05-filter-menu");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    h.step();
+
+    // Typing into a filter box and pressing Enter filters on the server.
+    click(&mut h, pos2(589.0, 179.0));
+    h.event(Event::Text("^log".into()));
+    h.step();
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    wait(&mut h, "filtered", loaded);
+    assert_eq!(table(&mut h).applied_filters.get("kind").map(String::as_str), Some("^log"));
+    assert!(table(&mut h).total.unwrap() < 50_000);
+    shot(&mut h, "06-filtered");
+
+    // Dragging a header moves the column.
+    drag(&mut h, pos2(581.0, 149.0), pos2(374.0, 149.0));
+    assert_eq!(table(&mut h).grid.ordered()[0], 2);
+    shot(&mut h, "07-reordered");
+
+    // Editing is staged and previewed as SQL before anything is written.
+    table(&mut h).set_value(0, 3, rustdb_core::model::CellValue::Int(9));
+    crate::table_view::delete_rows(table(&mut h), vec![2]);
+    h.step();
+    shot(&mut h, "08-pending");
+    key(&mut h, Key::S, Modifiers::COMMAND);
+    h.step();
+    assert!(app(&mut h).review.is_some());
+    shot(&mut h, "09-review");
+    app(&mut h).review = None;
+    table(&mut h).discard_changes();
+
+    table(&mut h).view = crate::state::TableView::Structure;
+    h.step();
+    h.step();
+    shot(&mut h, "10-structure");
+
+    app(&mut h).inspector.open = true;
+    table(&mut h).view = crate::state::TableView::Data;
+    table(&mut h).grid.select(0, 5);
+    h.step();
+    h.step();
+    shot(&mut h, "11-inspector");
+    app(&mut h).inspector.open = false;
+
+    app(&mut h).open_query(
+        &key_,
+        None,
+        "-- revenue per customer\nSELECT c.name, COUNT(*) AS orders, SUM(o.amount) AS revenue\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nGROUP BY c.name\nORDER BY revenue DESC;\nSELECT 42 AS answer;".into(),
+    );
+    h.step();
+    key(&mut h, Key::Enter, Modifiers::COMMAND);
+    wait(&mut h, "query", |app| {
+        matches!(app.active_tab.and_then(|id| app.query_mut(id)), Some(q) if q.running.is_none() && !q.messages.is_empty())
+    });
+    shot(&mut h, "12-query");
+
+    assert!(app(&mut h).history.entries.len() == 1);
+
+    // Completion offers the columns of an aliased table.
+    app(&mut h).open_query(&key_, None, String::new());
+    h.step();
+    let id = app(&mut h).active_tab.unwrap();
+    let editor = egui::Id::unique(("sql", id));
+    h.ctx.memory_mut(|m| m.request_focus(editor));
+    h.step();
+    for c in "select * from customers c where c.".chars() {
+        h.event(Event::Text(c.to_string()));
+        h.step();
+    }
+    h.step();
+    shot(&mut h, "16-completion");
+    key(&mut h, Key::Tab, Modifiers::NONE);
+    h.step();
+    let sql = app(&mut h).query_mut(id).unwrap().sql.clone();
+    assert!(sql.len() > "select * from customers c where c.".len(), "{sql}");
+
+    // Commit writes to the database and reloads.
+    let customers = app(&mut h).sessions[&key_]
+        .schema
+        .tables
+        .iter()
+        .find(|t| t.name == "customers")
+        .unwrap()
+        .clone();
+    app(&mut h).open_table(&key_, customers);
+    wait(&mut h, "customers", loaded);
+    table(&mut h).set_value(0, 1, rustdb_core::model::CellValue::Text("Alica Nová".into()));
+    let id = app(&mut h).active_tab.unwrap();
+    app(&mut h).review_changes(id);
+    let review = app(&mut h).review.take().expect("review");
+    app(&mut h).commit(review);
+    wait(&mut h, "commit", |app| {
+        app.active_tab
+            .and_then(|id| app.table_mut(id))
+            .is_some_and(|t| !t.committing && t.loading.is_none())
+    });
+    assert!(!table(&mut h).has_changes());
+    assert_eq!(table(&mut h).error, None);
+    assert_eq!(table(&mut h).value(0, 1).as_display_string(), "Alica Nová");
+
+    // Failed commit keeps the review dialog open and shows the error inside it.
+    crate::table_view::add_row(table(&mut h), None);
+    table(&mut h).set_value(0, 1, rustdb_core::model::CellValue::Text("NoCountry".into()));
+    app(&mut h).review_changes(id);
+    assert!(app(&mut h).review.is_some());
+    app(&mut h).commit_review();
+    wait(&mut h, "failed commit", |app| {
+        app.review.as_ref().is_some_and(|r| !r.committing && r.error.is_some())
+    });
+    assert!(app(&mut h).review.as_ref().unwrap().error.as_ref().unwrap().contains("Nothing was saved"));
+    assert_eq!(table(&mut h).error, None);
+    app(&mut h).review = None;
+    table(&mut h).discard_changes();
+
+    // Ctrl+Del stages row deletion and review shows DELETE SQL.
+    click(&mut h, pos2(386.0, 211.0));
+    key(&mut h, Key::Delete, Modifiers::COMMAND);
+    h.step();
+    assert!(table(&mut h).deleted.contains(&0));
+    app(&mut h).review_changes(id);
+    assert!(app(&mut h).review.as_ref().unwrap().sql.contains("DELETE FROM"));
+    app(&mut h).review = None;
+    table(&mut h).discard_changes();
+
+    // Master-detail: orders of the selected customer.
+    let link = crate::table_view::Relations::of(
+        &table(&mut h).table.clone(),
+        &app(&mut h).sessions[&key_].schema.tables.clone(),
+    )
+    .links
+    .into_iter()
+    .map(|l| l.0)
+    .find(|l| l.table == "orders")
+    .expect("dependent table");
+    app(&mut h).open_detail(id, link);
+    wait(&mut h, "detail", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .is_some_and(|d| d.loading.is_none())
+    });
+    assert_eq!(table(&mut h).detail.as_ref().unwrap().rows.len(), 1);
+    // Selecting another row refreshes the detail pane.
+    table(&mut h).grid.select(1, 0);
+    app(&mut h).sync_detail(id);
+    wait(&mut h, "detail sync", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .is_some_and(|d| d.loading.is_none())
+    });
+    assert_eq!(
+        table(&mut h).detail.as_ref().unwrap().value(0, 1).as_display_string(),
+        "2"
+    );
+    shot(&mut h, "17-detail");
+    // Several selected rows show the related rows of all of them.
+    click(&mut h, pos2(386.0, 211.0));
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    wait(&mut h, "multi-row detail", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .is_some_and(|d| d.loading.is_none())
+    });
+    let detail = table(&mut h).detail.as_ref().unwrap();
+    let mut owners: Vec<String> = (0..detail.rows.len())
+        .map(|row| detail.value(row, 1).as_display_string())
+        .collect();
+    owners.sort();
+    owners.dedup();
+    assert_eq!(owners, ["1", "2"]);
+    table(&mut h).detail = None;
+
+    // Keyboard navigation and copy work on the grid.
+    click(&mut h, pos2(386.0, 211.0));
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(table(&mut h).grid.selected_cell(), Some((1, 1)));
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(copied.as_deref(), Some("Bob Kovac"));
+
+    table(&mut h).view = crate::state::TableView::Form;
+    h.step();
+    h.step();
+    shot(&mut h, "18-form");
+    table(&mut h).view = crate::state::TableView::Ddl;
+    wait(&mut h, "ddl", |app| {
+        app.active_tab
+            .and_then(|id| app.table_mut(id))
+            .is_some_and(|t| matches!(&t.ddl, Some(Ok(s)) if s.contains("CREATE TABLE")))
+    });
+    shot(&mut h, "19-ddl");
+    table(&mut h).view = crate::state::TableView::Data;
+
+    // Second sidebar: references open the detail, filters and columns live there.
+    app(&mut h).show_table_panel = true;
+    for _ in 0..3 {
+        h.step();
+    }
+    shot(&mut h, "20-panel");
+    let id = app(&mut h).active_tab.unwrap();
+    // The explorer also lists "orders"; the reference row is the one further right.
+    let reference = h
+        .get_all_by_label("orders")
+        .map(|node| node.rect().center())
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .expect("reference row");
+    click(&mut h, reference);
+    wait(&mut h, "detail from sidebar", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .is_some_and(|d| d.loading.is_none())
+    });
+    table(&mut h).filters.insert("country".into(), "=SK".into());
+    app(&mut h).reload(id, false);
+    wait(&mut h, "sidebar filter", loaded);
+    assert_eq!(table(&mut h).rows.len(), 3);
+    // The detail follows the first row of the filtered master.
+    wait(&mut h, "detail after filter", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .is_some_and(|d| d.loading.is_none())
+    });
+    let detail = table(&mut h).detail.as_ref().unwrap();
+    assert_eq!(detail.filters.get("customer_id").map(String::as_str), Some("=1"));
+    shot(&mut h, "21-panel-detail");
+    table(&mut h).detail = None;
+    table(&mut h).filters.clear();
+    app(&mut h).reload(id, false);
+    wait(&mut h, "filters cleared", loaded);
+    // Columns list: Ctrl+click selects several, dragging moves them together.
+    let ctrl = |h: &mut App, on: bool| {
+        let modifiers = if on { Modifiers::COMMAND } else { Modifiers::NONE };
+        h.event(Event::ModifiersChanged(modifiers));
+    };
+    ctrl(&mut h, true);
+    click(&mut h, pos2(371.0, 181.0));
+    click(&mut h, pos2(371.0, 205.0));
+    ctrl(&mut h, false);
+    drag(&mut h, pos2(371.0, 205.0), pos2(371.0, 333.0));
+    assert_eq!(table(&mut h).grid.ordered(), [0, 3, 4, 5, 6, 7, 1, 2]);
+    shot(&mut h, "22-columns-moved");
+    // The checkbox of a selected column hides the whole selection.
+    click(&mut h, pos2(320.0, 301.0));
+    assert_eq!(table(&mut h).grid.visible(), [0, 3, 4, 5, 6, 7]);
+    let all = h.get_by_label("Show all").rect().center();
+    click(&mut h, all);
+
+    // Grid header: Ctrl+click, then Shift+click for a range, then drag the block.
+    ctrl(&mut h, true);
+    click(&mut h, pos2(710.0, 149.0));
+    ctrl(&mut h, false);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    click(&mut h, pos2(900.0, 149.0));
+    ctrl(&mut h, false);
+    shot(&mut h, "23-header-selected");
+    drag(&mut h, pos2(800.0, 149.0), pos2(600.0, 149.0));
+    assert_eq!(table(&mut h).grid.ordered(), [3, 4, 5, 0, 6, 7, 1, 2]);
+    assert!(table(&mut h).sorts.is_empty(), "selecting must not sort");
+    shot(&mut h, "24-header-moved");
+
+    app(&mut h).show_table_panel = false;
+    h.step();
+
+    app(&mut h).quick_open = Some(Default::default());
+    h.step();
+    h.step();
+    shot(&mut h, "13-quick-open");
+    // A column typed into the palette opens its table at that column.
+    h.event(Event::Text("orders.amount".into()));
+    h.step();
+    h.step();
+    shot(&mut h, "s6-quick-open-column");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    wait(&mut h, "column from palette", loaded);
+    assert!(app(&mut h).quick_open.is_none());
+    assert_eq!(table(&mut h).table.name, "orders");
+    let column = table(&mut h).columns.iter().position(|c| c.name == "amount").unwrap();
+    assert!(table(&mut h).grid.is_picked(column));
+
+    app(&mut h).form = Some(crate::dialogs::ConnectionForm::new_connection());
+    h.step();
+    h.step();
+    shot(&mut h, "14-connection");
+    app(&mut h).form = None;
+
+    app(&mut h).settings.theme_mode = crate::theme::ThemeMode::Light;
+    let ctx = app(&mut h).ctx.clone();
+    app(&mut h).apply_theme(&ctx);
+    app(&mut h).active_tab = app(&mut h).tabs.first().map(WorkspaceTab::id);
+    for _ in 0..4 {
+        h.step();
+    }
+    app(&mut h).show_table_panel = true;
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "15-light");
+}

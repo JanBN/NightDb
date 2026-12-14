@@ -1,0 +1,5 @@
+# The default GNU ld mixed with LLVM dlltool import libraries produces an exe
+# that crashes on start (0xc0000005). Link with the bundled LLD instead.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-Clinker-flavor=ld.lld", "-Clink-self-contained=yes"]

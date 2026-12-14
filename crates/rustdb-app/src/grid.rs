@@ -1,0 +1,1896 @@
+//! Virtualized data grid: only visible rows and columns are laid out and painted.
+//! Sticky header with per-column filters, row number gutter, column selection with
+//! drag & drop and hiding, resizing, range selection, inline editing and keyboard navigation.
+use std::collections::{BTreeSet, HashMap};
+
+use egui::{
+    Align2, Color32, CursorIcon, Event, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+use rustdb_core::export::{ExportFormat, export};
+use rustdb_core::model::{CellValue, ColumnInfo, DbKind, SortDir, SortSpec, TypeClass};
+
+use crate::fonts::semibold;
+use crate::theme::{FILTER_ACTIVE, Palette, Radius, TextSize};
+use crate::widgets::{self, Icon, paint_icon};
+
+pub const ROW_H: f32 = 26.0;
+const NAME_H: f32 = 32.0;
+const FILTER_H: f32 = 32.0;
+const MIN_COL_W: f32 = 56.0;
+const MAX_AUTO_W: f32 = 380.0;
+const CELL_PAD: f32 = 9.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    Modified,
+    Inserted,
+    Deleted,
+}
+
+/// What the grid displays. Rows are addressed by display index.
+pub trait GridModel {
+    fn columns(&self) -> &[ColumnInfo];
+    fn row_count(&self) -> usize;
+    fn cell(&self, row: usize, col: usize) -> &CellValue;
+    fn mark(&self, _row: usize, _col: usize) -> Mark {
+        Mark::None
+    }
+    fn row_label(&self, row: usize) -> String {
+        (row + 1).to_string()
+    }
+}
+
+#[derive(Default)]
+pub struct GridOptions<'a> {
+    pub editable: bool,
+    pub sorts: &'a [SortSpec],
+    /// Column names that are part of the primary key / reference another table.
+    pub key_columns: &'a [String],
+    pub fk_columns: &'a [String],
+    pub kind: Option<DbKind>,
+    pub table_name: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridEvent {
+    /// Header clicked: `additive` (Alt) adds a secondary sort.
+    Sort { col: usize, additive: bool },
+    SortSet { col: usize, dir: Option<SortDir> },
+    FilterSubmit,
+    Edit { row: usize, col: usize, value: CellValue },
+    DeleteRows { rows: Vec<usize> },
+    DuplicateRow { row: usize },
+    RevertCells { cells: Vec<(usize, usize)> },
+    FollowReference { row: usize, col: usize },
+    OpenInspector,
+    SelectionChanged,
+}
+
+struct Editing {
+    row: usize,
+    col: usize,
+    buffer: String,
+    fresh: bool,
+}
+
+#[derive(Default)]
+pub struct GridState {
+    /// Column indices in display order.
+    order: Vec<usize>,
+    pub hidden: Vec<bool>,
+    widths: Vec<f32>,
+    signature: Vec<String>,
+    auto_sized_with_rows: bool,
+    /// Selection as (row, display position); `anchor` is where a range started.
+    anchor: Option<(usize, usize)>,
+    cursor: Option<(usize, usize)>,
+    row_selected: bool,
+    editing: Option<Editing>,
+    drag_col: Option<usize>,
+    /// Columns selected with Ctrl/Shift, and where a Shift range starts.
+    picked: BTreeSet<usize>,
+    pick_anchor: Option<usize>,
+    scroll_to_cursor: bool,
+    reveal: Option<usize>,
+    /// Column to highlight and reveal again once widths are sized from real rows.
+    pending_focus: Option<usize>,
+    scroll_reset: bool,
+    context: Option<(usize, usize)>,
+    value_input: String,
+    set_value_input: String,
+    /// Rows on screen during the last frame, for paging keys and lazy loading.
+    pub last_visible_row: usize,
+    visible_count: usize,
+}
+
+impl GridState {
+    /// Keep order/width/visibility in step with the columns; layout survives reloads.
+    fn sync(&mut self, model: &dyn GridModel, painter: &Painter) {
+        let columns = model.columns();
+        let same = self.signature.len() == columns.len()
+            && self.signature.iter().zip(columns).all(|(a, c)| a == &c.name);
+        if !same {
+            self.signature = columns.iter().map(|c| c.name.clone()).collect();
+            self.order = (0..columns.len()).collect();
+            self.hidden = vec![false; columns.len()];
+            self.widths = vec![0.0; columns.len()];
+            self.anchor = None;
+            self.cursor = None;
+            self.row_selected = false;
+            self.editing = None;
+            self.drag_col = None;
+            self.clear_picks();
+            self.auto_sized_with_rows = false;
+            if let Some(col) = self.pending_focus {
+                self.pick_only(col);
+            }
+        }
+        if !self.auto_sized_with_rows {
+            for i in 0..columns.len() {
+                self.widths[i] = auto_width(model, painter, i, 100);
+            }
+            self.auto_sized_with_rows = model.row_count() > 0;
+        }
+        if self.auto_sized_with_rows
+            && let Some(col) = self.pending_focus.take()
+        {
+            self.reveal = Some(col);
+        }
+    }
+
+    /// Highlight a column and scroll to it, also in a grid that has not loaded yet.
+    pub fn focus_column(&mut self, col: usize) {
+        if let Some(hidden) = self.hidden.get_mut(col) {
+            *hidden = false;
+        }
+        self.pick_only(col);
+        self.reveal = Some(col);
+        self.pending_focus = Some(col);
+    }
+
+    /// Scroll horizontally until the column is on screen.
+    pub fn reveal_column(&mut self, col: usize) {
+        self.reveal = Some(col);
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.signature.clear();
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|&i| !self.hidden.get(i).copied().unwrap_or(false))
+            .collect()
+    }
+
+    pub fn ordered(&self) -> &[usize] {
+        &self.order
+    }
+
+    pub fn is_picked(&self, col: usize) -> bool {
+        self.picked.contains(&col)
+    }
+
+    pub fn clear_picks(&mut self) {
+        self.picked.clear();
+        self.pick_anchor = None;
+    }
+
+    /// Select just `col`.
+    pub fn pick_only(&mut self, col: usize) {
+        self.picked = BTreeSet::from([col]);
+        self.pick_anchor = Some(col);
+    }
+
+    /// Ctrl/Shift click on a column. `list` holds the columns in the order the user
+    /// sees them: Ctrl toggles one, Shift selects a range, Ctrl+Shift adds a range.
+    pub fn pick(&mut self, col: usize, ctrl: bool, shift: bool, list: &[usize]) {
+        let at = |c: usize| list.iter().position(|&x| x == c);
+        if shift
+            && let Some(from) = self.pick_anchor.and_then(at)
+            && let Some(to) = at(col)
+        {
+            if !ctrl {
+                self.picked.clear();
+            }
+            self.picked.extend(&list[from.min(to)..=from.max(to)]);
+        } else if ctrl {
+            if !self.picked.remove(&col) {
+                self.picked.insert(col);
+            }
+            self.pick_anchor = Some(col);
+        } else {
+            self.pick_only(col);
+        }
+    }
+
+    /// Columns an action on `col` applies to: the whole selection when `col` is part
+    /// of it (limited to the columns in `list`, in that order), else `col` alone.
+    pub fn targets(&self, col: usize, list: &[usize]) -> Vec<usize> {
+        if !self.is_picked(col) {
+            return vec![col];
+        }
+        list.iter().copied().filter(|&c| self.is_picked(c)).collect()
+    }
+
+    /// Move `cols`, keeping their order, in front of column `before` (`None` = to the end).
+    pub fn move_columns(&mut self, cols: &[usize], before: Option<usize>) {
+        // Dropping onto the moved block itself lands in front of what follows it.
+        let target = before
+            .and_then(|b| self.order.iter().position(|&c| c == b))
+            .and_then(|i| self.order[i..].iter().copied().find(|c| !cols.contains(c)));
+        let selected = self.selected_cell();
+        let moved: Vec<usize> = cols
+            .iter()
+            .copied()
+            .filter(|c| self.order.contains(c))
+            .collect();
+        self.order.retain(|c| !moved.contains(c));
+        let to = target
+            .and_then(|t| self.order.iter().position(|&c| c == t))
+            .unwrap_or(self.order.len());
+        self.order.splice(to..to, moved);
+        // Keep the same cell selected after the move.
+        if let Some((row, col)) = selected
+            && let Some(pos) = self.visible().iter().position(|&c| c == col)
+        {
+            self.anchor = Some((row, pos));
+            self.cursor = Some((row, pos));
+        }
+    }
+
+    /// Show or hide `cols`; at least one column always stays visible.
+    pub fn set_hidden(&mut self, cols: &[usize], hidden: bool) {
+        for &c in cols {
+            if let Some(h) = self.hidden.get_mut(c) {
+                *h = hidden;
+            }
+        }
+        if hidden
+            && self.visible().is_empty()
+            && let Some(h) = cols.first().and_then(|&c| self.hidden.get_mut(c))
+        {
+            *h = false;
+        }
+    }
+
+    /// Selected cell as (row, column index).
+    pub fn selected_cell(&self) -> Option<(usize, usize)> {
+        let (row, pos) = self.cursor?;
+        self.visible().get(pos).map(|&c| (row, c))
+    }
+
+    pub fn select(&mut self, row: usize, pos: usize) {
+        self.anchor = Some((row, pos));
+        self.cursor = Some((row, pos));
+        self.scroll_to_cursor = true;
+    }
+
+    /// Forget selection and jump back to the top (new result set).
+    pub fn reset_view(&mut self) {
+        self.anchor = None;
+        self.cursor = None;
+        self.editing = None;
+        self.scroll_reset = true;
+        self.last_visible_row = 0;
+    }
+
+    pub fn stop_editing(&mut self) {
+        self.editing = None;
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Selected rectangle: inclusive row range and display-position range.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = (self.anchor?, self.cursor?);
+        Some(((a.0.min(b.0), a.0.max(b.0)), (a.1.min(b.1), a.1.max(b.1))))
+    }
+
+    /// Count and numeric aggregates of the selection (only for more than one cell).
+    pub fn selection_stats(&self, model: &dyn GridModel) -> Option<String> {
+        let ((r0, r1), (c0, c1)) = self.selection()?;
+        if r0 == r1 && c0 == c1 {
+            return None;
+        }
+        let visible = self.visible();
+        let cols = visible.get(c0..=c1.min(visible.len().checked_sub(1)?))?;
+        let r1 = r1.min(model.row_count().checked_sub(1)?);
+        let cells = (r1 + 1).saturating_sub(r0) * cols.len();
+        let mut out = format!("{} cells · {} rows", group(cells as u64), group((r1 + 1 - r0) as u64));
+        // Aggregating millions of cells every frame would stall the UI.
+        if cells > 200_000 {
+            return Some(out);
+        }
+        let (mut n, mut sum, mut min, mut max) = (0u64, 0.0f64, f64::MAX, f64::MIN);
+        for row in r0..=r1 {
+            for &col in cols {
+                let value = model.cell(row, col);
+                let numeric = value.is_numeric() || model.columns()[col].class().is_numeric();
+                if let Some(v) = value.as_f64().filter(|_| numeric) {
+                    n += 1;
+                    sum += v;
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
+        }
+        if n > 0 {
+            out.push_str(&format!(
+                " · Sum {} · Avg {} · Min {} · Max {}",
+                number(sum),
+                number(sum / n as f64),
+                number(min),
+                number(max)
+            ));
+        }
+        Some(out)
+    }
+}
+
+fn number(v: f64) -> String {
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    rounded.to_string()
+}
+
+/// `1234567` -> `1 234 567`.
+pub fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('\u{2009}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn cell_font() -> FontId {
+    FontId::proportional(TextSize::MD - 0.5)
+}
+
+fn auto_width(model: &dyn GridModel, painter: &Painter, col: usize, sample: usize) -> f32 {
+    let column = &model.columns()[col];
+    let measure = |text: String, font: FontId| {
+        painter
+            .layout_no_wrap(text, font, Color32::WHITE)
+            .size()
+            .x
+    };
+    // Room for the key icon and sort arrow next to the header text.
+    let mut width = measure(column.name.clone(), semibold(TextSize::SM)) + 44.0;
+    for row in 0..model.row_count().min(sample) {
+        let text = display_text(model.cell(row, col), 60);
+        width = width.max(measure(text, cell_font()) + CELL_PAD * 2.0);
+        if width >= MAX_AUTO_W {
+            break;
+        }
+    }
+    width.clamp(96.0, MAX_AUTO_W).ceil()
+}
+
+/// Single-line preview of a value.
+pub fn display_text(value: &CellValue, max_chars: usize) -> String {
+    match value {
+        CellValue::Null => "NULL".into(),
+        CellValue::Text(s) => {
+            let mut out = String::with_capacity(s.len().min(max_chars * 2));
+            let mut chars = s.chars();
+            for c in chars.by_ref().take(max_chars) {
+                match c {
+                    '\n' => out.push('↵'),
+                    '\r' => {}
+                    '\t' => out.push(' '),
+                    other => out.push(other),
+                }
+            }
+            if chars.next().is_some() {
+                out.push('…');
+            }
+            out
+        }
+        CellValue::Bytes(b) => {
+            let head: String = b.iter().take(12).map(|x| format!("{x:02x}")).collect();
+            let more = if b.len() > 12 { "…" } else { "" };
+            format!("0x{head}{more}  ({} B)", b.len())
+        }
+        other => other.as_display_string(),
+    }
+}
+
+/// Turn typed text into a value of the column's type.
+pub fn parse_input(input: &str, class: TypeClass) -> CellValue {
+    if input == "NULL" {
+        return CellValue::Null;
+    }
+    let trimmed = input.trim();
+    match class {
+        TypeClass::Int => trimmed.parse().map(CellValue::Int).ok(),
+        TypeClass::Float => trimmed.parse().map(CellValue::Float).ok(),
+        TypeClass::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "t" => Some(CellValue::Bool(true)),
+            "false" | "0" | "f" => Some(CellValue::Bool(false)),
+            _ => None,
+        },
+        _ => None,
+    }
+    .unwrap_or_else(|| CellValue::Text(input.to_string()))
+}
+
+struct Layout {
+    visible: Vec<usize>,
+    /// Left edge of each visible column in content coordinates (without the gutter).
+    starts: Vec<f32>,
+    total_w: f32,
+    gutter_w: f32,
+}
+
+impl Layout {
+    fn column_at(&self, x: f32) -> Option<usize> {
+        if x < 0.0 || x >= self.total_w {
+            return None;
+        }
+        Some(self.starts.partition_point(|&s| s <= x).saturating_sub(1))
+    }
+}
+
+pub struct Grid<'a> {
+    pub id: Id,
+    pub model: &'a dyn GridModel,
+    pub state: &'a mut GridState,
+    /// Filter texts by column name; `None` hides the filter row.
+    pub filters: Option<&'a mut HashMap<String, String>>,
+    pub options: GridOptions<'a>,
+}
+
+impl Grid<'_> {
+    /// Fill all remaining space of `ui`.
+    pub fn show(mut self, ui: &mut Ui) -> Vec<GridEvent> {
+        let p = Palette::of(ui);
+        let mut events = Vec::new();
+        let outer = ui.available_rect_before_wrap();
+        ui.allocate_rect(outer, Sense::hover());
+        ui.painter().rect_filled(outer, 0.0, p.bg);
+        if self.model.columns().is_empty() {
+            return events;
+        }
+        self.state.sync(self.model, ui.painter());
+        let rows_before = self.state.selection().map(|s| s.0);
+
+        let header_h = NAME_H + if self.filters.is_some() { FILTER_H } else { 0.0 };
+        let header = Rect::from_min_size(outer.min, vec2(outer.width(), header_h));
+        let body = Rect::from_min_max(pos2(outer.left(), header.bottom()), outer.max);
+
+        let visible = self.state.visible();
+        let mut starts = Vec::with_capacity(visible.len());
+        let mut total_w = 0.0;
+        for &c in &visible {
+            starts.push(total_w);
+            total_w += self.state.widths[c];
+        }
+        let digits = self
+            .model
+            .row_label(self.model.row_count().saturating_sub(1))
+            .len()
+            .max(2);
+        let layout = Layout {
+            visible,
+            starts,
+            total_w,
+            gutter_w: digits as f32 * 7.5 + 22.0,
+        };
+
+        let rows = self.model.row_count();
+        // Space after the last column keeps its resize handle and filter button reachable.
+        let content = vec2(
+            layout.gutter_w + layout.total_w + 60.0,
+            rows as f32 * ROW_H + 8.0,
+        );
+
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt(self.id.with("scroll"))
+            .auto_shrink([false, false])
+            .scroll_source(egui::containers::scroll_area::ScrollSource::SCROLL_BAR
+                | egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL);
+        if std::mem::take(&mut self.state.scroll_reset) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+        scroll.show_viewport(&mut body_ui, |ui, viewport| {
+            ui.set_min_size(content);
+            // Screen position of content coordinate (0, 0).
+            let origin = ui.max_rect().min;
+            self.body(ui, &layout, body, origin, viewport, &mut events);
+            self.header(ui, &layout, header, viewport.min.x, &mut events);
+        });
+        // Ctrl+A and Escape change the selected rows without moving the cursor.
+        if rows_before != self.state.selection().map(|s| s.0) {
+            events.push(GridEvent::SelectionChanged);
+        }
+        events
+    }
+
+    fn body(
+        &mut self,
+        ui: &mut Ui,
+        layout: &Layout,
+        body: Rect,
+        origin: Pos2,
+        viewport: Rect,
+        events: &mut Vec<GridEvent>,
+    ) {
+        let p = Palette::of(ui);
+        let rows = self.model.row_count();
+        let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
+        let last = ((viewport.max.y / ROW_H).ceil().max(0.0) as usize).min(rows);
+        self.state.last_visible_row = last;
+        self.state.visible_count = ((viewport.height() / ROW_H) as usize).max(1);
+
+        let id = self.id.with("body");
+        let area = body.intersect(ui.clip_rect());
+        let response = ui.interact(area, id, Sense::click_and_drag());
+
+        let data_x = origin.x + layout.gutter_w;
+        let hit = |pos: Pos2| -> Option<(usize, Option<usize>)> {
+            let y = pos.y - origin.y;
+            if y < 0.0 {
+                return None;
+            }
+            let row = (y / ROW_H) as usize;
+            if row >= rows {
+                return None;
+            }
+            if pos.x < area.left() + layout.gutter_w {
+                return Some((row, None));
+            }
+            layout.column_at(pos.x - data_x).map(|c| (row, Some(c)))
+        };
+
+        self.mouse(ui, &response, &hit, layout, events);
+        if ui.memory(|m| m.has_focus(id)) && self.state.editing.is_none() {
+            self.keyboard(ui, layout, events);
+        }
+
+        let painter = ui.painter().with_clip_rect(area);
+        let selection = self.state.selection();
+        let cursor = self.state.cursor;
+        let hovered_row = response
+            .hover_pos()
+            .and_then(hit)
+            .map(|(r, _)| r);
+        let first_col = layout
+            .column_at((viewport.min.x - layout.gutter_w).max(0.0))
+            .unwrap_or(0);
+
+        for row in first..last {
+            let y = origin.y + row as f32 * ROW_H;
+            let row_rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), ROW_H));
+            let selected_row = selection.is_some_and(|((a, b), _)| row >= a && row <= b);
+            let fill = if selected_row {
+                Some(p.selected.gamma_multiply(0.45))
+            } else if hovered_row == Some(row) {
+                Some(p.hover.gamma_multiply(0.55))
+            } else if row % 2 == 1 {
+                Some(p.row_alt)
+            } else {
+                None
+            };
+            if let Some(fill) = fill {
+                let width = (data_x + layout.total_w - area.left()).min(area.width());
+                painter.rect_filled(
+                    Rect::from_min_size(row_rect.min, vec2(width.max(0.0), ROW_H)),
+                    0.0,
+                    fill,
+                );
+            }
+
+            for pos in first_col..layout.visible.len() {
+                let col = layout.visible[pos];
+                let x = data_x + layout.starts[pos];
+                if x > area.right() {
+                    break;
+                }
+                let rect = Rect::from_min_size(pos2(x, y), vec2(self.state.widths[col], ROW_H));
+                let in_selection = selection
+                    .is_some_and(|((a, b), (c, d))| row >= a && row <= b && pos >= c && pos <= d);
+                let mark = self.model.mark(row, col);
+                match mark {
+                    Mark::Modified => {
+                        painter.rect_filled(rect, 0.0, p.modified.gamma_multiply(0.18));
+                    }
+                    Mark::Inserted => {
+                        painter.rect_filled(rect, 0.0, p.added.gamma_multiply(0.14));
+                    }
+                    Mark::Deleted => {
+                        painter.rect_filled(rect, 0.0, p.deleted.gamma_multiply(0.16));
+                    }
+                    Mark::None => {}
+                }
+                if in_selection || self.state.is_picked(col) {
+                    painter.rect_filled(rect, 0.0, p.accent.gamma_multiply(0.12));
+                }
+                self.paint_value(&painter, rect, row, col, mark, p);
+            }
+            painter.hline(
+                area.left()..=(data_x + layout.total_w).min(area.right()),
+                y + ROW_H - 0.5,
+                Stroke::new(1.0, p.border.gamma_multiply(0.55)),
+            );
+        }
+
+        // Column separators down to the last row.
+        let rows_bottom = (origin.y + rows as f32 * ROW_H).min(area.bottom());
+        for pos in first_col..layout.visible.len() {
+            let col = layout.visible[pos];
+            let x = data_x + layout.starts[pos] + self.state.widths[col] - 0.5;
+            if x > area.right() {
+                break;
+            }
+            painter.vline(x, area.top()..=rows_bottom, Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+        }
+
+        // Cursor outline.
+        if let Some((row, pos)) = cursor
+            && row >= first
+            && row < last
+            && pos < layout.visible.len()
+        {
+            let col = layout.visible[pos];
+            let rect = Rect::from_min_size(
+                pos2(data_x + layout.starts[pos], origin.y + row as f32 * ROW_H),
+                vec2(self.state.widths[col] - 1.0, ROW_H - 1.0),
+            );
+            let strong = ui.memory(|m| m.has_focus(id)) || self.state.editing.is_some();
+            let color = if strong { p.accent } else { p.text_dim };
+            painter.rect_stroke(rect, 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+        }
+
+        // Sticky row numbers.
+        let gutter = Rect::from_min_size(area.min, vec2(layout.gutter_w, area.height()));
+        painter.rect_filled(gutter, 0.0, p.panel_bg);
+        for row in first..last {
+            let y = origin.y + row as f32 * ROW_H;
+            let selected = selection.is_some_and(|((a, b), _)| row >= a && row <= b);
+            if selected {
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(area.left(), y), vec2(layout.gutter_w, ROW_H)),
+                    0.0,
+                    p.selected,
+                );
+            }
+            let mark = layout
+                .visible
+                .first()
+                .map_or(Mark::None, |&c| self.model.mark(row, c));
+            let strip = match mark {
+                Mark::Inserted => Some(p.added),
+                Mark::Deleted => Some(p.deleted),
+                _ => None,
+            };
+            if let Some(color) = strip {
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(area.left(), y), vec2(3.0, ROW_H)),
+                    0.0,
+                    color,
+                );
+            }
+            painter.text(
+                pos2(area.left() + layout.gutter_w - 8.0, y + ROW_H * 0.5),
+                Align2::RIGHT_CENTER,
+                self.model.row_label(row),
+                FontId::monospace(TextSize::XS),
+                if selected { p.text } else { p.text_dim },
+            );
+        }
+        painter.vline(gutter.right() - 0.5, area.y_range(), Stroke::new(1.0, p.border));
+
+        self.editor(ui, layout, pos2(data_x, origin.y), area, events);
+
+        if let Some(col) = self.state.reveal.take()
+            && let Some(pos) = layout.visible.iter().position(|&c| c == col)
+        {
+            let rect = Rect::from_min_size(
+                pos2(data_x + layout.starts[pos] - layout.gutter_w, area.center().y),
+                vec2(self.state.widths[col] + layout.gutter_w, 1.0),
+            );
+            ui.scroll_to_rect(rect, None);
+        }
+
+        if self.state.scroll_to_cursor {
+            self.state.scroll_to_cursor = false;
+            if let Some((row, pos)) = self.state.cursor
+                && pos < layout.visible.len()
+            {
+                let col = layout.visible[pos];
+                // Extend to the left by the gutter so the cell is not hidden under it.
+                let rect = Rect::from_min_size(
+                    pos2(data_x + layout.starts[pos] - layout.gutter_w, origin.y + row as f32 * ROW_H),
+                    vec2(self.state.widths[col] + layout.gutter_w, ROW_H),
+                );
+                ui.scroll_to_rect(rect, None);
+            }
+        }
+    }
+
+    fn paint_value(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        row: usize,
+        col: usize,
+        mark: Mark,
+        p: Palette,
+    ) {
+        let value = self.model.cell(row, col);
+        let class = self.model.columns()[col].class();
+        let max_chars = (rect.width() / 5.0) as usize + 4;
+        let text = display_text(value, max_chars);
+        let color = match value {
+            CellValue::Null => p.text_dim.gamma_multiply(0.8),
+            CellValue::Bool(true) => p.added,
+            CellValue::Bool(false) => p.deleted,
+            CellValue::Bytes(_) => p.text_dim,
+            _ => p.text,
+        };
+        let color = if mark == Mark::Deleted { p.text_dim } else { color };
+        let right = value.is_numeric() || (class.is_numeric() && !value.is_null());
+        let mut job = egui::text::LayoutJob::simple_singleline(text, cell_font(), color);
+        if value.is_null() {
+            job.sections[0].format.italics = true;
+        }
+        if mark == Mark::Deleted {
+            job.sections[0].format.strikethrough = Stroke::new(1.0, p.deleted);
+        }
+        let galley = painter.layout_job(job);
+        let width = galley.size().x;
+        let x = if right && width < rect.width() - CELL_PAD * 2.0 {
+            rect.right() - CELL_PAD - width
+        } else {
+            rect.left() + CELL_PAD
+        };
+        let clip = rect.shrink2(vec2(4.0, 0.0)).intersect(painter.clip_rect());
+        painter
+            .with_clip_rect(clip)
+            .galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, color);
+    }
+
+    fn mouse(
+        &mut self,
+        ui: &mut Ui,
+        response: &Response,
+        hit: &dyn Fn(Pos2) -> Option<(usize, Option<usize>)>,
+        layout: &Layout,
+        events: &mut Vec<GridEvent>,
+    ) {
+        let last_pos = layout.visible.len().saturating_sub(1);
+        let (shift, pressed, down, pointer) = ui.input(|i| {
+            (
+                i.modifiers.shift,
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let before = self.state.cursor;
+
+        if pressed
+            && response.contains_pointer()
+            && let Some((row, pos)) = pointer.and_then(hit)
+        {
+            response.request_focus();
+            self.state.clear_picks();
+            match pos {
+                Some(pos) => {
+                    if !(shift && self.state.anchor.is_some()) {
+                        self.state.anchor = Some((row, pos));
+                    }
+                    self.state.cursor = Some((row, pos));
+                    self.state.row_selected = false;
+                }
+                None => {
+                    // Row header selects whole rows.
+                    let start = match self.state.anchor {
+                        Some((r, _)) if shift => r,
+                        _ => row,
+                    };
+                    self.state.anchor = Some((start, last_pos));
+                    self.state.cursor = Some((row, 0));
+                    self.state.row_selected = true;
+                }
+            }
+        } else if down
+            && response.dragged()
+            && let Some(at) = pointer
+        {
+            // Drag to extend the selection, auto-scrolling at the edges.
+            if let Some((row, Some(pos))) = hit(at) {
+                self.state.cursor = Some((row, pos));
+            }
+            let area = response.rect;
+            let edge = 24.0;
+            let mut delta = Vec2::ZERO;
+            if at.y > area.bottom() - edge {
+                delta.y = -12.0;
+            } else if at.y < area.top() + edge {
+                delta.y = 12.0;
+            }
+            if at.x > area.right() - edge {
+                delta.x = -12.0;
+            } else if at.x < area.left() + edge {
+                delta.x = 12.0;
+            }
+            if delta != Vec2::ZERO {
+                ui.scroll_with_delta(delta);
+                ui.ctx().request_repaint();
+            }
+        }
+
+        if response.double_clicked()
+            && let Some((row, Some(pos))) = response.interact_pointer_pos().and_then(hit)
+        {
+            let col = layout.visible[pos];
+            if self.options.editable {
+                self.start_editing(row, col, None);
+            } else {
+                events.push(GridEvent::OpenInspector);
+            }
+        }
+
+        if response.secondary_clicked()
+            && let Some((row, hit_pos)) = response.interact_pointer_pos().and_then(hit)
+        {
+            let pos = hit_pos.unwrap_or(0);
+            let inside = self
+                .state
+                .selection()
+                .is_some_and(|((a, b), (c, d))| row >= a && row <= b && pos >= c && pos <= d);
+            if !inside {
+                match hit_pos {
+                    Some(p) => {
+                        self.state.anchor = Some((row, p));
+                        self.state.cursor = Some((row, p));
+                        self.state.row_selected = false;
+                    }
+                    None => {
+                        self.state.anchor = Some((row, last_pos));
+                        self.state.cursor = Some((row, 0));
+                        self.state.row_selected = true;
+                    }
+                }
+            }
+            self.state.context = Some((row, pos));
+            self.state.set_value_input = layout
+                .visible
+                .get(pos)
+                .map(|&col| match self.model.cell(row, col) {
+                    CellValue::Null => String::new(),
+                    other => other.as_display_string(),
+                })
+                .unwrap_or_default();
+            response.request_focus();
+        }
+        if before != self.state.cursor {
+            events.push(GridEvent::SelectionChanged);
+        }
+
+        if let Some((row, pos)) = self.state.context
+            && row < self.model.row_count()
+            && pos < layout.visible.len()
+        {
+            response.context_menu(|ui| self.cell_menu(ui, layout, row, pos, events));
+        }
+    }
+
+    fn selected_rows(&self) -> Vec<usize> {
+        match self.state.selection() {
+            Some(((a, b), _)) => (a..=b.min(self.model.row_count().saturating_sub(1))).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Text of the selection (values only for one cell, else in `format`).
+    fn selection_text(&self, layout: &Layout, format: ExportFormat) -> String {
+        let Some(((r0, r1), (c0, c1))) = self.state.selection() else {
+            return String::new();
+        };
+        let rows = self.model.row_count();
+        if rows == 0 || layout.visible.is_empty() {
+            return String::new();
+        }
+        let r1 = r1.min(rows - 1);
+        let c1 = c1.min(layout.visible.len() - 1);
+        let cols = &layout.visible[c0.min(c1)..=c1];
+        if r0 == r1 && cols.len() == 1 && format == ExportFormat::Tsv {
+            let value = self.model.cell(r0, cols[0]);
+            return if value.is_null() {
+                String::new()
+            } else {
+                value.as_display_string()
+            };
+        }
+        let data: Vec<Vec<CellValue>> = (r0..=r1)
+            .map(|r| cols.iter().map(|&c| self.model.cell(r, c).clone()).collect())
+            .collect();
+        let columns: Vec<ColumnInfo> = cols.iter().map(|&c| self.model.columns()[c].clone()).collect();
+        let all: Vec<usize> = (0..columns.len()).collect();
+        export(
+            format,
+            self.options.kind.unwrap_or(DbKind::Sqlite),
+            self.options.table_name,
+            &columns,
+            &all,
+            data.iter().map(Vec::as_slice),
+        )
+    }
+
+    fn cell_menu(
+        &mut self,
+        ui: &mut Ui,
+        layout: &Layout,
+        row: usize,
+        pos: usize,
+        events: &mut Vec<GridEvent>,
+    ) {
+        ui.set_min_width(220.0);
+        let col = layout.visible[pos];
+        let column = self.model.columns()[col].clone();
+        let value = self.model.cell(row, col).clone();
+
+        if ui.button("Copy                                   Ctrl+C").clicked() {
+            let text = self.selection_text(layout, ExportFormat::Tsv);
+            ui.ctx().copy_text(text);
+            ui.close();
+        }
+        ui.menu_button("Copy as", |ui| {
+            for format in ExportFormat::ALL {
+                if ui.button(format.label()).clicked() {
+                    let text = self.selection_text(layout, format);
+                    ui.ctx().copy_text(text);
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Copy column name").clicked() {
+            ui.ctx().copy_text(column.name.clone());
+            ui.close();
+        }
+        if ui.button("View value                              F4").clicked() {
+            events.push(GridEvent::OpenInspector);
+            ui.close();
+        }
+
+        if let Some(filters) = self.filters.as_deref_mut() {
+            ui.separator();
+            let text = value.as_display_string();
+            let quoted = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+            let choices: Vec<(&str, String)> = if value.is_null() {
+                vec![("Filter: is NULL", "NULL".into()), ("Filter: is not NULL", "NOT NULL".into())]
+            } else {
+                vec![
+                    ("Filter by this value", format!("={quoted}")),
+                    ("Exclude this value", format!("!={quoted}")),
+                ]
+            };
+            for (label, expr) in choices {
+                if ui.button(label).clicked() {
+                    filters.insert(column.name.clone(), expr);
+                    events.push(GridEvent::FilterSubmit);
+                    ui.close();
+                }
+            }
+        }
+
+        if self.options.fk_columns.contains(&column.name) && !value.is_null() {
+            ui.separator();
+            if ui.button("Open referenced row").clicked() {
+                events.push(GridEvent::FollowReference { row, col });
+                ui.close();
+            }
+        }
+
+        if self.options.editable {
+            ui.separator();
+            if ui.button("Edit cell                                    F2").clicked() {
+                self.start_editing(row, col, None);
+                ui.close();
+            }
+            if ui.button("Set NULL                                  Del").clicked() {
+                self.set_selection(layout, CellValue::Null, events);
+                ui.close();
+            }
+            ui.menu_button("Set value", |ui| {
+                ui.set_width(220.0);
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.state.set_value_input)
+                        .hint_text("Value")
+                        .margin(egui::Margin::symmetric(8, 5))
+                        .desired_width(f32::INFINITY),
+                );
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(crate::theme::Space::XS);
+                let apply = ui
+                    .horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            widgets::primary_button(ui, Some(Icon::Check), "Apply").clicked()
+                        })
+                        .inner
+                    })
+                    .inner;
+                if enter || apply {
+                    let text = self.state.set_value_input.clone();
+                    self.set_selection_text(layout, &text, events);
+                    ui.close();
+                }
+            });
+            if ui.button("Duplicate row").clicked() {
+                events.push(GridEvent::DuplicateRow { row });
+                ui.close();
+            }
+            let rows = self.selected_rows();
+            let label = if rows.len() > 1 {
+                format!("Delete {} rows                  Ctrl+Del", rows.len())
+            } else {
+                "Delete row                        Ctrl+Del".to_string()
+            };
+            if ui.button(RichText::new(label).color(Palette::of(ui).deleted)).clicked() {
+                events.push(GridEvent::DeleteRows { rows });
+                ui.close();
+            }
+            if ui.button("Revert changes").clicked() {
+                let mut cells = Vec::new();
+                if let Some((_, (c0, c1))) = self.state.selection() {
+                    for r in self.selected_rows() {
+                        for p in c0..=c1.min(layout.visible.len() - 1) {
+                            cells.push((r, layout.visible[p]));
+                        }
+                    }
+                }
+                events.push(GridEvent::RevertCells { cells });
+                ui.close();
+            }
+        }
+    }
+
+    fn set_selection(&self, layout: &Layout, value: CellValue, events: &mut Vec<GridEvent>) {
+        if let Some((_, (c0, c1))) = self.state.selection() {
+            for row in self.selected_rows() {
+                for pos in c0..=c1.min(layout.visible.len().saturating_sub(1)) {
+                    events.push(GridEvent::Edit {
+                        row,
+                        col: layout.visible[pos],
+                        value: value.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn set_selection_text(&self, layout: &Layout, text: &str, events: &mut Vec<GridEvent>) {
+        let columns = self.model.columns();
+        if let Some((_, (c0, c1))) = self.state.selection() {
+            for row in self.selected_rows() {
+                for pos in c0..=c1.min(layout.visible.len().saturating_sub(1)) {
+                    let col = layout.visible[pos];
+                    events.push(GridEvent::Edit {
+                        row,
+                        col,
+                        value: parse_input(text, columns[col].class()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn start_editing(&mut self, row: usize, col: usize, initial: Option<String>) {
+        let buffer = initial.unwrap_or_else(|| match self.model.cell(row, col) {
+            CellValue::Null => String::new(),
+            other => other.as_display_string(),
+        });
+        self.state.editing = Some(Editing {
+            row,
+            col,
+            buffer,
+            fresh: true,
+        });
+    }
+
+    fn keyboard(&mut self, ui: &mut Ui, layout: &Layout, events: &mut Vec<GridEvent>) {
+        let rows = self.model.row_count();
+        if rows == 0 || layout.visible.is_empty() {
+            return;
+        }
+        let id = self.id.with("body");
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        let last_row = rows - 1;
+        let last_col = layout.visible.len() - 1;
+        let page = self.state.visible_count.saturating_sub(1).max(1);
+        let (row, pos) = self.state.cursor.unwrap_or((0, 0));
+        let (mut row, mut pos) = (row.min(last_row), pos.min(last_col));
+        let mut moved = false;
+        let mut extend = false;
+
+        let moves = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Home,
+            Key::End,
+        ];
+        ui.input_mut(|i| {
+            for key in moves {
+                for (modifiers, shift, ctrl) in [
+                    (Modifiers::COMMAND | Modifiers::SHIFT, true, true),
+                    (Modifiers::COMMAND, false, true),
+                    (Modifiers::SHIFT, true, false),
+                    (Modifiers::NONE, false, false),
+                ] {
+                    // `consume_key` ignores extra Shift/Alt, so test the strictest combination first.
+                    if i.consume_key(modifiers, key) {
+                        match key {
+                            Key::ArrowUp => row = if ctrl { 0 } else { row.saturating_sub(1) },
+                            Key::ArrowDown => {
+                                row = if ctrl { last_row } else { (row + 1).min(last_row) }
+                            }
+                            Key::ArrowLeft => pos = if ctrl { 0 } else { pos.saturating_sub(1) },
+                            Key::ArrowRight => {
+                                pos = if ctrl { last_col } else { (pos + 1).min(last_col) }
+                            }
+                            Key::PageUp => row = row.saturating_sub(page),
+                            Key::PageDown => row = (row + page).min(last_row),
+                            Key::Home => {
+                                pos = 0;
+                                if ctrl {
+                                    row = 0;
+                                }
+                            }
+                            Key::End => {
+                                pos = last_col;
+                                if ctrl {
+                                    row = last_row;
+                                }
+                            }
+                            _ => {}
+                        }
+                        moved = true;
+                        extend = shift;
+                        break;
+                    }
+                }
+            }
+            if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                pos = pos.saturating_sub(1);
+                moved = true;
+            } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+                pos = (pos + 1).min(last_col);
+                moved = true;
+            }
+        });
+
+        if moved {
+            if !extend {
+                self.state.anchor = Some((row, pos));
+                self.state.row_selected = false;
+            }
+            self.state.cursor = Some((row, pos));
+            self.state.scroll_to_cursor = true;
+            events.push(GridEvent::SelectionChanged);
+        }
+
+        let col = layout.visible[pos];
+        let mut copy = false;
+        let mut typed: Option<String> = None;
+        let mut pasted: Option<String> = None;
+        ui.input(|i| {
+            for event in &i.events {
+                match event {
+                    Event::Copy => copy = true,
+                    Event::Text(t) => typed = Some(t.clone()),
+                    Event::Paste(t) => pasted = Some(t.clone()),
+                    _ => {}
+                }
+            }
+        });
+        if copy {
+            let text = self.selection_text(layout, ExportFormat::Tsv);
+            ui.ctx().copy_text(text);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.state.anchor = Some((0, 0));
+            self.state.cursor = Some((last_row, last_col));
+            self.state.row_selected = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.state.anchor = self.state.cursor;
+            self.state.row_selected = false;
+            self.state.clear_picks();
+        }
+        if self.state.cursor.is_none() {
+            return;
+        }
+        if !self.options.editable {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                events.push(GridEvent::OpenInspector);
+            }
+            return;
+        }
+        let edit_key = ui.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::F2)
+        });
+        if edit_key {
+            self.start_editing(row, col, None);
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Delete)) {
+            events.push(GridEvent::DeleteRows {
+                rows: self.selected_rows(),
+            });
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+            let whole_row = self.state.row_selected
+                || self
+                    .state
+                    .selection()
+                    .is_some_and(|(_, (c0, c1))| c0 == 0 && c1 >= last_col && last_col > 0);
+            if whole_row {
+                events.push(GridEvent::DeleteRows {
+                    rows: self.selected_rows(),
+                });
+            } else {
+                self.set_selection(layout, CellValue::Null, events);
+            }
+        } else if let Some(text) = typed {
+            // Typing replaces the value, like a spreadsheet.
+            self.start_editing(row, col, Some(text));
+        } else if let Some(text) = pasted {
+            self.paste(layout, &text, events);
+        }
+    }
+
+    /// Paste tab separated text starting at the top-left of the selection.
+    fn paste(&self, layout: &Layout, text: &str, events: &mut Vec<GridEvent>) {
+        let Some(((r0, _), (c0, _))) = self.state.selection() else {
+            return;
+        };
+        let lines: Vec<&str> = text.trim_end_matches(['\r', '\n']).split('\n').collect();
+        let single = lines.len() == 1 && !lines[0].contains('\t');
+        let columns = self.model.columns();
+        if single {
+            let value = lines[0].trim_end_matches('\r');
+            if let Some((_, (c0, c1))) = self.state.selection() {
+                for row in self.selected_rows() {
+                    for pos in c0..=c1.min(layout.visible.len() - 1) {
+                        let col = layout.visible[pos];
+                        events.push(GridEvent::Edit {
+                            row,
+                            col,
+                            value: parse_input(value, columns[col].class()),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        for (dr, line) in lines.iter().enumerate() {
+            let row = r0 + dr;
+            if row >= self.model.row_count() {
+                break;
+            }
+            for (dc, field) in line.trim_end_matches('\r').split('\t').enumerate() {
+                let Some(&col) = layout.visible.get(c0 + dc) else {
+                    break;
+                };
+                events.push(GridEvent::Edit {
+                    row,
+                    col,
+                    value: parse_input(field, columns[col].class()),
+                });
+            }
+        }
+    }
+
+    fn editor(
+        &mut self,
+        ui: &mut Ui,
+        layout: &Layout,
+        data_origin: Pos2,
+        area: Rect,
+        events: &mut Vec<GridEvent>,
+    ) {
+        let p = Palette::of(ui);
+        let id = self.id.with("editor");
+        let Some(editing) = self.state.editing.as_mut() else {
+            return;
+        };
+        let Some(pos) = layout.visible.iter().position(|&c| c == editing.col) else {
+            self.state.editing = None;
+            return;
+        };
+        if editing.row >= self.model.row_count() {
+            self.state.editing = None;
+            return;
+        }
+        let rect = Rect::from_min_size(
+            pos2(
+                data_origin.x + layout.starts[pos],
+                data_origin.y + editing.row as f32 * ROW_H,
+            ),
+            vec2(self.state.widths[editing.col].max(120.0), ROW_H),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        child.set_clip_rect(area);
+        child.painter().rect_filled(rect, 2.0, p.bg);
+        child
+            .painter()
+            .rect_stroke(rect, 2.0, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        let (escape, enter, tab) = child.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Tab),
+            )
+        });
+        let response = child.put(
+            rect.shrink2(vec2(2.0, 1.0)),
+            egui::TextEdit::singleline(&mut editing.buffer)
+                .id(id)
+                .font(cell_font())
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::symmetric(6, 2))
+                .align(egui::Align2::LEFT_CENTER),
+        );
+        if editing.fresh {
+            editing.fresh = false;
+            response.request_focus();
+            child.scroll_to_rect(rect, None);
+            return;
+        }
+        if escape {
+            self.state.editing = None;
+            ui.memory_mut(|m| m.request_focus(self.id.with("body")));
+        } else if response.lost_focus() || enter || tab {
+            let (row, col) = (editing.row, editing.col);
+            let original = self.model.cell(row, col);
+            let class = self.model.columns()[col].class();
+            let unchanged = match original {
+                CellValue::Null => editing.buffer.is_empty(),
+                other => other.as_display_string() == editing.buffer,
+            };
+            if !unchanged {
+                // Numbers typed into an untyped column stay numbers.
+                let value = match original {
+                    CellValue::Int(_) => parse_input(&editing.buffer, TypeClass::Int),
+                    CellValue::Float(_) => parse_input(&editing.buffer, TypeClass::Float),
+                    CellValue::Bool(_) => parse_input(&editing.buffer, TypeClass::Bool),
+                    _ => parse_input(&editing.buffer, class),
+                };
+                events.push(GridEvent::Edit { row, col, value });
+            }
+            self.state.editing = None;
+            if enter || tab {
+                let row = if enter {
+                    (row + 1).min(self.model.row_count() - 1)
+                } else {
+                    row
+                };
+                let pos = if tab {
+                    (pos + 1).min(layout.visible.len() - 1)
+                } else {
+                    pos
+                };
+                self.state.select(row, pos);
+                ui.memory_mut(|m| m.request_focus(self.id.with("body")));
+            }
+        }
+    }
+
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        layout: &Layout,
+        header: Rect,
+        offset_x: f32,
+        events: &mut Vec<GridEvent>,
+    ) {
+        let p = Palette::of(ui);
+        let clip = header.intersect(ui.ctx().content_rect());
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        ui.set_clip_rect(clip);
+        let painter = ui.painter().clone();
+        painter.rect_filled(header, 0.0, p.panel_bg);
+
+        let data_x = header.left() + layout.gutter_w - offset_x;
+        let columns_clip = Rect::from_min_max(
+            pos2(header.left() + layout.gutter_w, header.top()),
+            header.max,
+        )
+        .intersect(clip);
+        let mut drop_at: Option<(usize, f32)> = None;
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let columns = self.model.columns().to_vec();
+
+        ui.set_clip_rect(columns_clip);
+        for (pos, &col) in layout.visible.iter().enumerate() {
+            let x = data_x + layout.starts[pos];
+            let w = self.state.widths[col];
+            // Drop target: the gap nearest to the pointer.
+            if self.state.drag_col.is_some()
+                && let Some(at) = pointer
+            {
+                if at.x >= x && at.x < x + w * 0.5 {
+                    drop_at = Some((pos, x));
+                } else if at.x >= x + w * 0.5 && at.x < x + w {
+                    drop_at = Some((pos + 1, x + w));
+                }
+            }
+            if x + w < header.left() || x > header.right() {
+                continue;
+            }
+            let column = &columns[col];
+            let name_rect = Rect::from_min_size(pos2(x, header.top()), vec2(w, NAME_H));
+
+            let response = ui.interact(
+                name_rect.intersect(columns_clip),
+                self.id.with(("head", col)),
+                Sense::click_and_drag(),
+            );
+            let sort = self
+                .options
+                .sorts
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.column == column.name);
+            if self.state.is_picked(col) {
+                painter
+                    .with_clip_rect(columns_clip)
+                    .rect_filled(name_rect, 0.0, p.selected);
+            } else if response.hovered() && self.state.drag_col.is_none() {
+                painter
+                    .with_clip_rect(columns_clip)
+                    .rect_filled(name_rect, 0.0, p.hover);
+            }
+
+            let cell_painter = painter.with_clip_rect(name_rect.shrink(2.0).intersect(columns_clip));
+            let mut text_x = x + CELL_PAD;
+            let cy = name_rect.center().y;
+            let is_key = self.options.key_columns.contains(&column.name);
+            let is_fk = self.options.fk_columns.contains(&column.name);
+            if is_key || is_fk {
+                let icon = Rect::from_center_size(pos2(text_x + 5.0, cy), vec2(12.0, 12.0));
+                let (icon_kind, color) = if is_key {
+                    (Icon::Key, p.modified)
+                } else {
+                    (Icon::Link, p.accent)
+                };
+                paint_icon(&cell_painter, icon, icon_kind, color);
+                text_x += 16.0;
+            }
+            let name_color = if sort.is_some() { p.accent } else { p.text };
+            let galley = cell_painter.layout_no_wrap(
+                column.name.clone(),
+                semibold(TextSize::SM),
+                name_color,
+            );
+            let name_w = galley.size().x;
+            cell_painter.galley(pos2(text_x, cy - galley.size().y * 0.5), galley, name_color);
+            let mut after = text_x + name_w + 6.0;
+            if let Some((index, spec)) = sort {
+                let icon = match spec.dir {
+                    SortDir::Asc => Icon::ArrowUp,
+                    SortDir::Desc => Icon::ArrowDown,
+                };
+                let rect = Rect::from_center_size(pos2(after + 4.0, cy), vec2(12.0, 12.0));
+                paint_icon(&cell_painter, rect, icon, p.accent);
+                after += 12.0;
+                if self.options.sorts.len() > 1 {
+                    cell_painter.text(
+                        pos2(after, cy),
+                        Align2::LEFT_CENTER,
+                        (index + 1).to_string(),
+                        FontId::proportional(TextSize::XS),
+                        p.accent,
+                    );
+                    after += 10.0;
+                }
+            }
+            if !column.data_type.is_empty() {
+                let ty = cell_painter.layout_no_wrap(
+                    column.data_type.to_lowercase(),
+                    FontId::proportional(TextSize::XS - 1.0),
+                    p.text_dim,
+                );
+                if after + ty.size().x + 8.0 < x + w {
+                    let at = pos2(x + w - CELL_PAD + 2.0 - ty.size().x, cy - ty.size().y * 0.5);
+                    cell_painter.galley(at, ty, p.text_dim);
+                }
+            }
+
+            if response.clicked() {
+                let m = ui.input(|i| i.modifiers);
+                // Focus the grid so that Escape clears the column selection.
+                ui.memory_mut(|mem| mem.request_focus(self.id.with("body")));
+                if m.command || m.shift {
+                    self.state.pick(col, m.command, m.shift, &layout.visible);
+                } else {
+                    self.state.clear_picks();
+                    self.state.pick_anchor = Some(col);
+                    events.push(GridEvent::Sort { col, additive: m.alt });
+                }
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                if !self.state.is_picked(col) {
+                    self.state.clear_picks();
+                }
+                self.state.drag_col = Some(col);
+            }
+            if response.secondary_clicked() && !self.state.is_picked(col) {
+                self.state.clear_picks();
+            }
+            let response = response.on_hover_cursor(if self.state.drag_col.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::PointingHand
+            });
+            response.context_menu(|ui| self.header_menu(ui, layout, col, events));
+            if self.state.drag_col.is_none() {
+                let hint = format!(
+                    "{}  {}{}\nClick: sort · Alt+click: add sort · Ctrl/Shift+click: select · Drag: move",
+                    column.name,
+                    column.data_type,
+                    if column.nullable { "" } else { " · NOT NULL" }
+                );
+                response.on_hover_text(hint);
+            }
+
+            if self.filters.is_some() {
+                let rect = Rect::from_min_size(pos2(x, header.top() + NAME_H), vec2(w, FILTER_H));
+                self.filter_cell(&mut ui, rect, columns_clip, col, column, events);
+            }
+
+            painter.with_clip_rect(columns_clip).vline(
+                x + w - 0.5,
+                header.y_range(),
+                Stroke::new(1.0, p.border),
+            );
+
+            // Resize handle on the right edge; double-click fits the content.
+            let handle = Rect::from_min_size(
+                pos2(x + w - 4.0, header.top()),
+                vec2(8.0, NAME_H),
+            )
+            .intersect(columns_clip);
+            let resize = ui.interact(handle, self.id.with(("resize", col)), Sense::click_and_drag());
+            if resize.hovered() || resize.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                painter.with_clip_rect(columns_clip).vline(
+                    x + w - 1.0,
+                    header.y_range(),
+                    Stroke::new(2.0, p.accent),
+                );
+            }
+            if resize.double_clicked() {
+                self.state.widths[col] = auto_width(self.model, &painter, col, 2000);
+            } else if resize.dragged() {
+                self.state.widths[col] = (w + resize.drag_delta().x).clamp(MIN_COL_W, 2000.0);
+            }
+        }
+
+        // Corner: select all.
+        ui.set_clip_rect(clip);
+        let corner = Rect::from_min_size(header.min, vec2(layout.gutter_w, header.height()));
+        painter.rect_filled(corner, 0.0, p.panel_bg);
+        painter.text(
+            pos2(corner.right() - 8.0, header.top() + NAME_H * 0.5),
+            Align2::RIGHT_CENTER,
+            "#",
+            semibold(TextSize::SM),
+            p.text_dim,
+        );
+        if self.filters.is_some() {
+            let icon = Rect::from_center_size(
+                pos2(corner.right() - 13.0, header.top() + NAME_H + FILTER_H * 0.5),
+                vec2(12.0, 12.0),
+            );
+            paint_icon(&painter, icon, Icon::Filter, p.text_dim);
+        }
+        painter.vline(corner.right() - 0.5, header.y_range(), Stroke::new(1.0, p.border));
+        painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, p.border));
+
+        // Column drag in progress.
+        if let Some(drag) = self.state.drag_col {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            if let Some((_, x)) = drop_at {
+                painter
+                    .with_clip_rect(columns_clip)
+                    .vline(x, header.y_range(), Stroke::new(3.0, p.accent));
+            }
+            let moving = self.state.targets(drag, &layout.visible);
+            if let (Some(at), Some(column)) = (pointer, columns.get(drag)) {
+                let label = match moving.len() {
+                    0 | 1 => column.name.clone(),
+                    n => format!("{}  +{}", column.name, n - 1),
+                };
+                egui::Area::new(self.id.with("drag-ghost"))
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(at + vec2(14.0, 10.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::new()
+                            .fill(p.raised)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(Radius::MD)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .font(semibold(TextSize::SM))
+                                            .color(p.text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                    });
+            }
+            // Auto-scroll while dragging near the edges.
+            if let Some(at) = pointer {
+                if at.x > header.right() - 40.0 {
+                    ui.scroll_with_delta(vec2(-14.0, 0.0));
+                    ui.ctx().request_repaint();
+                } else if at.x < columns_clip.left() + 40.0 {
+                    ui.scroll_with_delta(vec2(14.0, 0.0));
+                    ui.ctx().request_repaint();
+                }
+            }
+            if ui.input(|i| !i.pointer.primary_down()) {
+                if let Some((before, _)) = drop_at {
+                    self.state
+                        .move_columns(&moving, layout.visible.get(before).copied());
+                }
+                self.state.drag_col = None;
+            }
+        }
+    }
+
+    fn header_menu(&mut self, ui: &mut Ui, layout: &Layout, col: usize, events: &mut Vec<GridEvent>) {
+        ui.set_min_width(200.0);
+        for (label, dir) in [
+            ("Sort ascending", Some(SortDir::Asc)),
+            ("Sort descending", Some(SortDir::Desc)),
+            ("Remove sorting", None),
+        ] {
+            if ui.button(label).clicked() {
+                events.push(GridEvent::SortSet { col, dir });
+                ui.close();
+            }
+        }
+        ui.separator();
+        let columns = self.model.columns();
+        let targets = self.state.targets(col, &layout.visible);
+        let many = targets.len() > 1;
+        let copy = if many { "Copy column names" } else { "Copy column name" };
+        if ui.button(copy).clicked() {
+            let names: Vec<&str> = targets.iter().map(|&c| columns[c].name.as_str()).collect();
+            ui.ctx().copy_text(names.join(", "));
+            ui.close();
+        }
+        let hide = if many {
+            format!("Hide {} columns", targets.len())
+        } else {
+            "Hide column".to_string()
+        };
+        if ui.button(hide).clicked() {
+            self.state.set_hidden(&targets, true);
+            ui.close();
+        }
+        let only = if many {
+            format!("Show only these {} columns", targets.len())
+        } else {
+            "Show only this column".to_string()
+        };
+        if ui.button(only).clicked() {
+            let others: Vec<usize> = layout
+                .visible
+                .iter()
+                .copied()
+                .filter(|c| !targets.contains(c))
+                .collect();
+            self.state.set_hidden(&others, true);
+            ui.close();
+        }
+        let hidden: Vec<usize> = self
+            .state
+            .ordered()
+            .iter()
+            .copied()
+            .filter(|c| !layout.visible.contains(c))
+            .collect();
+        if !hidden.is_empty() {
+            ui.menu_button("Show column", |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for &c in &hidden {
+                        if ui.button(columns[c].name.as_str()).clicked() {
+                            self.state.set_hidden(&[c], false);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+        if ui.button("Show all columns").clicked() {
+            self.state.hidden.iter_mut().for_each(|h| *h = false);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Fit all columns").clicked() {
+            self.state.auto_sized_with_rows = false;
+            ui.close();
+        }
+        if ui.button("Reset layout").clicked() {
+            self.state.reset_layout();
+            ui.close();
+        }
+    }
+
+    fn filter_cell(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        clip: Rect,
+        col: usize,
+        column: &ColumnInfo,
+        events: &mut Vec<GridEvent>,
+    ) {
+        let p = Palette::of(ui);
+        let edit_id = self.id.with(("filter", col));
+        let Some(filters) = self.filters.as_deref_mut() else {
+            return;
+        };
+        let text = filters.entry(column.name.clone()).or_default();
+        let active = !text.trim().is_empty();
+
+        let frame = Rect::from_min_max(
+            pos2(rect.left() + 4.0, rect.top() + 2.0),
+            pos2(rect.right() - 28.0, rect.bottom() - 6.0),
+        );
+        let button = Rect::from_min_size(pos2(rect.right() - 26.0, frame.top()), vec2(22.0, frame.height()));
+
+        let focused = ui.memory(|m| m.has_focus(edit_id));
+        let stroke = if active {
+            Stroke::new(1.0, FILTER_ACTIVE)
+        } else if focused {
+            Stroke::new(1.0, p.accent)
+        } else {
+            Stroke::new(1.0, p.border)
+        };
+        let painter = ui.painter().with_clip_rect(clip);
+        painter.rect(frame, Radius::SM, p.bg, stroke, StrokeKind::Inside);
+
+        let mut inner = frame.shrink2(vec2(2.0, 1.0)).translate(vec2(0.0, -1.5));
+        if active {
+            inner.max.x -= 18.0;
+        }
+        let response = ui.put(
+            inner,
+            egui::TextEdit::singleline(text)
+                .id(edit_id)
+                .font(FontId::proportional(TextSize::SM))
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::symmetric(5, 0))
+                .min_size(vec2(0.0, inner.height()))
+                .hint_text("Filter")
+                .align(egui::Align2::LEFT_CENTER),
+        );
+        if response.lost_focus() {
+            events.push(GridEvent::FilterSubmit);
+        }
+        if active {
+            let clear = Rect::from_center_size(pos2(frame.right() - 10.0, frame.center().y), vec2(16.0, 16.0));
+            let r = ui
+                .interact(clear.intersect(clip), self.id.with(("clear", col)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            paint_icon(&painter, clear, Icon::Close, if r.hovered() { p.text } else { p.text_dim });
+            if r.clicked() {
+                text.clear();
+                events.push(GridEvent::FilterSubmit);
+            }
+        }
+
+        let menu = ui
+            .interact(button.intersect(clip), self.id.with(("menu", col)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Filter operators");
+        if menu.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu)) {
+            painter.rect_filled(button, Radius::SM, p.hover);
+        }
+        paint_icon(
+            &painter,
+            button,
+            Icon::ChevronDown,
+            if active { FILTER_ACTIVE } else { p.text_dim },
+        );
+
+        if menu.clicked() {
+            self.state.value_input.clear();
+        }
+        let value_input = &mut self.state.value_input;
+        // Anchored to the clicked button, so it always opens where the user clicked.
+        egui::Popup::menu(&menu)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                if let Some(expr) = widgets::filter_menu(ui, &column.name, column.class(), value_input)
+                {
+                    *text = expr;
+                    events.push(GridEvent::FilterSubmit);
+                    ui.close();
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GridState;
+
+    fn state() -> GridState {
+        GridState {
+            order: (0..5).collect(),
+            hidden: vec![false; 5],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_toggles_and_shift_selects_a_range() {
+        let mut s = state();
+        let list = s.visible();
+        s.pick(1, true, false, &list);
+        s.pick(3, true, false, &list);
+        assert_eq!(s.targets(1, &list), [1, 3]);
+        s.pick(1, false, true, &list);
+        assert_eq!(s.targets(2, &list), [1, 2, 3]);
+        s.pick(2, true, false, &list);
+        assert_eq!(s.targets(1, &list), [1, 3]);
+        // A column outside the selection acts alone.
+        assert_eq!(s.targets(4, &list), [4]);
+    }
+
+    #[test]
+    fn moves_a_selection_as_one_block() {
+        let mut s = state();
+        s.move_columns(&[1, 3], Some(0));
+        assert_eq!(s.ordered(), [1, 3, 0, 2, 4]);
+        s.move_columns(&[1, 3], None);
+        assert_eq!(s.ordered(), [0, 2, 4, 1, 3]);
+        // Dropped onto one of the moved columns: stays in front of what follows.
+        s.move_columns(&[2, 1], Some(2));
+        assert_eq!(s.ordered(), [0, 2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn hiding_keeps_one_column_visible() {
+        let mut s = state();
+        s.set_hidden(&[0, 1, 2, 3, 4], true);
+        assert_eq!(s.visible(), [0]);
+        s.set_hidden(&[2, 4], false);
+        assert_eq!(s.visible(), [0, 2, 4]);
+    }
+}

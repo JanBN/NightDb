@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustdb-core",
+    "crates/rustdb-drivers",
+    "crates/rustdb-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wgpu_no_default_features"] }
+egui = "0.38.0"
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls", "winauth", "sql-browser-tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
