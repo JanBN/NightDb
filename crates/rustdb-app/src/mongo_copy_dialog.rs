@@ -15,6 +15,10 @@ pub struct MongoCopyDialog {
     pub dst_conn_id: String,
     pub dst_db: String,
     pub items: Vec<MongoCopyOptions>,
+    /// Views to recreate on target database.
+    pub views: Vec<String>,
+    /// `true` when pasting a whole database (title and target DB prompt).
+    pub is_database_copy: bool,
     /// `0 = Overwrite documents with same _id`, `1 = Skip existing`, `2 = Error on duplicate`.
     pub conflict_mode: u8,
     /// `false = Append to existing target collection`, `true = Drop and recreate target collection`.
@@ -32,6 +36,8 @@ impl Default for MongoCopyDialog {
             dst_conn_id: String::new(),
             dst_db: String::new(),
             items: Vec::new(),
+            views: Vec::new(),
+            is_database_copy: false,
             conflict_mode: 0,
             replace_existing: false,
             restore_indexes: true,
@@ -71,9 +77,7 @@ fn sync_items(dlg: &mut MongoCopyDialog) {
     for item in &mut dlg.items {
         item.drop_target = dlg.replace_existing;
         item.copy_indexes = dlg.restore_indexes;
-        if item.target_db.is_none() {
-            item.target_db = target_db.clone();
-        }
+        item.target_db = target_db.clone();
     }
 }
 
@@ -89,9 +93,7 @@ fn build_preview_script(dlg: &MongoCopyDialog) -> String {
             let mut opts = item.clone();
             opts.drop_target = dlg.replace_existing;
             opts.copy_indexes = dlg.restore_indexes;
-            if opts.target_db.is_none() {
-                opts.target_db = target_db.clone();
-            }
+            opts.target_db = target_db.clone();
             generate_copy_script(&opts)
         })
         .collect::<Vec<_>>()
@@ -111,7 +113,9 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
         let p = Palette::of(ui);
         ui.set_width(470.0);
 
-        let title = if dlg.items.len() == 1 {
+        let title = if dlg.is_database_copy {
+            format!("Copy Database \"{}\"", dlg.src_db)
+        } else if dlg.items.len() == 1 {
             let coll = &dlg.items[0].source_collection;
             if dlg.src_db.is_empty() {
                 format!("Copy Collection \"{coll}\"")
@@ -144,21 +148,19 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
                 ui.label(RichText::new(source_text).color(p.text));
                 ui.end_row();
 
-                ui.label(RichText::new("Target").color(p.text_dim));
-                let target_text = if dlg.dst_db.is_empty() {
-                    "(current database)".to_string()
-                } else {
-                    dlg.dst_db.clone()
-                };
-                ui.label(RichText::new(target_text).color(p.text));
+                ui.label(RichText::new("Target Database").color(p.text_dim));
+                widgets::clearable_text_edit(ui, &mut dlg.dst_db, Some(300.0), |te| {
+                    te.hint_text("Target database name")
+                });
                 ui.end_row();
 
                 if dlg.items.len() == 1 {
                     ui.label(RichText::new("Target Collection").color(p.text_dim));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.items[0].target_collection)
-                            .hint_text("Target collection name")
-                            .desired_width(300.0),
+                    widgets::clearable_text_edit(
+                        ui,
+                        &mut dlg.items[0].target_collection,
+                        Some(300.0),
+                        |te| te.hint_text("Target collection name"),
                     );
                     ui.end_row();
                 }
@@ -202,11 +204,25 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
                     "Restore all indexes of copied database or collection",
                 );
                 ui.end_row();
+
+                if !dlg.views.is_empty() {
+                    ui.label(RichText::new("Views").color(p.text_dim));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} view{} will also be recreated",
+                            dlg.views.len(),
+                            if dlg.views.len() == 1 { "" } else { "s" }
+                        ))
+                        .color(p.text),
+                    );
+                    ui.end_row();
+                }
             });
 
         ui.add_space(Space::MD);
 
-        let can_copy = !dlg.items.is_empty()
+        let can_copy = (!dlg.items.is_empty() || !dlg.views.is_empty())
+            && !dlg.dst_db.trim().is_empty()
             && dlg
                 .items
                 .iter()

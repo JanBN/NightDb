@@ -62,6 +62,8 @@ pub struct ConnectionConfig {
     pub color: u8,
     /// Optional group/folder name (empty = ungrouped).
     pub group: String,
+    /// Optional environment label (e.g. Prod, Staging, Test, Dev, Local; empty = auto-detect).
+    pub environment: String,
     /// Pin to top / mark as favorite.
     pub pinned: bool,
     /// Free-form tags for categorization and filtering.
@@ -112,6 +114,42 @@ impl Default for DbKind {
 }
 
 impl ConnectionConfig {
+    pub fn effective_environment(&self) -> &str {
+        let trimmed = self.environment.trim();
+        if trimmed.is_empty() {
+            self.detect_environment()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn detect_environment(&self) -> &'static str {
+        let mut haystack = format!(
+            "{} {} {}",
+            self.name.to_ascii_lowercase(),
+            self.group.to_ascii_lowercase(),
+            self.tags.join(" ").to_ascii_lowercase()
+        );
+        if !self.host.is_empty() {
+            haystack.push(' ');
+            haystack.push_str(&self.host.to_ascii_lowercase());
+        }
+        // Check explicit environment tokens in priority order.
+        if contains_any(&haystack, &["prod", "ostra", "ostrá", "production", "live"]) {
+            "Prod"
+        } else if contains_any(&haystack, &["staging", "stage", "stg", "uat", "preprod"]) {
+            "Staging"
+        } else if contains_any(&haystack, &["test", "testing", "qa"]) {
+            "Test"
+        } else if contains_any(&haystack, &["dev", "devel", "development"]) {
+            "Dev"
+        } else if contains_any(&haystack, &["local", "localhost", "127.0.0.1"]) {
+            "Local"
+        } else {
+            "Other"
+        }
+    }
+
     pub fn new_sqlite(name: impl Into<String>, file_path: impl Into<String>) -> Self {
         Self {
             id: new_connection_id(),
@@ -325,6 +363,12 @@ impl ConnectionConfig {
         }
         true
     }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .any(|token| !token.is_empty() && needles.contains(&token))
 }
 
 pub fn new_connection_id() -> String {

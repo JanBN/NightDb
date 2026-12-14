@@ -486,13 +486,31 @@ impl GridState {
 }
 
 fn number(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
     let rounded = (v * 10_000.0).round() / 10_000.0;
-    rounded.to_string()
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let formatted = rounded.to_string();
+    let (sign, unsigned) = match formatted.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", formatted.as_str()),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (unsigned, None),
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return formatted;
+    }
+    let grouped = group_digits(int_part);
+    match frac_part {
+        Some(f) => format!("{sign}{grouped}.{f}"),
+        None => format!("{sign}{grouped}"),
+    }
 }
 
-/// `1234567` -> `1 234 567`.
-pub fn group(n: u64) -> String {
-    let digits = n.to_string();
+fn group_digits(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
@@ -501,6 +519,11 @@ pub fn group(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// `1234567` -> `1 234 567`.
+pub fn group(n: u64) -> String {
+    group_digits(&n.to_string())
 }
 
 fn cell_font() -> FontId {
@@ -1564,11 +1587,11 @@ impl Grid<'_> {
             }
             ui.menu_button("Set value", |ui| {
                 ui.set_width(220.0);
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.state.set_value_input)
-                        .hint_text("Value")
-                        .margin(egui::Margin::symmetric(8, 5))
-                        .desired_width(f32::INFINITY),
+                let input = widgets::clearable_text_edit(
+                    ui,
+                    &mut self.state.set_value_input,
+                    Some(f32::INFINITY),
+                    |te| te.hint_text("Value"),
                 );
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(crate::theme::Space::XS);
@@ -2512,6 +2535,12 @@ impl Grid<'_> {
         };
         let text = filters.entry(column.name.clone()).or_default();
         let active = !text.trim().is_empty();
+        let validation_err = if active {
+            rustdb_core::filter::validate_filter(text, column.class()).err()
+        } else {
+            None
+        };
+        let invalid = validation_err.is_some();
 
         let frame = Rect::from_min_max(
             pos2(rect.left() + 4.0, rect.top() + 2.0),
@@ -2529,21 +2558,24 @@ impl Grid<'_> {
             }
             ui.memory_mut(|m| m.request_focus(self.id.with("body")));
         }
-        let stroke = if active {
+        let stroke = if invalid {
+            Stroke::new(1.5, p.deleted)
+        } else if active {
             Stroke::new(1.0, FILTER_ACTIVE)
         } else if focused {
             Stroke::new(1.0, p.accent)
         } else {
             Stroke::new(1.0, p.border)
         };
+        let fill = if invalid { p.diff_removed_bg } else { p.bg };
         let painter = ui.painter().with_clip_rect(clip);
-        painter.rect(frame, Radius::SM, p.bg, stroke, StrokeKind::Inside);
+        painter.rect(frame, Radius::SM, fill, stroke, StrokeKind::Inside);
 
         let mut inner = frame.shrink2(vec2(2.0, 1.0)).translate(vec2(0.0, -1.5));
         if active {
             inner.max.x -= 18.0;
         }
-        let response = ui.put(
+        let mut response = ui.put(
             inner,
             egui::TextEdit::singleline(text)
                 .id(edit_id)
@@ -2554,7 +2586,10 @@ impl Grid<'_> {
                 .hint_text("Filter")
                 .align(egui::Align2::LEFT_CENTER),
         );
-        if response.lost_focus() {
+        if let Some(err) = &validation_err {
+            response = response.on_hover_text(err);
+        }
+        if response.lost_focus() && !invalid {
             events.push(GridEvent::FilterSubmit);
         }
         if active {
@@ -2580,7 +2615,13 @@ impl Grid<'_> {
             &painter,
             button,
             Icon::ChevronDown,
-            if active { FILTER_ACTIVE } else { p.text_dim },
+            if invalid {
+                p.deleted
+            } else if active {
+                FILTER_ACTIVE
+            } else {
+                p.text_dim
+            },
         );
 
         if menu.clicked() {
@@ -2649,11 +2690,11 @@ impl Grid<'_> {
                         ui.set_width(bar_w - 16.0);
                         ui.horizontal(|ui| {
                             let input_id = self.id.with("find_input");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.state.find_query)
-                                    .id(input_id)
-                                    .hint_text("Find in grid…")
-                                    .desired_width(140.0),
+                            let resp = widgets::clearable_text_edit(
+                                ui,
+                                &mut self.state.find_query,
+                                Some(140.0),
+                                |te| te.id(input_id).hint_text("Find in grid…"),
                             );
                             if std::mem::take(&mut self.state.find_focus) {
                                 resp.request_focus();
@@ -2830,5 +2871,17 @@ mod tests {
         s.pinned.insert(3);
         s.pinned.insert(1);
         assert_eq!(s.visible(), [1, 3, 0, 2, 4]);
+    }
+
+    #[test]
+    fn formats_numbers_with_thin_space_thousands_separators() {
+        use super::{group, number};
+        assert_eq!(group(0), "0");
+        assert_eq!(group(21_017_066), "21\u{2009}017\u{2009}066");
+        assert_eq!(number(705_353_460.0), "705\u{2009}353\u{2009}460");
+        assert_eq!(number(47_023_564.0), "47\u{2009}023\u{2009}564");
+        assert_eq!(number(-12_345.6789), "-12\u{2009}345.6789");
+        assert_eq!(number(-0.00001), "0");
+        assert_eq!(number(999.5), "999.5");
     }
 }

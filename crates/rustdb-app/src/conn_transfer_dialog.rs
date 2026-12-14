@@ -1,0 +1,951 @@
+//! Export & Import Connection Sessions modals (NoSQLBooster-inspired UX + DbGate/RustDB formats).
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use eframe::egui::{self, RichText};
+use rustdb_core::conn_transfer::{
+    ConflictStrategy, ExportFormat, ExportOptions, ImportFormat, ImportedBundle, TransferError,
+    connection_to_uri, import_connections_bytes,
+};
+use rustdb_core::model::{ConnectionConfig, DbKind};
+
+use crate::theme::{Palette, Radius, Space, TabColor, TextSize};
+use crate::widgets::{self, Pointer as _};
+
+#[derive(Debug, Clone)]
+pub struct ExportConnectionsModal {
+    pub open: bool,
+    pub selected_ids: HashSet<String>,
+    pub destination: String,
+    pub format: ExportFormat,
+    pub clear_passwords: bool,
+    pub include_app_config: bool,
+    pub include_history: bool,
+    pub passphrase: String,
+    pub error: Option<String>,
+}
+
+impl Default for ExportConnectionsModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_ids: HashSet::new(),
+            destination: default_export_path(ExportFormat::DbGateZip),
+            format: ExportFormat::DbGateZip,
+            clear_passwords: false,
+            include_app_config: true,
+            include_history: true,
+            passphrase: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl ExportConnectionsModal {
+    pub fn open_for(&mut self, connections: &[ConnectionConfig]) {
+        self.open = true;
+        self.selected_ids = connections.iter().map(|c| c.id.clone()).collect();
+        self.destination = default_export_path(self.format);
+        self.error = None;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportConnectionsModal {
+    pub open: bool,
+    pub source_path: Option<PathBuf>,
+    pub raw_bytes: Vec<u8>,
+    pub passphrase: String,
+    pub needs_passphrase: bool,
+    pub bundle: Option<ImportedBundle>,
+    pub selected_indices: HashSet<usize>,
+    pub conflict_strategy: ConflictStrategy,
+    pub error: Option<String>,
+}
+
+impl Default for ImportConnectionsModal {
+    fn default() -> Self {
+        Self {
+            open: false,
+            source_path: None,
+            raw_bytes: Vec::new(),
+            passphrase: String::new(),
+            needs_passphrase: false,
+            bundle: None,
+            selected_indices: HashSet::new(),
+            conflict_strategy: ConflictStrategy::Skip,
+            error: None,
+        }
+    }
+}
+
+impl ImportConnectionsModal {
+    pub fn open_from_bytes(&mut self, path: Option<PathBuf>, bytes: Vec<u8>) {
+        self.open = true;
+        self.source_path = path;
+        self.raw_bytes = bytes;
+        self.passphrase.clear();
+        self.needs_passphrase = false;
+        self.bundle = None;
+        self.selected_indices.clear();
+        self.error = None;
+        self.try_parse();
+    }
+
+    pub fn try_parse(&mut self) {
+        let pass = if self.passphrase.is_empty() {
+            None
+        } else {
+            Some(self.passphrase.as_str())
+        };
+        match import_connections_bytes(&self.raw_bytes, pass) {
+            Ok(bundle) => {
+                self.selected_indices = (0..bundle.connections.len()).collect();
+                self.needs_passphrase = false;
+                self.error = None;
+                self.bundle = Some(bundle);
+            }
+            Err(TransferError::PassphraseRequired) => {
+                self.needs_passphrase = true;
+                self.error = None;
+            }
+            Err(err) => {
+                if self.needs_passphrase {
+                    self.error = Some(format!("Could not unlock archive: {err}"));
+                } else {
+                    self.error = Some(err.to_string());
+                }
+            }
+        }
+    }
+}
+
+pub enum ExportModalAction {
+    None,
+    Export {
+        selected_ids: HashSet<String>,
+        destination: PathBuf,
+        format: ExportFormat,
+        options: ExportOptions,
+    },
+    CopyUris(String),
+}
+
+pub enum ImportModalAction {
+    None,
+    Import {
+        connections: Vec<ConnectionConfig>,
+        strategy: ConflictStrategy,
+    },
+}
+
+fn default_export_path(format: ExportFormat) -> String {
+    let date = chrono::Local::now().format("%Y%m%d");
+    let file_name = match format {
+        ExportFormat::DbGateZip => "dbgateconfig.zip".to_string(),
+        ExportFormat::RustDbEncrypted => format!("rustdb-connections-{date}.rustdb.json"),
+        ExportFormat::NoSqlBoosterJson => format!("nosqlbooster-connections-{date}.json"),
+    };
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|p| p.join("Desktop").join(&file_name))
+        .filter(|p| p.parent().is_some_and(|d| d.exists()))
+        .unwrap_or_else(|| PathBuf::from(&file_name))
+        .display()
+        .to_string()
+}
+
+fn color_label(idx: u8) -> (&'static str, Option<egui::Color32>) {
+    match idx {
+        1 => ("blue", TabColor::Blue.rgb()),
+        2 => ("green", TabColor::Green.rgb()),
+        3 => ("yellow", TabColor::Amber.rgb()),
+        4 => ("red", TabColor::Red.rgb()),
+        5 => ("purple", TabColor::Purple.rgb()),
+        6 => ("teal", TabColor::Teal.rgb()),
+        _ => ("none", None),
+    }
+}
+
+fn format_relative_time(ts: Option<i64>) -> String {
+    let Some(secs) = ts else {
+        return String::new();
+    };
+    let now = chrono::Utc::now().timestamp();
+    let diff = (now - secs).max(0);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{} min ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} hours ago", diff / 3600)
+    } else if diff < 30 * 86_400 {
+        format!("{} days ago", diff / 86_400)
+    } else {
+        format!("{} months ago", diff / (30 * 86_400))
+    }
+}
+
+fn server_display(c: &ConnectionConfig) -> String {
+    if c.kind == DbKind::Sqlite {
+        return c.file_path.clone();
+    }
+    let port = if c.port == 0 {
+        c.kind.default_port()
+    } else {
+        c.port
+    };
+    if c.host.is_empty() {
+        String::new()
+    } else {
+        format!("{}:{port}", c.host)
+    }
+}
+
+fn security_display(c: &ConnectionConfig) -> String {
+    if c.kind == DbKind::Sqlite {
+        return "local file".into();
+    }
+    let mut s = if c.username.is_empty() {
+        "no auth".into()
+    } else if c.database.is_empty() {
+        c.username.clone()
+    } else {
+        format!("{} @ {}", c.username, c.database)
+    };
+    if c.ssh.enabled {
+        s.push_str(" + SSH");
+    }
+    s
+}
+
+const TABLE_HDR_H: f32 = 28.0;
+const TABLE_ROW_H: f32 = 28.0;
+const COL_CHECK_W: f32 = 34.0;
+const CELL_PAD_X: f32 = 8.0;
+
+fn paint_table_header_bg(ui: &egui::Ui, rect: egui::Rect, p: Palette) {
+    let r = Radius::MD as u8;
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius {
+            nw: r,
+            ne: r,
+            sw: 0,
+            se: 0,
+        },
+        p.panel_bg,
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.0, p.border),
+    );
+}
+
+fn paint_table_row_bg(ui: &egui::Ui, rect: egui::Rect, idx: usize, hovered: bool, p: Palette) {
+    let bg = if hovered {
+        p.hover
+    } else if idx % 2 == 0 {
+        p.bg
+    } else {
+        p.row_alt
+    };
+    ui.painter().rect_filled(rect, 0.0, bg);
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.0, p.border.gamma_multiply(0.4)),
+    );
+}
+
+fn table_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let inner = rect.shrink2(egui::vec2(CELL_PAD_X, 0.0));
+    let mut cell_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    cell_ui.set_clip_rect(inner);
+    add_contents(&mut cell_ui);
+}
+
+fn table_checkbox_cell(ui: &mut egui::Ui, width: f32, height: f32, checked: &mut bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut cell_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    cell_ui.checkbox(checked, "").changed()
+}
+
+fn table_header_label(ui: &mut egui::Ui, width: f32, title: &str, p: Palette) {
+    table_cell(ui, width, TABLE_HDR_H, |ui| {
+        ui.label(
+            RichText::new(title)
+                .size(TextSize::SM)
+                .strong()
+                .color(p.text_dim),
+        );
+    });
+}
+
+fn draw_type_cell(ui: &mut egui::Ui, kind: DbKind, p: Palette) {
+    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    widgets::engine_badge(ui, icon_rect, kind);
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(kind.short_label())
+            .size(TextSize::SM)
+            .color(p.text),
+    );
+}
+
+fn draw_status_pill(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .size(TextSize::XS)
+                    .strong()
+                    .color(color),
+            );
+        });
+}
+
+fn draw_color_cell(ui: &mut egui::Ui, color_idx: u8, p: Palette) {
+    let (c_name, c_col) = color_label(color_idx);
+    if let Some(col) = c_col {
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 4.0, col);
+        ui.add_space(5.0);
+        ui.label(RichText::new(c_name).size(TextSize::SM).color(p.text));
+    } else {
+        ui.label(RichText::new("—").size(TextSize::SM).color(p.text_dim));
+    }
+}
+
+pub fn show_export_modal(
+    ctx: &egui::Context,
+    state: &mut ExportConnectionsModal,
+    connections: &[ConnectionConfig],
+) -> ExportModalAction {
+    if !state.open {
+        return ExportModalAction::None;
+    }
+
+    let mut action = ExportModalAction::None;
+    let mut close = false;
+
+    let modal = egui::Modal::new(egui::Id::unique("export-connections-modal")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_min_width(740.0);
+        ui.set_max_width(840.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Export Connection Sessions")
+                    .size(TextSize::LG)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕").pointer().clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(Space::SM);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Connections").size(TextSize::SM).color(p.text_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} selected",
+                        state.selected_ids.len(),
+                        connections.len()
+                    ))
+                    .size(TextSize::SM)
+                    .color(p.text_dim),
+                );
+            });
+        });
+        ui.add_space(4.0);
+
+        let all_selected = !connections.is_empty()
+            && connections.iter().all(|c| state.selected_ids.contains(&c.id));
+
+        egui::Frame::NONE
+            .fill(p.bg)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(Radius::MD)
+            .inner_margin(0.0)
+            .show(ui, |ui| {
+                let table_w = ui.available_width();
+                let col_type_w = 86.0;
+                let col_color_w = 76.0;
+                let col_last_w = 98.0;
+                let scrollbar_reserve = 12.0;
+                let rem = (table_w
+                    - COL_CHECK_W
+                    - col_type_w
+                    - col_color_w
+                    - col_last_w
+                    - scrollbar_reserve)
+                    .max(240.0);
+                let col_name_w = (rem * 0.36).floor();
+                let col_server_w = (rem * 0.36).floor();
+                let col_sec_w = (rem - col_name_w - col_server_w).max(80.0);
+
+                // Header row
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(table_w, TABLE_HDR_H), egui::Sense::hover());
+                paint_table_header_bg(ui, hdr_rect, p);
+                let mut hdr_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(hdr_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                hdr_ui.spacing_mut().item_spacing.x = 0.0;
+
+                let mut checked = all_selected;
+                if table_checkbox_cell(&mut hdr_ui, COL_CHECK_W, TABLE_HDR_H, &mut checked) {
+                    if checked {
+                        state.selected_ids = connections.iter().map(|c| c.id.clone()).collect();
+                    } else {
+                        state.selected_ids.clear();
+                    }
+                }
+                table_header_label(&mut hdr_ui, col_name_w, "Name", p);
+                table_header_label(&mut hdr_ui, col_type_w, "Type", p);
+                table_header_label(&mut hdr_ui, col_server_w, "Server", p);
+                table_header_label(&mut hdr_ui, col_sec_w, "Security", p);
+                table_header_label(&mut hdr_ui, col_color_w, "Color", p);
+                table_header_label(&mut hdr_ui, col_last_w, "Last Accessed", p);
+
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let row_w = ui.available_width();
+                        for (idx, c) in connections.iter().enumerate() {
+                            let mut is_sel = state.selected_ids.contains(&c.id);
+                            let (_, c_col) = color_label(c.color);
+
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(row_w, TABLE_ROW_H),
+                                egui::Sense::click(),
+                            );
+                            let hovered = row_resp.hovered();
+                            paint_table_row_bg(ui, row_rect, idx, hovered, p);
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            let mut row_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(row_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            row_ui.spacing_mut().item_spacing.x = 0.0;
+
+                            let cb_changed = table_checkbox_cell(
+                                &mut row_ui,
+                                COL_CHECK_W,
+                                TABLE_ROW_H,
+                                &mut is_sel,
+                            );
+                            let toggled = cb_changed || row_resp.clicked();
+                            if row_resp.clicked() && !cb_changed {
+                                is_sel = !is_sel;
+                            }
+                            if toggled {
+                                if is_sel {
+                                    state.selected_ids.insert(c.id.clone());
+                                } else {
+                                    state.selected_ids.remove(&c.id);
+                                }
+                            }
+
+                            let name_col = c_col.unwrap_or(p.text);
+                            table_cell(&mut row_ui, col_name_w, TABLE_ROW_H, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&c.name).size(TextSize::SM).color(name_col),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            table_cell(&mut row_ui, col_type_w, TABLE_ROW_H, |ui| {
+                                draw_type_cell(ui, c.kind, p);
+                            });
+                            table_cell(&mut row_ui, col_server_w, TABLE_ROW_H, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(server_display(c))
+                                            .size(TextSize::SM)
+                                            .monospace()
+                                            .color(p.text_dim),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            table_cell(&mut row_ui, col_sec_w, TABLE_ROW_H, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(security_display(c))
+                                            .size(TextSize::SM)
+                                            .color(p.text_dim),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            table_cell(&mut row_ui, col_color_w, TABLE_ROW_H, |ui| {
+                                draw_color_cell(ui, c.color, p);
+                            });
+                            table_cell(&mut row_ui, col_last_w, TABLE_ROW_H, |ui| {
+                                let rel = format_relative_time(c.last_connected_at);
+                                let txt = if rel.is_empty() { "—" } else { &rel };
+                                ui.label(
+                                    RichText::new(txt).size(TextSize::SM).color(p.text_dim),
+                                );
+                            });
+                        }
+                    });
+            });
+
+        ui.add_space(Space::MD);
+        ui.label(RichText::new("Destination File:").size(TextSize::SM).color(p.text_dim));
+        ui.horizontal(|ui| {
+            let dest_w = ui.available_width() - 36.0;
+            widgets::clearable_text_edit(ui, &mut state.destination, Some(dest_w), |te| te);
+            if ui.button("📁").on_hover_text("Browse…").pointer().clicked() {
+                let (ext, filter_name) = match state.format {
+                    ExportFormat::DbGateZip => ("zip", "DbGate Config ZIP"),
+                    ExportFormat::RustDbEncrypted => ("json", "RustDB Encrypted Backup"),
+                    ExportFormat::NoSqlBoosterJson => ("json", "NoSQLBooster JSON"),
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(
+                        PathBuf::from(&state.destination)
+                            .file_name()
+                            .map_or_else(|| "export".to_string(), |s| s.to_string_lossy().into_owned()),
+                    )
+                    .add_filter(filter_name, &[ext])
+                    .save_file()
+                {
+                    state.destination = path.display().to_string();
+                }
+            }
+        });
+
+        ui.add_space(Space::SM);
+        ui.horizontal(|ui| {
+            ui.label("Format:");
+            let prev_fmt = state.format;
+            ui.radio_value(
+                &mut state.format,
+                ExportFormat::DbGateZip,
+                "DbGate ZIP (dbgateconfig.zip)",
+            );
+            ui.radio_value(
+                &mut state.format,
+                ExportFormat::RustDbEncrypted,
+                "RustDB Encrypted (Argon2id)",
+            );
+            ui.radio_value(
+                &mut state.format,
+                ExportFormat::NoSqlBoosterJson,
+                "NoSQLBooster JSON",
+            );
+            if state.format != prev_fmt {
+                state.destination = default_export_path(state.format);
+                state.error = None;
+            }
+        });
+
+        if state.format == ExportFormat::RustDbEncrypted {
+            ui.horizontal(|ui| {
+                ui.label("Archive Passphrase:");
+                widgets::clearable_text_edit(ui, &mut state.passphrase, Some(260.0), |te| {
+                    te.password(true).hint_text("Required for AES-256-GCM encryption")
+                });
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut state.clear_passwords,
+            "Do not export passwords and SSH tunnel credentials",
+        );
+        ui.checkbox(
+            &mut state.include_app_config,
+            "Include general configuration items for the application",
+        );
+        ui.checkbox(
+            &mut state.include_history,
+            "Include saved query history",
+        );
+
+        if let Some(err) = &state.error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).color(p.deleted));
+        }
+
+        ui.add_space(Space::MD);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Reset Options").pointer().clicked() {
+                state.clear_passwords = false;
+                state.include_app_config = true;
+                state.include_history = true;
+                state.selected_ids = connections.iter().map(|c| c.id.clone()).collect();
+            }
+            if ui.button("Clear Options").pointer().clicked() {
+                state.clear_passwords = false;
+                state.include_app_config = false;
+                state.include_history = false;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").pointer().clicked() {
+                    close = true;
+                }
+                let ok_btn = widgets::primary_button(ui, None, "OK, Export Sessions");
+                if ok_btn.clicked() {
+                    if state.selected_ids.is_empty() {
+                        state.error = Some("Select at least one connection to export.".into());
+                    } else if state.format == ExportFormat::RustDbEncrypted
+                        && state.passphrase.trim().is_empty()
+                    {
+                        state.error = Some("Enter a passphrase for RustDB Encrypted export.".into());
+                    } else {
+                        action = ExportModalAction::Export {
+                            selected_ids: state.selected_ids.clone(),
+                            destination: PathBuf::from(&state.destination),
+                            format: state.format,
+                            options: ExportOptions {
+                                format: Some(state.format),
+                                clear_passwords: state.clear_passwords,
+                                include_app_config: state.include_app_config,
+                                include_history: state.include_history,
+                                include_favorites: false,
+                                passphrase: state.passphrase.clone(),
+                            },
+                        };
+                    }
+                }
+                if ui.button("To URI (Clipboard)").pointer().clicked() {
+                    let uris: Vec<String> = connections
+                        .iter()
+                        .filter(|c| state.selected_ids.contains(&c.id))
+                        .map(|c| {
+                            format!(
+                                "// {}\n{}",
+                                c.name,
+                                connection_to_uri(c, !state.clear_passwords)
+                            )
+                        })
+                        .collect();
+                    action = ExportModalAction::CopyUris(uris.join("\n"));
+                }
+            });
+        });
+    });
+
+    if modal.should_close() || close {
+        state.open = false;
+        state.passphrase.clear();
+    }
+
+    action
+}
+
+pub fn show_import_modal(
+    ctx: &egui::Context,
+    state: &mut ImportConnectionsModal,
+    existing: &[ConnectionConfig],
+) -> ImportModalAction {
+    if !state.open {
+        return ImportModalAction::None;
+    }
+
+    let mut action = ImportModalAction::None;
+    let mut close = false;
+
+    let modal = egui::Modal::new(egui::Id::unique("import-connections-modal")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_min_width(680.0);
+        ui.set_max_width(780.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Import Connection Sessions")
+                    .size(TextSize::LG)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕").pointer().clicked() {
+                    close = true;
+                }
+            });
+        });
+        if let Some(path) = &state.source_path {
+            ui.label(
+                RichText::new(path.display().to_string())
+                    .size(TextSize::SM)
+                    .color(p.text_dim),
+            );
+        }
+        ui.add_space(Space::SM);
+
+        if state.needs_passphrase {
+            ui.label("This backup is encrypted with Argon2id + AES-256-GCM. Enter passphrase:");
+            ui.horizontal(|ui| {
+                let resp = widgets::clearable_text_edit(
+                    ui,
+                    &mut state.passphrase,
+                    Some(280.0),
+                    |te| te.password(true),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if widgets::primary_button(ui, None, "Unlock").clicked() || enter {
+                    state.try_parse();
+                }
+            });
+        }
+
+        if let Some(err) = &state.error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).color(p.deleted));
+        }
+
+        if let Some(bundle) = &state.bundle {
+            let fmt_label = match bundle.source_format {
+                ImportFormat::DbGateZip => "DbGate ZIP (dbgateconfig.zip)",
+                ImportFormat::NoSqlBoosterJson => "NoSQLBooster JSON",
+                ImportFormat::RustDbEncrypted => "RustDB Encrypted Backup",
+                ImportFormat::RustDbPlainJson => "RustDB JSON",
+                ImportFormat::MongoUriList => "MongoDB URI List",
+            };
+            let total = bundle.connections.len();
+            let selected_count = state.selected_indices.len();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Detected: {fmt_label} — {total} connections"))
+                        .size(TextSize::SM)
+                        .color(p.accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{selected_count} of {total} selected"))
+                            .size(TextSize::SM)
+                            .color(p.text_dim),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+
+            let all_sel = total > 0 && selected_count == total;
+
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(Radius::MD)
+                .inner_margin(0.0)
+                .show(ui, |ui| {
+                    let table_w = ui.available_width();
+                    let col_type_w = 92.0;
+                    let col_status_w = 84.0;
+                    let scrollbar_reserve = 12.0;
+                    let rem = (table_w - COL_CHECK_W - col_type_w - col_status_w - scrollbar_reserve)
+                        .max(200.0);
+                    let col_name_w = (rem * 0.56).floor();
+                    let col_server_w = (rem - col_name_w).max(100.0);
+
+                    // Header row
+                    let (hdr_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(table_w, TABLE_HDR_H),
+                        egui::Sense::hover(),
+                    );
+                    paint_table_header_bg(ui, hdr_rect, p);
+                    let mut hdr_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(hdr_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    hdr_ui.spacing_mut().item_spacing.x = 0.0;
+
+                    let mut checked = all_sel;
+                    if table_checkbox_cell(&mut hdr_ui, COL_CHECK_W, TABLE_HDR_H, &mut checked) {
+                        if checked {
+                            state.selected_indices = (0..total).collect();
+                        } else {
+                            state.selected_indices.clear();
+                        }
+                    }
+                    table_header_label(&mut hdr_ui, col_name_w, "Name", p);
+                    table_header_label(&mut hdr_ui, col_type_w, "Type", p);
+                    table_header_label(&mut hdr_ui, col_server_w, "Server", p);
+                    table_header_label(&mut hdr_ui, col_status_w, "Status", p);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let row_w = ui.available_width();
+                            for (idx, c) in bundle.connections.iter().enumerate() {
+                                let mut is_sel = state.selected_indices.contains(&idx);
+                                let exists = existing
+                                    .iter()
+                                    .any(|e| e.id == c.id || (!c.name.is_empty() && e.name == c.name));
+
+                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                    egui::vec2(row_w, TABLE_ROW_H),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = row_resp.hovered();
+                                paint_table_row_bg(ui, row_rect, idx, hovered, p);
+                                if hovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+
+                                let mut row_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(row_rect)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                );
+                                row_ui.spacing_mut().item_spacing.x = 0.0;
+
+                                let cb_changed = table_checkbox_cell(
+                                    &mut row_ui,
+                                    COL_CHECK_W,
+                                    TABLE_ROW_H,
+                                    &mut is_sel,
+                                );
+                                let toggled = cb_changed || row_resp.clicked();
+                                if row_resp.clicked() && !cb_changed {
+                                    is_sel = !is_sel;
+                                }
+                                if toggled {
+                                    if is_sel {
+                                        state.selected_indices.insert(idx);
+                                    } else {
+                                        state.selected_indices.remove(&idx);
+                                    }
+                                }
+
+                                table_cell(&mut row_ui, col_name_w, TABLE_ROW_H, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&c.name)
+                                                .size(TextSize::SM)
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                table_cell(&mut row_ui, col_type_w, TABLE_ROW_H, |ui| {
+                                    draw_type_cell(ui, c.kind, p);
+                                });
+                                table_cell(&mut row_ui, col_server_w, TABLE_ROW_H, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(server_display(c))
+                                                .size(TextSize::SM)
+                                                .monospace()
+                                                .color(p.text_dim),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                table_cell(&mut row_ui, col_status_w, TABLE_ROW_H, |ui| {
+                                    if exists {
+                                        draw_status_pill(ui, "Exists", p.modified);
+                                    } else {
+                                        draw_status_pill(ui, "New", p.accent);
+                                    }
+                                });
+                            }
+                        });
+                });
+
+            if !bundle.warnings.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{} warning(s) while reading", bundle.warnings.len()))
+                        .size(TextSize::SM)
+                        .color(p.modified),
+                );
+            }
+
+            ui.add_space(Space::SM);
+            ui.horizontal(|ui| {
+                ui.label("On conflict:");
+                ui.radio_value(&mut state.conflict_strategy, ConflictStrategy::Skip, "Skip");
+                ui.radio_value(
+                    &mut state.conflict_strategy,
+                    ConflictStrategy::Overwrite,
+                    "Overwrite",
+                );
+                ui.radio_value(
+                    &mut state.conflict_strategy,
+                    ConflictStrategy::Rename,
+                    "Rename (keep both)",
+                );
+            });
+        }
+
+        ui.add_space(Space::MD);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").pointer().clicked() {
+                    close = true;
+                }
+                if let Some(bundle) = &state.bundle {
+                    let count = state.selected_indices.len();
+                    if widgets::primary_button(ui, None, &format!("Import {count} Connections"))
+                        .clicked()
+                        && count > 0
+                    {
+                        let chosen: Vec<ConnectionConfig> = bundle
+                            .connections
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| state.selected_indices.contains(idx))
+                            .map(|(_, c)| c.clone())
+                            .collect();
+                        action = ImportModalAction::Import {
+                            connections: chosen,
+                            strategy: state.conflict_strategy,
+                        };
+                    }
+                }
+            });
+        });
+    });
+
+    if modal.should_close() || close {
+        state.open = false;
+        state.passphrase.clear();
+        state.raw_bytes.clear();
+    }
+
+    action
+}

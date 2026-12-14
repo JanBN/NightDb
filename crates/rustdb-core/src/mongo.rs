@@ -1305,6 +1305,14 @@ impl<'a> MongoParser<'a> {
                 let ctor = self.parse_ident()?;
                 self.parse_ctor(&ctor)
             }
+            "mb" => {
+                self.skip_ws_and_comments(false);
+                if self.peek() == Some(b'.') {
+                    self.parse_mb_helper()
+                } else {
+                    Err("Unexpected identifier `mb`".to_string())
+                }
+            }
             other => {
                 self.skip_ws_and_comments(false);
                 if self.peek() == Some(b'(') {
@@ -1313,6 +1321,51 @@ impl<'a> MongoParser<'a> {
                     Err(format!("Unexpected identifier `{other}`"))
                 }
             }
+        }
+    }
+
+    /// Parse NoSQLBooster `mb.regex.<fn>(text[, caseSensitive])` helper calls.
+    fn parse_mb_helper(&mut self) -> Result<MongoValue, String> {
+        self.expect_char(b'.')?;
+        let ns = self.parse_ident()?;
+        if ns != "regex" {
+            return Err(format!("Unsupported `mb.{ns}` helper"));
+        }
+        self.expect_char(b'.')?;
+        let method = self.parse_ident()?;
+        let args = self.parse_arg_list()?;
+
+        let text = match args.first() {
+            Some(MongoValue::String(s)) => s.as_str(),
+            _ => {
+                return Err(format!(
+                    "mb.regex.{method}() expects a string as its first argument"
+                ))
+            }
+        };
+        let options = match args.get(1) {
+            Some(MongoValue::Boolean(true)) => String::new(),
+            Some(MongoValue::String(opts)) => opts.clone(),
+            _ => "i".to_string(),
+        };
+        let escaped = escape_regex_body(text);
+
+        let (pattern, negated) = match method.as_str() {
+            "contains" => (escaped, false),
+            "startsWith" => (format!("^{escaped}"), false),
+            "endsWith" => (format!("{escaped}$"), false),
+            "exact" => (format!("^{escaped}$"), false),
+            "notContains" => (escaped, true),
+            "notStartsWith" => (format!("^{escaped}"), true),
+            "notEndsWith" => (format!("{escaped}$"), true),
+            other => return Err(format!("Unsupported `mb.regex.{other}` helper")),
+        };
+
+        let re = MongoValue::Regex { pattern, options };
+        if negated {
+            Ok(MongoValue::Document(vec![("$not".to_string(), re)]))
+        } else {
+            Ok(re)
         }
     }
 
@@ -3522,5 +3575,63 @@ mod tests {
         assert_eq!(w_rem.len(), 1);
         assert!(w_rem[0].is_id_change);
         assert_eq!(w_rem[0].new_type, "missing");
+    }
+
+    #[test]
+    fn parses_nosqlbooster_mb_regex_and_vqb_regex_equivalently() {
+        let nb_script = r#"
+            db.dustbinCollectionPlanStates_20260630.find({
+                "collectionPlace.address": mb.regex.contains("a")
+            }).sort({ _id: -1 })
+        "#;
+        let vqb_script = r#"
+            db.dustbinCollectionPlanStates_20260630.find({ "collectionPlace.address": /a/i })
+              .sort({ _id: -1 })
+              .limit(50)
+        "#;
+
+        let nb_cmds = parse_mongo_script(nb_script).expect("mb.regex.contains should parse");
+        let vqb_cmds = parse_mongo_script(vqb_script).expect("/a/i should parse");
+        assert_eq!(nb_cmds.len(), 1);
+        assert_eq!(vqb_cmds.len(), 1);
+
+        match (&nb_cmds[0], &vqb_cmds[0]) {
+            (
+                MongoCommand::Find {
+                    collection: c1,
+                    filter: f1,
+                    sort: s1,
+                    ..
+                },
+                MongoCommand::Find {
+                    collection: c2,
+                    filter: f2,
+                    sort: s2,
+                    limit: l2,
+                    ..
+                },
+            ) => {
+                assert_eq!(c1, "dustbinCollectionPlanStates_20260630");
+                assert_eq!(c2, "dustbinCollectionPlanStates_20260630");
+                assert_eq!(f1, f2);
+                assert_eq!(s1, s2);
+                assert_eq!(*l2, Some(50));
+            }
+            other => panic!("unexpected commands: {other:?}"),
+        }
+
+        let state = MongoVqbState::from_mongo_script(nb_script)
+            .expect("from_mongo_script should parse mb.regex.contains");
+        assert_eq!(state.collection, "dustbinCollectionPlanStates_20260630");
+        assert_eq!(state.sort, "-_id");
+        assert_eq!(state.root.rules.len(), 1);
+        match &state.root.rules[0] {
+            MongoVqbNode::Rule(r) => {
+                assert_eq!(r.field, "collectionPlace.address");
+                assert_eq!(r.op, MongoVqbOp::Contains);
+                assert_eq!(r.value, "a");
+            }
+            _ => panic!("expected rule"),
+        }
     }
 }

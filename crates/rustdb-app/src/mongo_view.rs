@@ -7,6 +7,7 @@ use rustdb_core::model::{IndexInfo, QueryResult};
 use rustdb_core::mongo::MongoValue;
 
 use crate::theme::{Palette, Radius, Space, TextSize};
+use crate::widgets;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum MongoViewMode {
@@ -212,11 +213,9 @@ pub fn show_mongo_results(
                 ui.separator();
 
                 // Search filter
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.search)
-                        .hint_text("Filter…")
-                        .desired_width(110.0),
-                );
+                widgets::clearable_text_edit(ui, &mut state.search, Some(110.0), |te| {
+                    te.hint_text("Filter…")
+                });
 
                 if state.mode == MongoViewMode::Tree {
                     if ui.button("Expand").on_hover_text("Expand All").clicked() {
@@ -768,11 +767,10 @@ fn show_table_mode(
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.columns_search)
-                    .hint_text("Filter columns…")
-                    .desired_width(ui.available_width() - 4.0),
-            );
+            let col_w = ui.available_width() - 4.0;
+            widgets::clearable_text_edit(ui, &mut state.columns_search, Some(col_w), |te| {
+                te.hint_text("Filter columns…")
+            });
         });
         ui.horizontal(|ui| {
             if ui.small_button("All").clicked() {

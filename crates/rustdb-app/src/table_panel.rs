@@ -83,24 +83,44 @@ fn body(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 
 pub fn show(
     ui: &mut Ui,
-    state: &mut TablePanel,
     tab: &mut TableTab,
     relations: &Relations,
     actions: &mut Vec<TableAction>,
 ) {
+    let mut state = std::mem::take(&mut tab.panel);
     let p = Palette::of(ui);
     let height = ui.available_height();
     let plain = || Frame::new().fill(p.panel_bg);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
+    let min_filters = if state.filters_open {
+        HEADER_H + 24.0
+    } else {
+        HEADER_H
+    };
+    let min_refs = if state.references_open {
+        (HEADER_H + 28.0).min((height * 0.30).max(HEADER_H))
+    } else {
+        HEADER_H
+    };
+    let min_cols = if state.columns_open {
+        (HEADER_H + 32.0).min((height * 0.40).max(HEADER_H))
+    } else {
+        HEADER_H
+    };
+    let max_cols = (height - min_refs - min_filters).max(min_cols);
+    let max_refs = (height * 0.6)
+        .max(min_refs)
+        .min((height - min_cols - min_filters).max(min_refs));
+
     // Columns on top, references at the bottom, filters take what is left.
-    let columns_id = Id::unique(("panel-columns", state.columns_open));
+    let columns_id = Id::unique(("panel-columns", tab.id, state.columns_open));
     let columns = egui::Panel::top(columns_id).frame(plain());
     let columns = if state.columns_open {
         columns
             .resizable(true)
-            .default_size(height * 0.48)
-            .size_range(90.0..=(height - 140.0).max(90.0))
+            .default_size((height * 0.48).clamp(min_cols, max_cols))
+            .size_range(min_cols..=max_cols)
     } else {
         columns.resizable(false).exact_size(HEADER_H)
     };
@@ -109,17 +129,17 @@ pub fn show(
             state.columns_open = !state.columns_open;
         }
         if state.columns_open {
-            body(ui, |ui| columns_section(ui, state, tab));
+            body(ui, |ui| columns_section(ui, &mut state, tab));
         }
     });
 
-    let references_id = Id::unique(("panel-references", state.references_open));
+    let references_id = Id::unique(("panel-references", tab.id, state.references_open));
     let references = egui::Panel::bottom(references_id).frame(plain());
     let references = if state.references_open {
         references
             .resizable(true)
-            .default_size(height * 0.24)
-            .size_range(60.0..=(height * 0.6).max(60.0))
+            .default_size((height * 0.24).clamp(min_refs, max_refs))
+            .size_range(min_refs..=max_refs)
     } else {
         references.resizable(false).exact_size(HEADER_H)
     };
@@ -143,15 +163,14 @@ pub fn show(
                 filters_section(ui, tab, actions);
             }
         });
+    tab.panel = state;
 }
 
 fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
     let p = Palette::of(ui);
-    ui.add(
-        egui::TextEdit::singleline(&mut state.search)
-            .hint_text("Search columns…")
-            .desired_width(f32::INFINITY),
-    );
+    widgets::clearable_text_edit(ui, &mut state.search, Some(f32::INFINITY), |te| {
+        te.hint_text("Search columns…")
+    });
     ui.horizontal(|ui| {
         if ui.small_button("Show all").clicked() {
             tab.grid.hidden.iter_mut().for_each(|h| *h = false);
@@ -180,6 +199,7 @@ fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
     // Where the dragged columns would land: (column to put them before, line y).
     let mut drop_at: Option<(Option<usize>, f32)> = None;
     let list = egui::ScrollArea::vertical()
+        .id_salt(("cols-scroll", tab.id))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, order.len(), |ui, range| {
             for &col in &order[range] {
@@ -356,6 +376,7 @@ fn filtered_columns(tab: &TableTab) -> Vec<String> {
 fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let p = Palette::of(ui);
     egui::ScrollArea::vertical()
+        .id_salt(("filters-scroll", tab.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             body(ui, |ui| {
@@ -364,11 +385,14 @@ fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableActio
                         .size(TextSize::XS)
                         .color(p.text_dim),
                 );
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut tab.search)
-                        .id(Id::unique(("panel-search", tab.id)))
-                        .hint_text("Search all columns…")
-                        .desired_width(f32::INFINITY),
+                let search = widgets::clearable_text_edit(
+                    ui,
+                    &mut tab.search,
+                    Some(f32::INFINITY),
+                    |te| {
+                        te.id(Id::unique(("panel-search", tab.id)))
+                            .hint_text("Search all columns…")
+                    },
                 );
                 if search.lost_focus() && tab.search != tab.applied_search {
                     apply_filters(tab, false, actions);
@@ -383,15 +407,39 @@ fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableActio
                                 .clicked();
                         });
                     });
+                    let col_class = tab
+                        .columns
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map_or(rustdb_core::model::TypeClass::Other, |c| c.class());
                     let text = tab.filters.entry(name.clone()).or_default();
                     let active = !text.trim().is_empty();
-                    let input = ui.add(
-                        egui::TextEdit::singleline(text)
-                            .id(Id::unique(("panel-filter", tab.id, &name)))
-                            .hint_text("e.g. ^abc, >10, NULL")
-                            .desired_width(f32::INFINITY),
+                    let validation_err = if active {
+                        rustdb_core::filter::validate_filter(text, col_class).err()
+                    } else {
+                        None
+                    };
+                    let invalid = validation_err.is_some();
+                    let mut input = widgets::clearable_text_edit(
+                        ui,
+                        text,
+                        Some(f32::INFINITY),
+                        |te| {
+                            te.id(Id::unique(("panel-filter", tab.id, &name)))
+                                .hint_text("e.g. ^abc, >10, NULL")
+                        },
                     );
-                    if active {
+                    if let Some(err) = &validation_err {
+                        input = input.on_hover_text(err);
+                    }
+                    if invalid {
+                        ui.painter().rect_stroke(
+                            input.rect,
+                            Radius::MD,
+                            egui::Stroke::new(1.5, p.deleted),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if active {
                         ui.painter().rect_stroke(
                             input.rect,
                             Radius::MD,
@@ -403,7 +451,7 @@ fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableActio
                         tab.filters.remove(&name);
                         tab.panel_filters.retain(|n| n != &name);
                     }
-                    if remove || input.lost_focus() {
+                    if remove || (input.lost_focus() && !invalid) {
                         apply_filters(tab, false, actions);
                     }
                 }
@@ -436,6 +484,7 @@ fn references_section(
 ) {
     let p = Palette::of(ui);
     egui::ScrollArea::vertical()
+        .id_salt(("refs-scroll", tab.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             body(ui, |ui| {
@@ -555,9 +604,12 @@ fn reference_row(
     let tip = format!("{} ({})\n{action_tip}", link.table, hint_text);
     if response.on_hover_text(tip).clicked() {
         actions.push(if selected {
-            TableAction::CloseDetail
+            TableAction::CloseDetail { parent_id: tab.id }
         } else {
-            TableAction::OpenDetail(link.clone())
+            TableAction::OpenDetail {
+                parent_id: tab.id,
+                link: link.clone(),
+            }
         });
     }
 }

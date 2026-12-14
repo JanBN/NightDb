@@ -3,6 +3,7 @@
 mod backend;
 mod catalog;
 mod config;
+mod conn_transfer_dialog;
 mod dialogs;
 mod editor;
 mod er_diagram_view;
@@ -59,6 +60,9 @@ pub enum Confirm {
     Reload { tab: u64, count: usize },
     CloseTab { tab: u64, count: usize },
     DeleteConnection { id: String, name: String },
+    DropMongoCollections { key: SessionKey, names: Vec<String> },
+    ClearMongoCollections { key: SessionKey, names: Vec<String> },
+    DropMongoDatabase { key: SessionKey },
     Quit,
 }
 
@@ -70,6 +74,18 @@ pub struct Review {
     pub changes: Vec<RowChange>,
     pub committing: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MongoClipboard {
+    Collections {
+        key: SessionKey,
+        names: Vec<String>,
+        views: Vec<String>,
+    },
+    Database {
+        key: SessionKey,
+    },
 }
 
 pub struct RustDbApp {
@@ -93,7 +109,7 @@ pub struct RustDbApp {
     pub show_sidebar: bool,
     /// The columns / filters / references sidebar of table tabs.
     pub show_table_panel: bool,
-    pub table_panel: table_panel::TablePanel,
+    pub table_panel_width: f32,
     pub show_sql_log: bool,
     pub settings: AppSettings,
     pub settings_modal: SettingsModal,
@@ -109,7 +125,10 @@ pub struct RustDbApp {
     pub mongo_vqb: mongo_query_builder::MongoQueryBuilderDialog,
     pub mongo_copy_dlg: mongo_copy_dialog::MongoCopyDialog,
     pub mongo_doc_dlg: mongo_doc_dialog::MongoDocDialog,
-    pub mongo_clipboard: Option<(SessionKey, Vec<String>)>,
+    pub mongo_clipboard: Option<MongoClipboard>,
+    pub mongo_prompt: Option<dialogs::MongoPromptDialog>,
+    pub export_modal: conn_transfer_dialog::ExportConnectionsModal,
+    pub import_modal: conn_transfer_dialog::ImportConnectionsModal,
     pub last_workspace_save: Instant,
     pub last_workspace_json: String,
 }
@@ -172,7 +191,7 @@ impl RustDbApp {
             sql_log: Vec::new(),
             show_sidebar: true,
             show_table_panel: true,
-            table_panel: Default::default(),
+            table_panel_width: 250.0,
             show_sql_log: false,
             settings,
             settings_modal: SettingsModal::default(),
@@ -189,6 +208,9 @@ impl RustDbApp {
             mongo_copy_dlg: Default::default(),
             mongo_doc_dlg: Default::default(),
             mongo_clipboard: None,
+            mongo_prompt: None,
+            export_modal: Default::default(),
+            import_modal: Default::default(),
             last_workspace_save: Instant::now(),
             last_workspace_json: String::new(),
         };
@@ -231,6 +253,8 @@ impl RustDbApp {
         self.form.is_some()
             || self.review.is_some()
             || self.confirm.is_some()
+            || self.export_modal.open
+            || self.import_modal.open
             || self.quick_open.is_some()
             || self.settings_modal.open
             || self.mongo_vqb.open

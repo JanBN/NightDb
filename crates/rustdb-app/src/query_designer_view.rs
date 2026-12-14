@@ -808,24 +808,12 @@ fn diagram_canvas(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSche
             vec2(overlay_w, 26.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(overlay_rect), |ui| {
-            Frame::new()
-                .fill(p.panel_bg.gamma_multiply(0.92))
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(Radius::SM)
-                .inner_margin(Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut tab.column_filter)
-                                .hint_text("Filter columns…")
-                                .desired_width((overlay_w - 28.0).max(60.0))
-                                .frame(Frame::NONE),
-                        );
-                        if !tab.column_filter.is_empty() && ui.small_button("×").clicked() {
-                            tab.column_filter.clear();
-                        }
-                    });
-                });
+            widgets::clearable_text_edit(
+                ui,
+                &mut tab.column_filter,
+                Some(overlay_w),
+                |te| te.hint_text("Filter columns…"),
+            );
         });
     }
 }
@@ -964,10 +952,11 @@ fn columns_grid(ui: &mut Ui, tab: &mut QueryDesignerTab) {
 
                                 // Column / Expression
                                 if col.is_custom_expression {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut col.custom_expression)
-                                            .hint_text("e.g. COUNT(*) or a + b")
-                                            .desired_width(150.0),
+                                    widgets::clearable_text_edit(
+                                        ui,
+                                        &mut col.custom_expression,
+                                        Some(150.0),
+                                        |te| te.hint_text("e.g. COUNT(*) or a + b"),
                                     );
                                 } else {
                                     ui.label(&col.column_name);
@@ -988,9 +977,11 @@ fn columns_grid(ui: &mut Ui, tab: &mut QueryDesignerTab) {
                                 ui.checkbox(&mut col.is_output, "");
 
                                 // Alias
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut col.alias)
-                                        .desired_width(90.0),
+                                widgets::clearable_text_edit(
+                                    ui,
+                                    &mut col.alias,
+                                    Some(90.0),
+                                    |te| te,
                                 );
 
                                 // Group by
@@ -1099,13 +1090,13 @@ fn filter_cell(ui: &mut Ui, value: &mut String, hint: &str) {
     } else {
         validate_filter_text(value).err()
     };
-    let mut te = egui::TextEdit::singleline(value)
-        .hint_text(hint)
-        .desired_width(110.0);
-    if err.is_some() {
-        te = te.text_color(p.deleted);
-    }
-    let resp = ui.add(te);
+    let resp = widgets::clearable_text_edit(ui, value, Some(110.0), |te| {
+        let mut te = te.hint_text(hint);
+        if err.is_some() {
+            te = te.text_color(p.deleted);
+        }
+        te
+    });
     if let Some(e) = err {
         resp.on_hover_text(format!("Filter syntax error: {e}"));
     }
@@ -1271,10 +1262,11 @@ fn add_table_window(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSc
         .resizable(true)
         .default_size(vec2(300.0, 360.0))
         .show(ui.ctx(), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut tab.add_table_search)
-                    .hint_text("Search tables & views…")
-                    .desired_width(f32::INFINITY),
+            widgets::clearable_text_edit(
+                ui,
+                &mut tab.add_table_search,
+                Some(f32::INFINITY),
+                |te| te.hint_text("Search tables & views…"),
             );
             ui.add_space(6.0);
             let q = tab.add_table_search.trim().to_ascii_lowercase();
@@ -1311,7 +1303,7 @@ fn alias_editor_window(ui: &mut Ui, tab: &mut QueryDesignerTab) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.label("Alias:");
-            let resp = ui.text_edit_singleline(&mut tab.alias_draft);
+            let resp = widgets::clearable_text_edit(ui, &mut tab.alias_draft, None, |te| te);
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(6.0);
             ui.horizontal(|ui| {

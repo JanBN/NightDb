@@ -5,6 +5,7 @@ use crate::fonts::semibold;
 use crate::markdown::{self, Block};
 use crate::open_vsx::{self, OpenVsxThemeExt, SearchPage, SortBy};
 use crate::theme::{DARK, LIGHT, Palette, Radius, Space, TextSize, ThemeMode};
+use crate::widgets;
 use crate::vscode_theme::{
     LoadedTheme, ThemeKind, ThemeSource, delete_theme_pack, install_json_file,
     install_vsix_bytes, list_installed_themes, load_theme_by_id, preview_vsix_bytes, themes_dir,
@@ -817,23 +818,19 @@ impl RustDbApp {
                 {
                     trigger_search = true;
                 }
-                if has_query
-                    && ui
-                        .small_button("×")
-                        .on_hover_text("Clear search")
-                        .pointer()
-                        .clicked()
-                {
-                    self.theme_browser.search_query.clear();
+                let edit_w = ui.available_width().max(60.0);
+                let resp = widgets::clearable_text_edit(
+                    ui,
+                    &mut self.theme_browser.search_query,
+                    Some(edit_w),
+                    |te| {
+                        te.id(egui::Id::unique("themes-search-input"))
+                            .hint_text("Search themes…")
+                    },
+                );
+                if has_query && self.theme_browser.search_query.is_empty() {
                     trigger_search = true;
                 }
-                let edit_w = ui.available_width().max(60.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.theme_browser.search_query)
-                        .id(egui::Id::unique("themes-search-input"))
-                        .hint_text("Search themes…")
-                        .desired_width(edit_w),
-                );
                 search_focused = resp.has_focus();
                 if resp.changed() {
                     if self.theme_browser.filter != ThemeFilter::InstalledOnly {

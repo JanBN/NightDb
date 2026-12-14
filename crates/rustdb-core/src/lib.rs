@@ -1,4 +1,6 @@
 pub mod changes;
+pub mod conn_crypto;
+pub mod conn_transfer;
 pub mod driver;
 pub mod er_diagram;
 pub mod export;
@@ -8,3 +10,4 @@ pub mod mongo;
 pub mod query_designer;
 pub mod search;
 pub mod sql;
+pub mod write_guard;

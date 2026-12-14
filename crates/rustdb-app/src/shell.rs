@@ -16,14 +16,14 @@ use crate::grid::GridModel;
 use crate::query_designer_view::{self, QueryDesignerAction};
 use crate::query_view::{self, QueryAction};
 use crate::quick_open::{self, Pick, QuickOpen};
-use crate::settings::render_settings_modal;
+use crate::settings::{render_connection_organizer_modal, render_settings_modal};
 use crate::sidebar::{self, SidebarAction};
 use crate::state::*;
-use crate::table_view::{self, Relations, TableAction};
+use crate::table_view::{self, TableAction};
 use crate::tabs::{TabBarContext, contrasting_fg};
 use crate::theme::{Palette, Radius, Space, TabColor, TextSize, ThemeMode};
 use crate::widgets::{self, Icon};
-use crate::{Confirm, RustDbApp, config, inspector, table_panel};
+use crate::{Confirm, RustDbApp, config, inspector};
 
 const ACTIVITY_W: f32 = 44.0;
 const TOAST_TIME: Duration = Duration::from_secs(4);
@@ -151,7 +151,6 @@ impl RustDbApp {
             }
             self.handle_explorer_file_drop(&ctx, explorer.response.rect, p);
         }
-        self.table_sidebar(ui);
         if self.inspector.open {
             egui::Panel::right("inspector")
                 .default_size(340.0)
@@ -476,40 +475,6 @@ impl RustDbApp {
         })
     }
 
-    /// Second sidebar, shown while a table tab is active.
-    fn table_sidebar(&mut self, ui: &mut Ui) {
-        if !self.show_table_panel || self.theme_browser.open {
-            return;
-        }
-        let Some(id) = self.active_table() else {
-            return;
-        };
-        let p = Palette::of(ui);
-        let mut actions = Vec::new();
-        egui::Panel::left("table-panel")
-            .default_size(250.0)
-            .size_range(200.0..=480.0)
-            .resizable(true)
-            .frame(bar(p, 0, 0))
-            .show(ui, |ui| {
-                let Some(WorkspaceTab::Table(tab)) = self.tabs.iter_mut().find(|t| t.id() == id)
-                else {
-                    return;
-                };
-                let relations = self
-                    .sessions
-                    .get(&tab.target.key)
-                    .map_or_else(
-                        || Relations { links: Vec::new() },
-                        |s| Relations::of(&tab.table, &s.schema.tables),
-                    );
-                table_panel::show(ui, &mut self.table_panel, tab, &relations, &mut actions);
-            });
-        for action in actions {
-            self.table_action(id, action);
-        }
-    }
-
     fn status_bar_key(&self) -> Option<SessionKey> {
         if self.settings.show_only_tabs_from_selected_db {
             self.sidebar
@@ -726,7 +691,14 @@ impl RustDbApp {
             WorkspaceTab::Table(t) => {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
-                    table_view::show(ui, t, &mut table_actions);
+                    table_view::show(
+                        ui,
+                        t,
+                        self.show_table_panel,
+                        &mut self.table_panel_width,
+                        &schema.tables,
+                        &mut table_actions,
+                    );
                 });
             }
             WorkspaceTab::Query(q) => {
@@ -873,6 +845,21 @@ impl RustDbApp {
             SidebarAction::ToggleReadOnly(id) => {
                 if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
                     c.read_only = !c.read_only;
+                    let ro = c.read_only;
+                    for tab in &mut self.tabs {
+                        match tab {
+                            WorkspaceTab::Table(t) if t.target.key.conn_id == id => {
+                                t.target.read_only = ro;
+                            }
+                            WorkspaceTab::Query(q) if q.target.key.conn_id == id => {
+                                q.target.read_only = ro;
+                            }
+                            WorkspaceTab::QueryDesigner(d) if d.target.key.conn_id == id => {
+                                d.target.read_only = ro;
+                            }
+                            _ => {}
+                        }
+                    }
                     self.save_connections();
                 }
             }
@@ -887,6 +874,15 @@ impl RustDbApp {
                     c.group = group;
                     self.save_connections();
                 }
+            }
+            SidebarAction::SetEnvironment(id, env) => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                    c.environment = env;
+                    self.save_connections();
+                }
+            }
+            SidebarAction::OpenOrganizer => {
+                self.settings_modal.open_organizer = true;
             }
             SidebarAction::PromptNewGroupFor(id) => {
                 self.group_dialog = Some(GroupDialog {
@@ -981,6 +977,10 @@ impl RustDbApp {
                 }
                 self.settings.connection_view.group_meta.remove(&group);
                 self.settings.connection_view.collapsed_groups.remove(&group);
+                self.settings
+                    .connection_view
+                    .group_order
+                    .retain(|g| g != &group);
                 self.settings.save();
                 if changed {
                     self.save_connections();
@@ -1029,6 +1029,66 @@ impl RustDbApp {
                     self.disconnect(&conn_id);
                 }
             }
+            SidebarAction::ConnectSubGroup(group, kind) => {
+                let ids: Vec<String> = self
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        let g = c.group.trim();
+                        let group_match = if group == "Ungrouped" {
+                            g.is_empty()
+                        } else {
+                            g == group
+                        };
+                        group_match && c.kind == kind
+                    })
+                    .map(|c| c.id.clone())
+                    .collect();
+                for conn_id in ids {
+                    let key = SessionKey {
+                        conn_id,
+                        database: String::new(),
+                    };
+                    if !self.sessions.contains_key(&key) {
+                        self.connect(key);
+                    }
+                }
+            }
+            SidebarAction::DisconnectSubGroup(group, kind) => {
+                let ids: Vec<String> = self
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        let g = c.group.trim();
+                        let group_match = if group == "Ungrouped" {
+                            g.is_empty()
+                        } else {
+                            g == group
+                        };
+                        group_match && c.kind == kind
+                    })
+                    .map(|c| c.id.clone())
+                    .collect();
+                for conn_id in ids {
+                    self.disconnect(&conn_id);
+                }
+            }
+            SidebarAction::ConnectIds(ids) => {
+                for conn_id in ids {
+                    let key = SessionKey {
+                        conn_id,
+                        database: String::new(),
+                    };
+                    if !self.sessions.contains_key(&key) {
+                        self.connect(key);
+                    }
+                }
+            }
+            SidebarAction::DisconnectIds(ids) => {
+                for conn_id in ids {
+                    self.disconnect(&conn_id);
+                }
+            }
             SidebarAction::MoveConnection(id, delta) => {
                 // Ensure sort_order is initialized sequentially before swapping.
                 for (idx, c) in self.connections.iter_mut().enumerate() {
@@ -1045,6 +1105,120 @@ impl RustDbApp {
                         }
                         self.save_connections();
                     }
+                }
+            }
+            SidebarAction::MoveConnectionToGroup { id, group } => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id)
+                    && c.group.trim() != group.trim()
+                {
+                    c.group = group;
+                    self.save_connections();
+                }
+            }
+            SidebarAction::MoveConnectionRelative {
+                id,
+                target_id,
+                after,
+            } => {
+                if let Some(target_group) = self
+                    .connections
+                    .iter()
+                    .find(|c| c.id == target_id)
+                    .map(|c| c.group.clone())
+                    && let Some(src_idx) = self.connections.iter().position(|c| c.id == id)
+                {
+                    let mut moved = self.connections.remove(src_idx);
+                    moved.group = target_group;
+                    if let Some(dst_idx) = self.connections.iter().position(|c| c.id == target_id) {
+                        let insert_idx = dst_idx + usize::from(after);
+                        self.connections.insert(insert_idx, moved);
+                    } else {
+                        self.connections.push(moved);
+                    }
+                    for (idx, c) in self.connections.iter_mut().enumerate() {
+                        c.sort_order = idx as i32;
+                    }
+                    if self.settings.connection_view.sort_by
+                        != crate::settings::ConnectionSortBy::Manual
+                    {
+                        self.settings.connection_view.sort_by =
+                            crate::settings::ConnectionSortBy::Manual;
+                        self.settings.save();
+                    }
+                    self.save_connections();
+                }
+            }
+            SidebarAction::ReorderGroup {
+                group,
+                target_group,
+                after,
+            } => {
+                let mut order = crate::sidebar::ordered_group_names(
+                    &self.connections,
+                    &self.sessions,
+                    &self.settings.connection_view,
+                );
+                if let Some(src) = order.iter().position(|g| g == &group) {
+                    let moved = order.remove(src);
+                    if let Some(dst) = order.iter().position(|g| g == &target_group) {
+                        order.insert(dst + usize::from(after), moved);
+                    } else {
+                        order.push(moved);
+                    }
+                    self.settings.connection_view.group_order = order;
+                    self.settings.save();
+                }
+            }
+            SidebarAction::MoveGroupDelta(group, delta) => {
+                let mut order = crate::sidebar::ordered_group_names(
+                    &self.connections,
+                    &self.sessions,
+                    &self.settings.connection_view,
+                );
+                if let Some(pos) = order.iter().position(|g| g == &group) {
+                    let target = (pos as isize + delta as isize)
+                        .clamp(0, order.len().saturating_sub(1) as isize)
+                        as usize;
+                    if target != pos {
+                        order.swap(pos, target);
+                        self.settings.connection_view.group_order = order;
+                        self.settings.save();
+                    }
+                }
+            }
+            SidebarAction::ReorderEngine {
+                kind,
+                target_kind,
+                after,
+            } => {
+                let all_kinds = [
+                    rustdb_core::model::DbKind::Sqlite,
+                    rustdb_core::model::DbKind::Postgres,
+                    rustdb_core::model::DbKind::Mysql,
+                    rustdb_core::model::DbKind::Mssql,
+                    rustdb_core::model::DbKind::Mongo,
+                ];
+                let existing = &self.settings.connection_view.engine_order;
+                let mut order: Vec<rustdb_core::model::DbKind> = all_kinds.to_vec();
+                order.sort_by(|a, b| {
+                    let pa = existing.iter().position(|k| k == a);
+                    let pb = existing.iter().position(|k| k == b);
+                    match (pa, pb) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.label().cmp(b.label()),
+                    }
+                });
+                if let Some(src) = order.iter().position(|k| *k == kind) {
+                    let moved = order.remove(src);
+                    if let Some(dst) = order.iter().position(|k| *k == target_kind) {
+                        order.insert(dst + usize::from(after), moved);
+                    } else {
+                        order.push(moved);
+                    }
+                    self.settings.connection_view.engine_order = order;
+                    self.settings.save();
                 }
             }
             SidebarAction::ConnectAll => {
@@ -1066,53 +1240,16 @@ impl RustDbApp {
                 }
             }
             SidebarAction::ExportConnections => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("rustdb-connections.json")
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    let safe: Vec<ConnectionConfig> = self
-                        .connections
-                        .iter()
-                        .map(|c| ConnectionConfig {
-                            password: String::new(),
-                            ..c.clone()
-                        })
-                        .collect();
-                    match serde_json::to_string_pretty(&safe)
-                        .map_err(|e| e.to_string())
-                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
-                    {
-                        Ok(()) => self.toast(
-                            false,
-                            format!("Exported {} connections (without passwords)", safe.len()),
-                        ),
-                        Err(e) => self.toast(true, format!("Export failed: {e}")),
-                    }
-                }
+                self.export_modal.open_for(&self.connections);
             }
             SidebarAction::ImportConnections => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
+                    .add_filter("Connection Exports", &["zip", "json", "txt"])
                     .pick_file()
                 {
-                    match std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|raw| {
-                            serde_json::from_str::<Vec<ConnectionConfig>>(&raw)
-                                .map_err(|e| e.to_string())
-                        }) {
-                        Ok(imported) => {
-                            let count = imported.len();
-                            for mut c in imported {
-                                c.id = new_connection_id();
-                                c.sort_order = self.connections.len() as i32;
-                                self.connections.push(c);
-                            }
-                            self.save_connections();
-                            self.toast(false, format!("Imported {count} connections"));
-                        }
-                        Err(e) => self.toast(true, format!("Import failed: {e}")),
+                    match std::fs::read(&path) {
+                        Ok(bytes) => self.import_modal.open_from_bytes(Some(path), bytes),
+                        Err(e) => self.toast(true, format!("Could not read file: {e}")),
                     }
                 }
             }
@@ -1174,76 +1311,188 @@ impl RustDbApp {
             SidebarAction::OpenRoutine(key, routine) => {
                 self.open_routine_or_connect(&key, routine);
             }
-            SidebarAction::CopyCollections(key, colls) => {
-                let count = colls.len();
-                self.mongo_clipboard = Some((key, colls));
+            SidebarAction::CopyCollections(key, colls, views) => {
+                let count = colls.len() + views.len();
+                self.mongo_clipboard = Some(crate::MongoClipboard::Collections {
+                    key,
+                    names: colls,
+                    views,
+                });
                 self.toast(
                     false,
                     format!(
-                        "Copied {count} collection{} to clipboard",
+                        "Copied {count} object{} to clipboard",
                         if count == 1 { "" } else { "s" }
                     ),
                 );
             }
+            SidebarAction::CopyDatabase(key) => {
+                let db = key.database.clone();
+                self.mongo_clipboard = Some(crate::MongoClipboard::Database { key });
+                self.toast(false, format!("Copied database '{db}' to clipboard"));
+            }
+            SidebarAction::CreateMongoDatabase(key) => {
+                self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
+                    title: "Create MongoDB Database".into(),
+                    primary_label: "Database Name".into(),
+                    primary_value: String::new(),
+                    secondary_label: Some("Initial Collection".into()),
+                    secondary_value: "collection1".into(),
+                    submit_label: "Create".into(),
+                    target: crate::dialogs::MongoPromptTarget::CreateDatabase {
+                        conn_id: key.conn_id,
+                    },
+                });
+            }
+            SidebarAction::CreateMongoCollection(key) => {
+                self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
+                    title: format!("Create Collection in \"{}\"", key.database),
+                    primary_label: "Collection Name".into(),
+                    primary_value: String::new(),
+                    secondary_label: None,
+                    secondary_value: String::new(),
+                    submit_label: "Create".into(),
+                    target: crate::dialogs::MongoPromptTarget::CreateCollection { key },
+                });
+            }
+            SidebarAction::RenameMongoDatabase(key) => {
+                self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
+                    title: format!("Rename Database \"{}\"", key.database),
+                    primary_label: "New Database Name".into(),
+                    primary_value: key.database.clone(),
+                    secondary_label: None,
+                    secondary_value: String::new(),
+                    submit_label: "Rename".into(),
+                    target: crate::dialogs::MongoPromptTarget::RenameDatabase { key },
+                });
+            }
+            SidebarAction::RenameMongoCollection(key, old_name) => {
+                self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
+                    title: format!("Rename Collection \"{old_name}\""),
+                    primary_label: "New Collection Name".into(),
+                    primary_value: old_name.clone(),
+                    secondary_label: None,
+                    secondary_value: String::new(),
+                    submit_label: "Rename".into(),
+                    target: crate::dialogs::MongoPromptTarget::RenameCollection { key, old_name },
+                });
+            }
+            SidebarAction::ClearMongoCollections(key, names) => {
+                self.confirm = Some(Confirm::ClearMongoCollections { key, names });
+            }
+            SidebarAction::DropMongoCollections(key, names) => {
+                self.confirm = Some(Confirm::DropMongoCollections { key, names });
+            }
+            SidebarAction::DropMongoDatabase(key) => {
+                self.confirm = Some(Confirm::DropMongoDatabase { key });
+            }
             SidebarAction::PasteCollections(dst_key) => {
-                if let Some((src_key, colls)) = self.mongo_clipboard.clone() {
-                    let target_db = if dst_key.database.is_empty() {
-                        None
-                    } else {
-                        Some(dst_key.database.clone())
-                    };
-                    self.mongo_copy_dlg.open = true;
-                    self.mongo_copy_dlg.src_conn_id = src_key.conn_id;
-                    self.mongo_copy_dlg.src_db = src_key.database;
-                    self.mongo_copy_dlg.dst_conn_id = dst_key.conn_id;
-                    self.mongo_copy_dlg.dst_db = dst_key.database;
-                    self.mongo_copy_dlg.items = colls
-                        .into_iter()
-                        .map(|coll| rustdb_core::mongo::MongoCopyOptions {
-                            source_collection: coll.clone(),
-                            target_collection: coll,
-                            target_db: target_db.clone(),
-                            drop_target: self.mongo_copy_dlg.replace_existing,
-                            copy_indexes: self.mongo_copy_dlg.restore_indexes,
-                            ..Default::default()
-                        })
-                        .collect();
-                } else {
-                    self.toast(
-                        true,
-                        "No MongoDB collections copied yet (use Copy Collection(s) or Ctrl+C first)".to_string(),
-                    );
+                match self.mongo_clipboard.clone() {
+                    Some(crate::MongoClipboard::Collections {
+                        key: src_key,
+                        names: colls,
+                        views,
+                    }) => {
+                        let dst_db = if dst_key.database.is_empty() {
+                            src_key.database.clone()
+                        } else {
+                            dst_key.database.clone()
+                        };
+                        self.mongo_copy_dlg.open = true;
+                        self.mongo_copy_dlg.is_database_copy = false;
+                        self.mongo_copy_dlg.src_conn_id = src_key.conn_id;
+                        self.mongo_copy_dlg.src_db = src_key.database;
+                        self.mongo_copy_dlg.dst_conn_id = dst_key.conn_id;
+                        self.mongo_copy_dlg.dst_db = dst_db.clone();
+                        self.mongo_copy_dlg.views = views;
+                        self.mongo_copy_dlg.items = colls
+                            .into_iter()
+                            .map(|coll| rustdb_core::mongo::MongoCopyOptions {
+                                source_collection: coll.clone(),
+                                target_collection: coll,
+                                target_db: Some(dst_db.clone()),
+                                drop_target: self.mongo_copy_dlg.replace_existing,
+                                copy_indexes: self.mongo_copy_dlg.restore_indexes,
+                                ..Default::default()
+                            })
+                            .collect();
+                    }
+                    Some(crate::MongoClipboard::Database { key: src_key }) => {
+                        let schema = self
+                            .sessions
+                            .get(&src_key)
+                            .map(|s| &s.schema)
+                            .or_else(|| self.catalog.schema_for(&src_key));
+                        let (colls, views): (Vec<String>, Vec<String>) = schema
+                            .map(|s| {
+                                let c = s
+                                    .tables
+                                    .iter()
+                                    .filter(|t| !t.is_view)
+                                    .map(|t| t.name.clone())
+                                    .collect();
+                                let v = s
+                                    .tables
+                                    .iter()
+                                    .filter(|t| t.is_view)
+                                    .map(|t| t.name.clone())
+                                    .collect();
+                                (c, v)
+                            })
+                            .unwrap_or_default();
+                        if colls.is_empty() && views.is_empty() {
+                            self.toast(
+                                true,
+                                format!(
+                                    "Database '{}' has no loaded collections to copy (open or refresh it first)",
+                                    src_key.database
+                                ),
+                            );
+                            return;
+                        }
+                        let dst_db = if !dst_key.database.is_empty() {
+                            dst_key.database.clone()
+                        } else if dst_key.conn_id == src_key.conn_id {
+                            format!("{}_copy", src_key.database)
+                        } else {
+                            src_key.database.clone()
+                        };
+                        self.mongo_copy_dlg.open = true;
+                        self.mongo_copy_dlg.is_database_copy = true;
+                        self.mongo_copy_dlg.src_conn_id = src_key.conn_id;
+                        self.mongo_copy_dlg.src_db = src_key.database;
+                        self.mongo_copy_dlg.dst_conn_id = dst_key.conn_id;
+                        self.mongo_copy_dlg.dst_db = dst_db.clone();
+                        self.mongo_copy_dlg.views = views;
+                        self.mongo_copy_dlg.items = colls
+                            .into_iter()
+                            .map(|coll| rustdb_core::mongo::MongoCopyOptions {
+                                source_collection: coll.clone(),
+                                target_collection: coll,
+                                target_db: Some(dst_db.clone()),
+                                drop_target: self.mongo_copy_dlg.replace_existing,
+                                copy_indexes: self.mongo_copy_dlg.restore_indexes,
+                                ..Default::default()
+                            })
+                            .collect();
+                    }
+                    None => {
+                        self.toast(
+                            true,
+                            "No MongoDB collections or database copied yet (use Ctrl+C first)".to_string(),
+                        );
+                    }
                 }
             }
         }
     }
 
     fn table_action(&mut self, master: u64, action: TableAction) {
-        let detail_id = self
-            .table_mut(master)
-            .and_then(|t| t.detail.as_ref().map(|d| d.id));
-        let pick = |detail: bool| if detail { detail_id } else { Some(master) };
         match action {
-            TableAction::Reload { detail } => {
-                if let Some(id) = pick(detail) {
-                    self.reload(id, false);
-                }
-            }
-            TableAction::LoadMore { detail } => {
-                if let Some(id) = pick(detail) {
-                    self.load_more(id);
-                }
-            }
-            TableAction::ReviewChanges { detail } => {
-                if let Some(id) = pick(detail) {
-                    self.review_changes(id);
-                }
-            }
-            TableAction::Export { format, detail } => {
-                if let Some(id) = pick(detail) {
-                    self.export_all(id, format);
-                }
-            }
+            TableAction::Reload { tab_id } => self.reload(tab_id, false),
+            TableAction::LoadMore { tab_id } => self.load_more(tab_id),
+            TableAction::ReviewChanges { tab_id } => self.review_changes(tab_id),
+            TableAction::Export { format, tab_id } => self.export_all(tab_id, format),
             TableAction::FetchDdl => self.fetch_ddl(master),
             TableAction::OpenTable {
                 schema,
@@ -1251,11 +1500,11 @@ impl RustDbApp {
                 column,
                 value,
             } => self.open_reference(master, schema, &table, column, value),
-            TableAction::OpenDetail(link) => self.open_detail(master, link),
-            TableAction::CloseDetail => {
-                if let Some(t) = self.table_mut(master) {
+            TableAction::OpenDetail { parent_id, link } => self.open_detail(parent_id, link),
+            TableAction::CloseDetail { parent_id } => {
+                if let Some(t) = self.table_mut(parent_id) {
                     if let Some(d) = &t.detail
-                        && d.has_changes()
+                        && d.has_any_changes()
                     {
                         t.error = Some("Save or revert the detail changes first".into());
                     } else {
@@ -1264,7 +1513,7 @@ impl RustDbApp {
                     }
                 }
             }
-            TableAction::SyncDetail => self.sync_detail(master),
+            TableAction::SyncDetail { parent_id } => self.sync_detail(parent_id),
             TableAction::OpenQuery { sql } => {
                 if let Some(t) = self.table_mut(master) {
                     let key = t.target.key.clone();
@@ -1282,9 +1531,10 @@ impl RustDbApp {
             TableAction::Toast { error, text } => self.toast(error, text),
             TableAction::OpenMongoQueryBuilder => {
                 if let Some((coll, fields)) = self.table_mut(master).map(|t| {
+                    let mongo = t.mongo_result.as_ref().and_then(|r| r.mongo.as_ref());
                     (
                         t.table.name.clone(),
-                        build_vqb_fields(&t.columns, &t.rows),
+                        build_vqb_fields(&t.columns, &t.rows, mongo),
                     )
                 }) {
                     self.mongo_vqb.collection = coll;
@@ -1458,7 +1708,9 @@ impl RustDbApp {
                         })
                         .unwrap_or_default();
                     let fields = active_res
-                        .map(|r| build_vqb_fields(&r.result.columns, &r.result.rows))
+                        .map(|r| {
+                            build_vqb_fields(&r.result.columns, &r.result.rows, r.result.mongo.as_ref())
+                        })
                         .unwrap_or_default();
                     open_info = Some((q_key, coll, fields, parsed));
                 }
@@ -1475,7 +1727,7 @@ impl RustDbApp {
                             if coll.is_empty() {
                                 coll = t.name.clone();
                             }
-                            fields = build_vqb_fields(&t.columns, &[]);
+                            fields = build_vqb_fields(&t.columns, &[], None);
                         }
                     }
                     if let Some(st) = parsed {
@@ -1562,7 +1814,7 @@ impl RustDbApp {
         let Some(t) = self.table_mut(master) else {
             return;
         };
-        if t.detail.as_ref().is_some_and(|d| d.has_changes()) {
+        if t.detail.as_ref().is_some_and(|d| d.has_any_changes()) {
             t.error = Some("Save or revert the detail changes first".into());
             return;
         }
@@ -1671,6 +1923,88 @@ impl RustDbApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.connection_dialog(ctx);
+        match crate::conn_transfer_dialog::show_export_modal(
+            ctx,
+            &mut self.export_modal,
+            &self.connections,
+        ) {
+            crate::conn_transfer_dialog::ExportModalAction::None => {}
+            crate::conn_transfer_dialog::ExportModalAction::CopyUris(text) => {
+                ctx.copy_text(text);
+                self.toast(false, "Copied connection URIs to clipboard".into());
+            }
+            crate::conn_transfer_dialog::ExportModalAction::Export {
+                selected_ids,
+                destination,
+                format,
+                options,
+            } => {
+                let selected: Vec<ConnectionConfig> = self
+                    .connections
+                    .iter()
+                    .filter(|c| selected_ids.contains(&c.id))
+                    .cloned()
+                    .collect();
+                let app_cfg = if options.include_app_config {
+                    serde_json::to_value(&self.settings).ok()
+                } else {
+                    None
+                };
+                let hist = if options.include_history {
+                    serde_json::to_value(&self.history.entries).ok()
+                } else {
+                    None
+                };
+                match rustdb_core::conn_transfer::export_connections_bytes(
+                    &selected, format, &options, app_cfg, hist,
+                ) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(&destination, bytes) {
+                            self.export_modal.error = Some(format!("Write failed: {e}"));
+                        } else {
+                            let count = selected.len();
+                            self.export_modal.open = false;
+                            self.export_modal.passphrase.clear();
+                            self.toast(
+                                false,
+                                format!("Exported {count} connections to {}", destination.display()),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.export_modal.error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        match crate::conn_transfer_dialog::show_import_modal(
+            ctx,
+            &mut self.import_modal,
+            &self.connections,
+        ) {
+            crate::conn_transfer_dialog::ImportModalAction::None => {}
+            crate::conn_transfer_dialog::ImportModalAction::Import {
+                connections,
+                strategy,
+            } => {
+                let stats = rustdb_core::conn_transfer::merge_connections(
+                    &mut self.connections,
+                    connections,
+                    strategy,
+                );
+                self.save_connections();
+                self.import_modal.open = false;
+                self.import_modal.passphrase.clear();
+                self.import_modal.raw_bytes.clear();
+                self.toast(
+                    false,
+                    format!(
+                        "Imported: {} added, {} overwritten, {} renamed, {} skipped",
+                        stats.added, stats.overwritten, stats.renamed, stats.skipped
+                    ),
+                );
+            }
+        }
         if let Some(action) = crate::mongo_query_builder::show(ctx, &mut self.mongo_vqb) {
             match action {
                 crate::mongo_query_builder::VqbAction::RunScript(script) => {
@@ -1765,6 +2099,33 @@ impl RustDbApp {
                 }
             }
         }
+        if let Some(dialog) = &mut self.mongo_prompt
+            && let Some(confirmed) = dialogs::mongo_prompt_dialog(ctx, dialog)
+        {
+            let dialog = self.mongo_prompt.take().unwrap();
+            if confirmed {
+                let primary = dialog.primary_value.trim().to_string();
+                let secondary = dialog.secondary_value.trim().to_string();
+                match dialog.target {
+                    crate::dialogs::MongoPromptTarget::CreateDatabase { conn_id } => {
+                        let key = SessionKey {
+                            conn_id,
+                            database: primary,
+                        };
+                        self.create_mongo_collection(key, secondary);
+                    }
+                    crate::dialogs::MongoPromptTarget::CreateCollection { key } => {
+                        self.create_mongo_collection(key, primary);
+                    }
+                    crate::dialogs::MongoPromptTarget::RenameCollection { key, old_name } => {
+                        self.rename_mongo_collection(key, old_name, primary);
+                    }
+                    crate::dialogs::MongoPromptTarget::RenameDatabase { key } => {
+                        self.rename_mongo_database(key, primary);
+                    }
+                }
+            }
+        }
         if let Some(dialog) = &mut self.group_dialog
             && let Some(confirmed) = dialogs::group_dialog(ctx, dialog)
         {
@@ -1813,7 +2174,15 @@ impl RustDbApp {
                                 .group_meta
                                 .insert(new_name.clone(), meta);
                             if self.settings.connection_view.collapsed_groups.remove(&old) {
-                                self.settings.connection_view.collapsed_groups.insert(new_name);
+                                self.settings
+                                    .connection_view
+                                    .collapsed_groups
+                                    .insert(new_name.clone());
+                            }
+                            for g in &mut self.settings.connection_view.group_order {
+                                if g == &old {
+                                    *g = new_name.clone();
+                                }
                             }
                             self.settings.save();
                             self.save_connections();
@@ -1862,6 +2231,14 @@ impl RustDbApp {
         );
         if open_themes {
             self.theme_browser.open = true;
+        }
+        if render_connection_organizer_modal(
+            ctx,
+            &mut self.settings_modal.open_organizer,
+            &mut self.settings.connection_view,
+            &self.connections,
+        ) {
+            self.settings.save();
         }
     }
 
@@ -1936,6 +2313,48 @@ impl RustDbApp {
                 format!("“{name}” is removed from RustDB. The database itself is not touched."),
                 "Delete",
             ),
+            Confirm::DropMongoCollections { key, names } => (
+                if names.len() > 1 {
+                    "Drop collections?"
+                } else {
+                    "Drop collection?"
+                },
+                format!(
+                    "Permanently drop {} in database “{}”? This cannot be undone.",
+                    if names.len() == 1 {
+                        format!("“{}”", names[0])
+                    } else {
+                        format!("{} collections", names.len())
+                    },
+                    key.database
+                ),
+                "Drop",
+            ),
+            Confirm::ClearMongoCollections { key, names } => (
+                if names.len() > 1 {
+                    "Clear collections?"
+                } else {
+                    "Clear collection?"
+                },
+                format!(
+                    "Delete all documents in {} (database “{}”)? Indexes will be kept.",
+                    if names.len() == 1 {
+                        format!("“{}”", names[0])
+                    } else {
+                        format!("{} collections", names.len())
+                    },
+                    key.database
+                ),
+                "Clear",
+            ),
+            Confirm::DropMongoDatabase { key } => (
+                "Drop database?",
+                format!(
+                    "Permanently drop database “{}” and all its collections? This cannot be undone.",
+                    key.database
+                ),
+                "Drop Database",
+            ),
             Confirm::Quit => (
                 "Quit with unsaved changes?",
                 "Some tables have row changes that were not committed.".to_string(),
@@ -1958,10 +2377,7 @@ impl RustDbApp {
             }
             Some(Confirm::CloseTab { tab, .. }) if yes => {
                 if let Some(t) = self.table_mut(tab) {
-                    t.discard_changes();
-                    if let Some(d) = &mut t.detail {
-                        d.discard_changes();
-                    }
+                    t.discard_all_changes();
                 }
                 self.tab_manager
                     .close_tab(&mut self.tabs, &mut self.active_tab, tab);
@@ -1972,6 +2388,15 @@ impl RustDbApp {
                 self.catalog.remove_connection(&id);
                 self.rt.spawn_blocking(move || crate::catalog::delete_connection(&id));
                 self.save_connections();
+            }
+            Some(Confirm::DropMongoCollections { key, names }) if yes => {
+                self.drop_mongo_collections(key, names);
+            }
+            Some(Confirm::ClearMongoCollections { key, names }) if yes => {
+                self.clear_mongo_collections(key, names);
+            }
+            Some(Confirm::DropMongoDatabase { key }) if yes => {
+                self.drop_mongo_database(key);
             }
             Some(Confirm::Quit) if yes => {
                 self.save_workspace();
@@ -2018,10 +2443,18 @@ impl RustDbApp {
         if self.modal_open() {
             return;
         }
+        let hovered_import = ctx.input(|i| {
+            i.raw.hovered_files.iter().any(|f| {
+                f.path.as_ref().is_some_and(|p| is_import_archive_file(p))
+            })
+        });
+        let dropped_import = ctx.input(|i| {
+            i.raw.dropped_files.iter().any(|f| is_import_archive_file(f.path()))
+        });
         let over_explorer = ctx
             .input(|i| i.pointer.hover_pos())
             .is_none_or(|pos| explorer_rect.contains(pos));
-        if !over_explorer {
+        if !over_explorer && !hovered_import && !dropped_import {
             return;
         }
 
@@ -2030,7 +2463,11 @@ impl RustDbApp {
                 egui::Order::Foreground,
                 egui::Id::unique("explorer-drop-overlay"),
             ));
-            let box_rect = explorer_rect.shrink(4.0);
+            let box_rect = if hovered_import {
+                ctx.content_rect().shrink(8.0)
+            } else {
+                explorer_rect.shrink(4.0)
+            };
             painter.rect_filled(box_rect, Radius::MD, p.accent.gamma_multiply(0.14));
             painter.rect_stroke(
                 box_rect,
@@ -2038,8 +2475,13 @@ impl RustDbApp {
                 Stroke::new(2.0, p.accent),
                 StrokeKind::Inside,
             );
+            let hint = if hovered_import {
+                "Drop dbgateconfig.zip / connections JSON to import"
+            } else {
+                "Drop SQLite file to add DB"
+            };
             let label = painter.layout_no_wrap(
-                "Drop SQLite file to add DB".to_string(),
+                hint.to_string(),
                 egui::FontId::proportional(TextSize::MD),
                 p.text,
             );
@@ -2057,7 +2499,17 @@ impl RustDbApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
-            self.add_sqlite_from_path(file.path());
+            let path = file.path();
+            if is_import_archive_file(path) {
+                match std::fs::read(path) {
+                    Ok(bytes) => self
+                        .import_modal
+                        .open_from_bytes(Some(path.to_path_buf()), bytes),
+                    Err(e) => self.toast(true, format!("Could not read {}: {e}", path.display())),
+                }
+            } else {
+                self.add_sqlite_from_path(path);
+            }
         }
     }
 
@@ -2103,6 +2555,12 @@ impl RustDbApp {
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 const SQLITE_EXTENSIONS: &[&str] = &["sqlite", "sqlite3", "db", "db3", "s3db", "sl3"];
+
+fn is_import_archive_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("json"))
+}
 
 fn is_sqlite_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -2170,45 +2628,184 @@ fn default_query_file_name(title: &str, ext: &str) -> String {
 fn build_vqb_fields(
     columns: &[rustdb_core::model::ColumnInfo],
     rows: &[Vec<rustdb_core::model::CellValue>],
+    mongo: Option<&rustdb_core::mongo::MongoResult>,
 ) -> Vec<crate::mongo_query_builder::MongoVqbField> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use rustdb_core::model::CellValue;
+    use rustdb_core::mongo::{MongoValue, MongoVqbType, parse_mongo_doc_literal};
 
-    columns
-        .iter()
-        .enumerate()
-        .map(|(col_idx, col)| {
-            let mut seen = BTreeSet::new();
-            for row in rows.iter().take(200) {
-                if seen.len() >= 40 {
-                    break;
+    struct FieldAcc {
+        ty: MongoVqbType,
+        samples: BTreeSet<String>,
+    }
+
+    fn push_sample(acc: &mut FieldAcc, s: String) {
+        if acc.samples.len() < 40 && !s.is_empty() && s.len() <= 120 {
+            acc.samples.insert(s);
+        }
+    }
+
+    fn merge_type(existing: MongoVqbType, incoming: MongoVqbType) -> MongoVqbType {
+        match existing {
+            MongoVqbType::Any | MongoVqbType::Null | MongoVqbType::Json
+                if !matches!(incoming, MongoVqbType::Any | MongoVqbType::Null) =>
+            {
+                incoming
+            }
+            _ => existing,
+        }
+    }
+
+    fn record_mongo_value(
+        val: &MongoValue,
+        prefix: &str,
+        depth: usize,
+        fields: &mut BTreeMap<String, FieldAcc>,
+    ) {
+        match val {
+            MongoValue::Document(entries) => {
+                if !prefix.is_empty() {
+                    fields.entry(prefix.to_string()).or_insert_with(|| FieldAcc {
+                        ty: MongoVqbType::Json,
+                        samples: BTreeSet::new(),
+                    });
                 }
-                if let Some(cell) = row.get(col_idx) {
-                    let s = match cell {
-                        CellValue::Null | CellValue::Bytes(_) => continue,
-                        CellValue::Bool(b) => b.to_string(),
-                        CellValue::Int(i) => i.to_string(),
-                        CellValue::Float(f) => f.to_string(),
-                        CellValue::Text(t) => {
-                            let trimmed = t.trim();
-                            if trimmed.is_empty()
-                                || trimmed.len() > 120
-                                || trimmed.starts_with('{')
-                                || trimmed.starts_with('[')
-                            {
-                                continue;
-                            }
-                            trimmed.to_string()
-                        }
+                if depth >= 6 {
+                    return;
+                }
+                for (k, v) in entries {
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
                     };
-                    seen.insert(s);
+                    record_mongo_value(v, &path, depth + 1, fields);
                 }
             }
-            crate::mongo_query_builder::MongoVqbField {
-                name: col.name.clone(),
-                ty: rustdb_core::mongo::MongoVqbType::from_type_hint(&col.data_type),
-                sample_values: seen.into_iter().collect(),
+            MongoValue::Array(items) => {
+                if !prefix.is_empty() {
+                    fields.entry(prefix.to_string()).or_insert_with(|| FieldAcc {
+                        ty: MongoVqbType::Json,
+                        samples: BTreeSet::new(),
+                    });
+                }
+                if depth >= 6 {
+                    return;
+                }
+                for item in items.iter().take(10) {
+                    record_mongo_value(item, prefix, depth + 1, fields);
+                }
             }
+            _ => {
+                if prefix.is_empty() {
+                    return;
+                }
+                let ty = MongoVqbType::from_type_hint(val.type_name());
+                let acc = fields.entry(prefix.to_string()).or_insert_with(|| FieldAcc {
+                    ty,
+                    samples: BTreeSet::new(),
+                });
+                acc.ty = merge_type(acc.ty, ty);
+                let sample = match val {
+                    MongoValue::Boolean(b) => Some(b.to_string()),
+                    MongoValue::Int32(i) => Some(i.to_string()),
+                    MongoValue::Int64(i) => Some(i.to_string()),
+                    MongoValue::Double(f) => Some(f.to_string()),
+                    MongoValue::Decimal128(s) => Some(s.clone()),
+                    MongoValue::String(s) => Some(s.trim().to_string()),
+                    MongoValue::ObjectId(id) => Some(id.clone()),
+                    MongoValue::DateTime(dt) => Some(dt.clone()),
+                    _ => None,
+                };
+                if let Some(s) = sample {
+                    push_sample(acc, s);
+                }
+            }
+        }
+    }
+
+    let mut map: BTreeMap<String, FieldAcc> = BTreeMap::new();
+
+    if let Some(m) = mongo
+        && !m.docs.is_empty()
+    {
+        for doc in m.docs.iter().take(200) {
+            record_mongo_value(doc, "", 0, &mut map);
+        }
+        // Ensure any schema/result columns not present in sampled docs are still included.
+        for col in columns {
+            let ty = MongoVqbType::from_type_hint(&col.data_type);
+            map.entry(col.name.clone()).or_insert_with(|| FieldAcc {
+                ty,
+                samples: BTreeSet::new(),
+            });
+        }
+        return map
+            .into_iter()
+            .map(|(name, acc)| crate::mongo_query_builder::MongoVqbField {
+                name,
+                ty: acc.ty,
+                sample_values: acc.samples.into_iter().collect(),
+            })
+            .collect();
+    }
+
+    for (col_idx, col) in columns.iter().enumerate() {
+        let base_ty = MongoVqbType::from_type_hint(&col.data_type);
+        let entry = map.entry(col.name.clone()).or_insert_with(|| FieldAcc {
+            ty: base_ty,
+            samples: BTreeSet::new(),
+        });
+        entry.ty = merge_type(entry.ty, base_ty);
+
+        for row in rows.iter().take(200) {
+            let Some(cell) = row.get(col_idx) else {
+                continue;
+            };
+            match cell {
+                CellValue::Null | CellValue::Bytes(_) => {}
+                CellValue::Bool(b) => {
+                    if let Some(acc) = map.get_mut(&col.name) {
+                        push_sample(acc, b.to_string());
+                    }
+                }
+                CellValue::Int(i) => {
+                    if let Some(acc) = map.get_mut(&col.name) {
+                        push_sample(acc, i.to_string());
+                    }
+                }
+                CellValue::Float(f) => {
+                    if let Some(acc) = map.get_mut(&col.name) {
+                        push_sample(acc, f.to_string());
+                    }
+                }
+                CellValue::Text(t) => {
+                    let trimmed = t.trim();
+                    if trimmed.starts_with('{') {
+                        if let Ok(doc) = parse_mongo_doc_literal(trimmed) {
+                            record_mongo_value(&doc, &col.name, 1, &mut map);
+                        }
+                    } else if trimmed.starts_with('[') {
+                        let wrapped = format!("{{ \"_\": {trimmed} }}");
+                        if let Ok(MongoValue::Document(mut pairs)) =
+                            parse_mongo_doc_literal(&wrapped)
+                            && let Some((_, arr)) = pairs.pop()
+                        {
+                            record_mongo_value(&arr, &col.name, 1, &mut map);
+                        }
+                    } else if let Some(acc) = map.get_mut(&col.name) {
+                        push_sample(acc, trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    map.into_iter()
+        .map(|(name, acc)| crate::mongo_query_builder::MongoVqbField {
+            name,
+            ty: acc.ty,
+            sample_values: acc.samples.into_iter().collect(),
         })
         .collect()
 }
@@ -2316,5 +2913,55 @@ mod tests {
         assert_eq!(default_query_file_name("script.JS", "js"), "script.JS");
         assert_eq!(default_query_file_name("Query 1", "sql"), "Query 1.sql");
         assert_eq!(default_query_file_name("query.sql", "sql"), "query.sql");
+    }
+
+    #[test]
+    fn build_vqb_fields_extracts_nested_dot_notation() {
+        use rustdb_core::mongo::{MongoResult, MongoValue, MongoVqbType};
+
+        let mongo = MongoResult {
+            collection: Some("dustbinCollectionPlanStates".to_string()),
+            docs: vec![MongoValue::Document(vec![
+                ("_id".to_string(), MongoValue::ObjectId("6b0d926c8884".to_string())),
+                (
+                    "collectionPlace".to_string(),
+                    MongoValue::Document(vec![
+                        (
+                            "collectionPlaceId".to_string(),
+                            MongoValue::ObjectId("507f1f77bcf86cd799439011".to_string()),
+                        ),
+                        ("name".to_string(), MongoValue::String("Main".to_string())),
+                    ]),
+                ),
+                (
+                    "items".to_string(),
+                    MongoValue::Array(vec![MongoValue::Document(vec![(
+                        "price".to_string(),
+                        MongoValue::Int32(42),
+                    )])]),
+                ),
+            ])],
+            ..Default::default()
+        };
+
+        let fields = build_vqb_fields(&[], &[], Some(&mongo));
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"_id"));
+        assert!(names.contains(&"collectionPlace"));
+        assert!(names.contains(&"collectionPlace.collectionPlaceId"));
+        assert!(names.contains(&"collectionPlace.name"));
+        assert!(names.contains(&"items"));
+        assert!(names.contains(&"items.price"));
+
+        let cp_id = fields
+            .iter()
+            .find(|f| f.name == "collectionPlace.collectionPlaceId")
+            .unwrap();
+        assert_eq!(cp_id.ty, MongoVqbType::ObjectId);
+        assert_eq!(cp_id.sample_values, vec!["507f1f77bcf86cd799439011"]);
+
+        let price = fields.iter().find(|f| f.name == "items.price").unwrap();
+        assert_eq!(price.ty, MongoVqbType::Int32);
+        assert_eq!(price.sample_values, vec!["42"]);
     }
 }

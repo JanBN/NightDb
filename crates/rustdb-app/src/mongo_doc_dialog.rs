@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use egui::{Color32, CornerRadius, FontId, Key, RichText, Sense, Stroke, Ui, vec2};
+use crate::widgets;
 use rustdb_core::model::DbKind;
 use rustdb_core::mongo::{
     MongoTypeWarning, MongoValue, check_mongo_doc_type_safety, parse_mongo_doc_literal,
@@ -32,6 +33,10 @@ pub struct MongoDocDialog {
     pub type_warnings: Vec<MongoTypeWarning>,
     pub expanded: HashSet<String>,
     pub editing_field: Option<(String, String)>,
+    pub search: String,
+    pub search_match_idx: usize,
+    pub scroll_to_match: bool,
+    pub focus_search: bool,
 }
 
 impl Default for MongoDocDialog {
@@ -49,6 +54,10 @@ impl Default for MongoDocDialog {
             type_warnings: Vec::new(),
             expanded: HashSet::new(),
             editing_field: None,
+            search: String::new(),
+            search_match_idx: 0,
+            scroll_to_match: false,
+            focus_search: false,
         }
     }
 }
@@ -74,6 +83,10 @@ impl MongoDocDialog {
         self.expanded.clear();
         self.expanded.insert("$".to_string());
         self.editing_field = None;
+        self.search.clear();
+        self.search_match_idx = 0;
+        self.scroll_to_match = false;
+        self.focus_search = false;
         self.open = true;
     }
 }
@@ -111,139 +124,263 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoDocDialog) -> Option<MongoDocAct
         .show(ctx, |ui| {
             let p = Palette::of(ui);
 
-            // Top bar: JSON | Tree switcher, _id summary, Copy JSON, Reset
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (MongoDocViewMode::Json, "JSON"),
-                    (MongoDocViewMode::Tree, "Tree"),
-                ] {
-                    let active = dlg.view_mode == mode;
-                    if ui.selectable_label(active, label).clicked() {
-                        dlg.view_mode = mode;
-                        dlg.editing_field = None;
-                    }
-                }
-
-                ui.separator();
-
-                let id_summary = extract_id(&dlg.original)
-                    .map(|v| format!("_id: {}", v.inline_summary(42)))
-                    .unwrap_or_else(|| "no _id".to_string());
-                ui.label(
-                    RichText::new(id_summary)
-                        .monospace()
-                        .size(TextSize::XS)
-                        .color(p.text_dim),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !dlg.read_only
-                        && ui
-                            .button("Reset")
-                            .on_hover_text("Revert all edits back to original document")
-                            .clicked()
-                    {
-                        dlg.json_text = dlg.original.to_shell_json(0);
-                        dlg.parsed_doc = Some(dlg.original.clone());
-                        dlg.parse_error = None;
-                        dlg.type_warnings.clear();
-                        dlg.editing_field = None;
-                    }
-                    if ui.button("Copy JSON").clicked() {
-                        action = Some(MongoDocAction::CopyJson(dlg.json_text.clone()));
-                    }
-                });
-            });
-
-            ui.separator();
-
-            // Reserve space at the bottom for validation bar + footer
-            let has_banner = dlg.parse_error.is_some() || !dlg.type_warnings.is_empty();
-            let bottom_reserve = if has_banner { 76.0 } else { 42.0 };
-            let body_h = (ui.available_height() - bottom_reserve).max(160.0);
-
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), body_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| match dlg.view_mode {
-                    MongoDocViewMode::Json => show_json_editor(ui, dlg, &p),
-                    MongoDocViewMode::Tree => show_tree_editor(ui, dlg, &p),
-                },
-            );
-
-            // Validation & Type-Guard bar
-            if let Some(err) = &dlg.parse_error {
-                ui.add_space(Space::XS);
-                render_banner(ui, &p, p.conflict, format!("Syntax error: {err}"));
-            } else if !dlg.type_warnings.is_empty() {
-                ui.add_space(Space::XS);
-                if dlg.type_warnings.iter().any(|w| w.is_id_change) {
-                    render_banner(
-                        ui,
-                        &p,
-                        p.conflict,
-                        "_id cannot be modified or removed when updating a document.".to_string(),
-                    );
-                } else {
-                    let first = &dlg.type_warnings[0];
-                    let extra = dlg.type_warnings.len().saturating_sub(1);
-                    let msg = if extra == 0 {
-                        format!(
-                            "Type warning at `{}`: {} → {}",
-                            first.path, first.old_type, first.new_type
-                        )
-                    } else {
-                        format!(
-                            "Type warning at `{}`: {} → {} (+{extra} more)",
-                            first.path, first.old_type, first.new_type
-                        )
-                    };
-                    render_banner(ui, &p, p.modified, msg);
-                }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+                dlg.focus_search = true;
             }
 
-            ui.add_space(Space::XS);
-            ui.separator();
-
-            // Footer: Update + Close
-            ui.horizontal(|ui| {
-                if dlg.read_only {
-                    ui.label(
-                        RichText::new("Read-only view")
-                            .size(TextSize::XS)
-                            .color(p.text_dim),
-                    );
+            let search_query = dlg.search.trim().to_string();
+            let json_matches = if dlg.view_mode == MongoDocViewMode::Json && !search_query.is_empty()
+            {
+                find_case_insensitive_matches(&dlg.json_text, &search_query)
+            } else {
+                Vec::new()
+            };
+            let match_count = match dlg.view_mode {
+                MongoDocViewMode::Json => json_matches.len(),
+                MongoDocViewMode::Tree => {
+                    if search_query.is_empty() {
+                        0
+                    } else {
+                        let doc_ref = dlg.parsed_doc.as_ref().unwrap_or(&dlg.original);
+                        count_tree_matches(doc_ref, &search_query)
+                    }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        dlg.open = false;
-                    }
+            };
+            if match_count == 0 {
+                dlg.search_match_idx = 0;
+            } else if dlg.search_match_idx >= match_count {
+                dlg.search_match_idx = 0;
+            }
 
-                    let orig_id = extract_id(&dlg.original).cloned();
-                    let has_id_change = dlg.type_warnings.iter().any(|w| w.is_id_change);
-                    let can_update = !dlg.read_only
-                        && dlg.parsed_doc.is_some()
-                        && dlg.parse_error.is_none()
-                        && !has_id_change
-                        && !dlg.collection.is_empty()
-                        && dlg.key.is_some()
-                        && orig_id.is_some();
+            // Top bar: JSON | Tree switcher, _id summary, Search, Copy JSON, Reset
+            egui::Panel::top("mongo_doc_top_bar")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, label) in [
+                            (MongoDocViewMode::Json, "JSON"),
+                            (MongoDocViewMode::Tree, "Tree"),
+                        ] {
+                            let active = dlg.view_mode == mode;
+                            if ui.selectable_label(active, label).clicked() {
+                                dlg.view_mode = mode;
+                                dlg.editing_field = None;
+                                dlg.search_match_idx = 0;
+                            }
+                        }
 
-                    let update_btn = ui.add_enabled(can_update, egui::Button::new("Update"));
-                    if update_btn.clicked()
-                        && let (Some(key), Some(id_value), Some(new_doc)) =
-                            (dlg.key.clone(), orig_id, dlg.parsed_doc.clone())
-                    {
-                        action = Some(MongoDocAction::UpdateDoc {
-                            key,
-                            collection: dlg.collection.clone(),
-                            id_value,
-                            new_doc,
+                        ui.separator();
+
+                        let id_summary = extract_id(&dlg.original)
+                            .map(|v| format!("_id: {}", v.inline_summary(42)))
+                            .unwrap_or_else(|| "no _id".to_string());
+                        ui.label(
+                            RichText::new(id_summary)
+                                .monospace()
+                                .size(TextSize::XS)
+                                .color(p.text_dim),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !dlg.read_only
+                                && ui
+                                    .button("Reset")
+                                    .on_hover_text("Revert all edits back to original document")
+                                    .clicked()
+                            {
+                                dlg.json_text = dlg.original.to_shell_json(0);
+                                dlg.parsed_doc = Some(dlg.original.clone());
+                                dlg.parse_error = None;
+                                dlg.type_warnings.clear();
+                                dlg.editing_field = None;
+                            }
+                            if ui.button("Copy JSON").clicked() {
+                                action = Some(MongoDocAction::CopyJson(dlg.json_text.clone()));
+                            }
+
+                            ui.separator();
+
+                            // Search controls (right-to-left order: Clear, Next, Prev, Counter, Input)
+                            if !dlg.search.is_empty() {
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Clear search (Esc)")
+                                    .clicked()
+                                {
+                                    dlg.search.clear();
+                                    dlg.search_match_idx = 0;
+                                }
+                                if ui
+                                    .add_enabled(match_count > 0, egui::Button::new("▼").small())
+                                    .on_hover_text("Next match (Enter)")
+                                    .clicked()
+                                {
+                                    dlg.search_match_idx = (dlg.search_match_idx + 1) % match_count;
+                                    dlg.scroll_to_match = true;
+                                }
+                                if ui
+                                    .add_enabled(match_count > 0, egui::Button::new("▲").small())
+                                    .on_hover_text("Previous match (Shift+Enter)")
+                                    .clicked()
+                                {
+                                    dlg.search_match_idx = if dlg.search_match_idx == 0 {
+                                        match_count - 1
+                                    } else {
+                                        dlg.search_match_idx - 1
+                                    };
+                                    dlg.scroll_to_match = true;
+                                }
+                                let count_text = if match_count == 0 {
+                                    "0/0".to_string()
+                                } else {
+                                    format!("{}/{}", dlg.search_match_idx + 1, match_count)
+                                };
+                                let count_color = if match_count == 0 {
+                                    p.conflict
+                                } else {
+                                    p.text_dim
+                                };
+                                ui.label(
+                                    RichText::new(count_text)
+                                        .monospace()
+                                        .size(TextSize::XS)
+                                        .color(count_color),
+                                );
+                            }
+
+                            let search_id = egui::Id::unique("mongo_doc_search_input");
+                            let search_resp = widgets::clearable_text_edit(
+                                ui,
+                                &mut dlg.search,
+                                Some(140.0),
+                                |te| te.id(search_id).hint_text("Search… (Ctrl+F)"),
+                            );
+                            if dlg.focus_search {
+                                search_resp.request_focus();
+                                dlg.focus_search = false;
+                            }
+                            if search_resp.changed() {
+                                dlg.search_match_idx = 0;
+                                dlg.scroll_to_match = !dlg.search.trim().is_empty();
+                            }
+                            if search_resp.has_focus() {
+                                if ui.input(|i| i.key_pressed(Key::Enter)) && match_count > 0 {
+                                    let shift = ui.input(|i| i.modifiers.shift);
+                                    if shift {
+                                        dlg.search_match_idx = if dlg.search_match_idx == 0 {
+                                            match_count - 1
+                                        } else {
+                                            dlg.search_match_idx - 1
+                                        };
+                                    } else {
+                                        dlg.search_match_idx =
+                                            (dlg.search_match_idx + 1) % match_count;
+                                    }
+                                    dlg.scroll_to_match = true;
+                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    if !dlg.search.is_empty() {
+                                        dlg.search.clear();
+                                        dlg.search_match_idx = 0;
+                                    } else {
+                                        search_resp.surrender_focus();
+                                    }
+                                }
+                            }
                         });
-                        dlg.open = false;
-                    }
+                    });
+
+                    ui.separator();
                 });
-            });
+
+            // Bottom bar: Validation & Type-Guard banner + Footer (Update + Close).
+            // Rendered in a bottom panel before CentralPanel so the body takes only the
+            // remaining space and never creates a per-frame window height growth loop.
+            egui::Panel::bottom("mongo_doc_bottom_bar")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    if let Some(err) = &dlg.parse_error {
+                        ui.add_space(Space::XS);
+                        render_banner(ui, &p, p.conflict, format!("Syntax error: {err}"));
+                    } else if !dlg.type_warnings.is_empty() {
+                        ui.add_space(Space::XS);
+                        if dlg.type_warnings.iter().any(|w| w.is_id_change) {
+                            render_banner(
+                                ui,
+                                &p,
+                                p.conflict,
+                                "_id cannot be modified or removed when updating a document."
+                                    .to_string(),
+                            );
+                        } else {
+                            let first = &dlg.type_warnings[0];
+                            let extra = dlg.type_warnings.len().saturating_sub(1);
+                            let msg = if extra == 0 {
+                                format!(
+                                    "Type warning at `{}`: {} → {}",
+                                    first.path, first.old_type, first.new_type
+                                )
+                            } else {
+                                format!(
+                                    "Type warning at `{}`: {} → {} (+{extra} more)",
+                                    first.path, first.old_type, first.new_type
+                                )
+                            };
+                            render_banner(ui, &p, p.modified, msg);
+                        }
+                    }
+
+                    ui.add_space(Space::XS);
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        if dlg.read_only {
+                            ui.label(
+                                RichText::new("Read-only view")
+                                    .size(TextSize::XS)
+                                    .color(p.text_dim),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                dlg.open = false;
+                            }
+
+                            let orig_id = extract_id(&dlg.original).cloned();
+                            let has_id_change = dlg.type_warnings.iter().any(|w| w.is_id_change);
+                            let can_update = !dlg.read_only
+                                && dlg.parsed_doc.is_some()
+                                && dlg.parse_error.is_none()
+                                && !has_id_change
+                                && !dlg.collection.is_empty()
+                                && dlg.key.is_some()
+                                && orig_id.is_some();
+
+                            let update_btn = ui.add_enabled(can_update, egui::Button::new("Update"));
+                            if update_btn.clicked()
+                                && let (Some(key), Some(id_value), Some(new_doc)) =
+                                    (dlg.key.clone(), orig_id, dlg.parsed_doc.clone())
+                            {
+                                action = Some(MongoDocAction::UpdateDoc {
+                                    key,
+                                    collection: dlg.collection.clone(),
+                                    id_value,
+                                    new_doc,
+                                });
+                                dlg.open = false;
+                            }
+                        });
+                    });
+                });
+
+            // Central body: JSON or Tree editor filling the remaining window space
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| match dlg.view_mode {
+                    MongoDocViewMode::Json => show_json_editor(ui, dlg, &p, &json_matches),
+                    MongoDocViewMode::Tree => show_tree_editor(ui, dlg, &p, &search_query),
+                });
         });
 
     if !open {
@@ -265,12 +402,29 @@ fn render_banner(ui: &mut Ui, _p: &Palette, accent: Color32, msg: String) {
         });
 }
 
-fn show_json_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
+fn show_json_editor(
+    ui: &mut Ui,
+    dlg: &mut MongoDocDialog,
+    p: &Palette,
+    matches: &[(usize, usize)],
+) {
     let p_copy = *p;
+    let active_idx = dlg.search_match_idx;
     let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
         let mut job = crate::editor::highlight(text.as_str(), DbKind::Mongo, p_copy);
+        if !matches.is_empty() {
+            highlight_search_in_layout_job(&mut job, matches, active_idx, &p_copy);
+        }
         job.wrap.max_width = wrap_width;
         ui.fonts_mut(|f| f.layout_job(job))
+    };
+
+    let scroll_to = if dlg.scroll_to_match && !matches.is_empty() {
+        dlg.scroll_to_match = false;
+        matches.get(active_idx).copied()
+    } else {
+        dlg.scroll_to_match = false;
+        None
     };
 
     egui::ScrollArea::both()
@@ -278,24 +432,22 @@ fn show_json_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let avail_h = ui.available_height();
-            if dlg.read_only {
+            let output = if dlg.read_only {
                 let mut ro_text = dlg.json_text.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut ro_text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(0.0, avail_h))
-                        .layouter(&mut layouter),
-                );
+                egui::TextEdit::multiline(&mut ro_text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .min_size(vec2(0.0, avail_h))
+                    .layouter(&mut layouter)
+                    .show(ui)
             } else {
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut dlg.json_text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(0.0, avail_h))
-                        .layouter(&mut layouter),
-                );
-                if resp.changed() {
+                let out = egui::TextEdit::multiline(&mut dlg.json_text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .min_size(vec2(0.0, avail_h))
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if out.response.changed() {
                     match parse_mongo_doc_literal(&dlg.json_text) {
                         Ok(doc) => {
                             dlg.type_warnings = check_mongo_doc_type_safety(&dlg.original, &doc);
@@ -308,6 +460,17 @@ fn show_json_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
                         }
                     }
                 }
+                out
+            };
+
+            if let Some((m_start, _)) = scroll_to
+                && m_start <= dlg.json_text.len()
+            {
+                let char_idx = dlg.json_text[..m_start].chars().count();
+                let cursor = egui::text::CCursor::new(char_idx);
+                let local_rect = output.galley.pos_from_cursor(cursor);
+                let target_rect = local_rect.translate(output.galley_pos.to_vec2());
+                ui.scroll_to_rect(target_rect.expand(12.0), Some(egui::Align::Center));
             }
         });
 }
@@ -326,17 +489,20 @@ struct DocTreeRow {
     has_children: bool,
     is_expanded: bool,
     is_editable_scalar: bool,
+    is_match: bool,
+    match_ordinal: Option<usize>,
     value_text: String,
     edit_seed: String,
     type_name: &'static str,
     value_color: Color32,
 }
 
-fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
+fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette, search_query: &str) {
     let can_edit = !dlg.read_only && dlg.parsed_doc.is_some();
     let doc_ref = dlg.parsed_doc.as_ref().unwrap_or(&dlg.original);
 
     let mut rows = Vec::new();
+    let mut match_counter = 0usize;
     flatten_doc_node(
         doc_ref,
         "$",
@@ -344,6 +510,8 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
         0,
         "Document".to_string(),
         &dlg.expanded,
+        search_query,
+        &mut match_counter,
         p,
         &mut rows,
     );
@@ -394,10 +562,24 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
     let mut cancel_edit = false;
     let mut start_edit: Option<(String, String)> = None;
 
-    egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("mongo_doc_tree_scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows.len(), |ui, range| {
+        .auto_shrink([false, false]);
+    if dlg.scroll_to_match && !search_query.is_empty() {
+        dlg.scroll_to_match = false;
+        if let Some(target_idx) = rows
+            .iter()
+            .position(|r| r.match_ordinal == Some(dlg.search_match_idx))
+        {
+            let avail_h = ui.available_height();
+            let offset = (target_idx as f32 * row_h - avail_h * 0.4).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(offset);
+        }
+    } else {
+        dlg.scroll_to_match = false;
+    }
+
+    scroll_area.show_rows(ui, row_h, rows.len(), |ui, range| {
             let mono = FontId::monospace(TextSize::SM);
             for idx in range {
                 let row = &rows[idx];
@@ -408,7 +590,11 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette) {
 
                 let (rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
                 if ui.is_rect_visible(rect) {
-                    let bg = if resp.hovered() {
+                    let bg = if row.match_ordinal == Some(dlg.search_match_idx) {
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 68)
+                    } else if row.is_match {
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 28)
+                    } else if resp.hovered() {
                         p.hover
                     } else if idx % 2 == 1 {
                         p.row_alt
@@ -538,14 +724,25 @@ fn flatten_doc_node(
     depth: usize,
     key_label: String,
     expanded: &HashSet<String>,
+    search_query: &str,
+    match_counter: &mut usize,
     p: &Palette,
     out: &mut Vec<DocTreeRow>,
 ) {
+    let value_text = val.inline_summary(96);
+    let direct_match = !search_query.is_empty()
+        && (contains_case_insensitive(&key_label, search_query)
+            || contains_case_insensitive(&value_text, search_query));
+    let child_matches = !search_query.is_empty() && subtree_matches(val, search_query);
+    if !search_query.is_empty() && !direct_match && !child_matches {
+        return;
+    }
+
     let has_children = matches!(
         val,
         MongoValue::Document(f) if !f.is_empty()
     ) || matches!(val, MongoValue::Array(a) if !a.is_empty());
-    let is_expanded = expanded.contains(path_id);
+    let is_expanded = expanded.contains(path_id) || child_matches;
     let is_editable_scalar = matches!(
         val,
         MongoValue::String(_)
@@ -560,6 +757,14 @@ fn flatten_doc_node(
             | MongoValue::Undefined
     );
 
+    let match_ordinal = if direct_match {
+        let ord = *match_counter;
+        *match_counter += 1;
+        Some(ord)
+    } else {
+        None
+    };
+
     out.push(DocTreeRow {
         path_id: path_id.to_string(),
         segments: segments.clone(),
@@ -568,7 +773,9 @@ fn flatten_doc_node(
         has_children,
         is_expanded,
         is_editable_scalar,
-        value_text: val.inline_summary(96),
+        is_match: direct_match,
+        match_ordinal,
+        value_text,
         edit_seed: scalar_edit_string(val),
         type_name: val.type_name(),
         value_color: bson_value_color(val, p),
@@ -591,6 +798,8 @@ fn flatten_doc_node(
                     depth + 1,
                     k.clone(),
                     expanded,
+                    search_query,
+                    match_counter,
                     p,
                     out,
                 );
@@ -608,6 +817,8 @@ fn flatten_doc_node(
                     depth + 1,
                     format!("[{idx}]"),
                     expanded,
+                    search_query,
+                    match_counter,
                     p,
                     out,
                 );
@@ -751,5 +962,282 @@ fn bson_value_color(val: &MongoValue, p: &Palette) -> Color32 {
         }
         MongoValue::Binary { .. } | MongoValue::Regex { .. } => p.modified,
         MongoValue::Array(_) | MongoValue::Document(_) => p.text_dim,
+    }
+}
+
+fn find_case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    if needle.is_ascii() && haystack.is_ascii() {
+        let h_lower = haystack.to_ascii_lowercase();
+        let n_lower = needle.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(pos) = h_lower[start..].find(&n_lower) {
+            let abs = start + pos;
+            let end = abs + n_lower.len();
+            out.push((abs, end));
+            start = end;
+        }
+        return out;
+    }
+
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let h_chars: Vec<(usize, char)> = haystack
+        .char_indices()
+        .flat_map(|(b_idx, ch)| ch.to_lowercase().map(move |lc| (b_idx, lc)))
+        .collect();
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle_chars.len() <= h_chars.len() {
+        if h_chars[i..i + needle_chars.len()]
+            .iter()
+            .zip(needle_chars.iter())
+            .all(|((_, hc), nc)| hc == nc)
+        {
+            let start_byte = h_chars[i].0;
+            let end_byte = if i + needle_chars.len() < h_chars.len() {
+                h_chars[i + needle_chars.len()].0
+            } else {
+                haystack.len()
+            };
+            if end_byte > start_byte {
+                out.push((start_byte, end_byte));
+            }
+            i += needle_chars.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    !find_case_insensitive_matches(haystack, needle).is_empty()
+}
+
+fn subtree_matches(val: &MongoValue, query: &str) -> bool {
+    match val {
+        MongoValue::Document(fields) => fields.iter().any(|(k, v)| {
+            contains_case_insensitive(k, query)
+                || contains_case_insensitive(&v.inline_summary(96), query)
+                || subtree_matches(v, query)
+        }),
+        MongoValue::Array(items) => items.iter().enumerate().any(|(idx, v)| {
+            contains_case_insensitive(&format!("[{idx}]"), query)
+                || contains_case_insensitive(&v.inline_summary(96), query)
+                || subtree_matches(v, query)
+        }),
+        _ => false,
+    }
+}
+
+fn count_tree_matches(val: &MongoValue, query: &str) -> usize {
+    fn walk(val: &MongoValue, key_label: &str, query: &str, count: &mut usize) {
+        let value_text = val.inline_summary(96);
+        if contains_case_insensitive(key_label, query)
+            || contains_case_insensitive(&value_text, query)
+        {
+            *count += 1;
+        }
+        match val {
+            MongoValue::Document(fields) => {
+                for (k, v) in fields {
+                    walk(v, k, query, count);
+                }
+            }
+            MongoValue::Array(items) => {
+                for (idx, v) in items.iter().enumerate() {
+                    walk(v, &format!("[{idx}]"), query, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    walk(val, "Document", query, &mut count);
+    count
+}
+
+fn highlight_search_in_layout_job(
+    job: &mut egui::text::LayoutJob,
+    matches: &[(usize, usize)],
+    active_idx: usize,
+    p: &Palette,
+) {
+    let active_bg = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 120);
+    let inactive_bg = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 45);
+
+    let mut new_sections = Vec::with_capacity(job.sections.len() + matches.len() * 2);
+    let mut m_idx = 0usize;
+
+    for sec in &job.sections {
+        let mut cur: usize = sec.byte_range.start.into();
+        let sec_end: usize = sec.byte_range.end.into();
+
+        while m_idx < matches.len() && matches[m_idx].1 <= cur {
+            m_idx += 1;
+        }
+
+        let mut scan_m = m_idx;
+        while cur < sec_end {
+            while scan_m < matches.len() && matches[scan_m].1 <= cur {
+                scan_m += 1;
+            }
+            if scan_m >= matches.len() || matches[scan_m].0 >= sec_end {
+                let mut tail = sec.clone();
+                tail.byte_range = egui::text::ByteIndex(cur)..egui::text::ByteIndex(sec_end);
+                new_sections.push(tail);
+                break;
+            }
+            let (m_start, m_end) = matches[scan_m];
+            if m_start > cur {
+                let mut pre = sec.clone();
+                pre.byte_range = egui::text::ByteIndex(cur)..egui::text::ByteIndex(m_start);
+                new_sections.push(pre);
+                cur = m_start;
+            }
+            let hit_end = m_end.min(sec_end);
+            if hit_end > cur {
+                let mut hit = sec.clone();
+                hit.byte_range = egui::text::ByteIndex(cur)..egui::text::ByteIndex(hit_end);
+                hit.format.background = if scan_m == active_idx {
+                    active_bg
+                } else {
+                    inactive_bg
+                };
+                new_sections.push(hit);
+                cur = hit_end;
+            }
+            if cur >= m_end {
+                scan_m += 1;
+            }
+        }
+    }
+
+    job.sections = new_sections;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    fn sample_doc() -> MongoValue {
+        MongoValue::Document(vec![
+            (
+                "_id".to_string(),
+                MongoValue::ObjectId("507f1f77bcf86cd799439011".to_string()),
+            ),
+            ("name".to_string(), MongoValue::String("Alice".to_string())),
+            ("age".to_string(), MongoValue::Int32(30)),
+            (
+                "tags".to_string(),
+                MongoValue::Array(vec![
+                    MongoValue::String("admin".to_string()),
+                    MongoValue::String("ops".to_string()),
+                ]),
+            ),
+        ])
+    }
+
+    fn make_harness(mode: MongoDocViewMode, with_error: bool) -> Harness<'static, (bool, MongoDocDialog)> {
+        let mut dlg = MongoDocDialog::default();
+        let key = SessionKey {
+            conn_id: "c1".to_string(),
+            database: "testdb".to_string(),
+        };
+        dlg.open_doc(key, "users".to_string(), false, sample_doc(), mode);
+        if with_error {
+            dlg.parse_error = Some("Unexpected token".to_string());
+        }
+        Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, (inited, dlg): &mut (bool, MongoDocDialog)| {
+                    if !*inited {
+                        crate::fonts::install(ui.ctx());
+                        *inited = true;
+                    }
+                    show(ui.ctx(), dlg);
+                },
+                (false, dlg),
+            )
+    }
+
+    fn assert_window_size_stable(mode: MongoDocViewMode, with_error: bool) {
+        let mut h = make_harness(mode, with_error);
+        for _ in 0..5 {
+            h.step();
+        }
+        let initial = h
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("mongo_doc_editor_window")))
+            .expect("mongo doc dialog rect");
+
+        for _ in 0..30 {
+            h.step();
+        }
+        let after = h
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("mongo_doc_editor_window")))
+            .expect("mongo doc dialog rect");
+
+        assert!(
+            (after.width() - initial.width()).abs() < 1.0,
+            "MongoDocDialog width grew from {} to {} (mode={mode:?}, with_error={with_error})",
+            initial.width(),
+            after.width()
+        );
+        assert!(
+            (after.height() - initial.height()).abs() < 1.0,
+            "MongoDocDialog height grew from {} to {} (mode={mode:?}, with_error={with_error})",
+            initial.height(),
+            after.height()
+        );
+    }
+
+    #[test]
+    fn doc_dialog_does_not_grow_over_frames_in_json_mode() {
+        assert_window_size_stable(MongoDocViewMode::Json, false);
+        assert_window_size_stable(MongoDocViewMode::Json, true);
+    }
+
+    #[test]
+    fn doc_dialog_does_not_grow_over_frames_in_tree_mode() {
+        assert_window_size_stable(MongoDocViewMode::Tree, false);
+    }
+
+    #[test]
+    fn search_matches_case_insensitive_and_utf8() {
+        let text = r#"{"name": "Gemerská Hôrka", "city": "GEMERSKÁ HÔRKA"}"#;
+        let hits = find_case_insensitive_matches(text, "hôrka");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&text[hits[0].0..hits[0].1], "Hôrka");
+        assert_eq!(&text[hits[1].0..hits[1].1], "HÔRKA");
+    }
+
+    #[test]
+    fn doc_dialog_search_stable_in_json_and_tree_modes() {
+        for mode in [MongoDocViewMode::Json, MongoDocViewMode::Tree] {
+            let mut h = make_harness(mode, false);
+            h.state_mut().1.search = "admin".to_string();
+            h.state_mut().1.scroll_to_match = true;
+            for _ in 0..10 {
+                h.step();
+            }
+            let rect = h
+                .ctx
+                .memory(|m| m.area_rect(egui::Id::unique("mongo_doc_editor_window")))
+                .expect("mongo doc dialog rect");
+            assert!(rect.width() >= 440.0 && rect.height() >= 340.0);
+        }
     }
 }

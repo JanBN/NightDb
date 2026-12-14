@@ -438,7 +438,34 @@ fn window_walkthrough() {
     let detail = table(&mut h).detail.as_ref().unwrap();
     assert_eq!(detail.filters.get("customer_id").map(String::as_str), Some("=1"));
     shot(&mut h, "21-panel-detail");
-    table(&mut h).detail = None;
+    // Detail 1 also has its own sidebar (Columns / Filters / References) below Master's.
+    let mut show_alls: Vec<_> = h.get_all_by_label("Show all").map(|n| n.rect().top()).collect();
+    show_alls.sort_by(f32::total_cmp);
+    assert_eq!(show_alls.len(), 2, "master and detail should each have a sidebar");
+    assert!(show_alls[1] > show_alls[0], "detail sidebar should be below master");
+    // Clicking a reference in Detail 1 opens Detail 2 underneath it.
+    let detail_ref = h
+        .get_all_by_label("customers")
+        .map(|node| node.rect().center())
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("detail reference row");
+    click(&mut h, detail_ref);
+    wait(&mut h, "nested detail", |app| {
+        app.table_mut(id)
+            .and_then(|t| t.detail.as_ref())
+            .and_then(|d| d.detail.as_ref())
+            .is_some_and(|d2| d2.loading.is_none())
+    });
+    assert!(table(&mut h).detail.as_ref().unwrap().detail.is_some());
+    // Closing Detail 1 cascades to Detail 2.
+    let close_detail1 = h
+        .get_all_by_label("Close detail")
+        .map(|n| n.rect().center())
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("close detail 1");
+    click(&mut h, close_detail1);
+    h.step();
+    assert!(table(&mut h).detail.is_none());
     table(&mut h).filters.clear();
     app(&mut h).reload(id, false);
     wait(&mut h, "filters cleared", loaded);
@@ -447,15 +474,17 @@ fn window_walkthrough() {
         let modifiers = if on { Modifiers::COMMAND } else { Modifiers::NONE };
         h.event(Event::ModifiersChanged(modifiers));
     };
+    let show_all_bottom = h.get_by_label("Show all").rect().bottom();
+    let col_y = |idx: usize| show_all_bottom + 16.0 + (idx as f32) * 24.0;
     ctrl(&mut h, true);
-    click(&mut h, pos2(371.0, 181.0));
-    click(&mut h, pos2(371.0, 205.0));
+    click(&mut h, pos2(371.0, col_y(1)));
+    click(&mut h, pos2(371.0, col_y(2)));
     ctrl(&mut h, false);
-    drag(&mut h, pos2(371.0, 205.0), pos2(371.0, 333.0));
+    drag(&mut h, pos2(371.0, col_y(2)), pos2(371.0, col_y(7) + 8.0));
     assert_eq!(table(&mut h).grid.ordered(), [0, 3, 4, 5, 6, 7, 1, 2]);
     shot(&mut h, "22-columns-moved");
     // The checkbox of a selected column hides the whole selection.
-    click(&mut h, pos2(320.0, 301.0));
+    click(&mut h, pos2(320.0, col_y(6)));
     assert_eq!(table(&mut h).grid.visible(), [0, 3, 4, 5, 6, 7]);
     let all = h.get_by_label("Show all").rect().center();
     click(&mut h, all);

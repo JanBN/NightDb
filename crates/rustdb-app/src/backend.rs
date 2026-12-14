@@ -500,13 +500,10 @@ impl RustDbApp {
             .iter_mut()
             .chain(self.tab_manager.closed_tabs.iter_mut())
         {
-            if let WorkspaceTab::Table(t) = tab {
-                if t.id == id {
-                    return Some(t);
-                }
-                if t.detail.as_ref().is_some_and(|d| d.id == id) {
-                    return t.detail.as_deref_mut();
-                }
+            if let WorkspaceTab::Table(t) = tab
+                && let Some(found) = t.find_mut(id)
+            {
+                return Some(found);
             }
         }
         None
@@ -630,12 +627,36 @@ impl RustDbApp {
         self.start_commit(review.tab, &review.sql, review.changes);
     }
 
+    fn ensure_conn_writable(&mut self, conn_id: &str, operation: &str) -> bool {
+        let Some(cfg) = self.config(conn_id) else {
+            return true;
+        };
+        if let Err(msg) = rustdb_core::write_guard::ensure_writable_operation(
+            cfg.read_only,
+            &cfg.name,
+            operation,
+        ) {
+            self.toast(true, msg);
+            return false;
+        }
+        true
+    }
+
     fn start_commit(
         &mut self,
         id: u64,
         sql: &str,
         changes: Vec<rustdb_core::changes::RowChange>,
     ) {
+        let Some(conn_id) = self
+            .table_mut(id)
+            .map(|tab| tab.target.key.conn_id.clone())
+        else {
+            return;
+        };
+        if !self.ensure_conn_writable(&conn_id, "commit changes") {
+            return;
+        }
         let Some(tab) = self.table_mut(id) else {
             return;
         };
@@ -729,6 +750,28 @@ impl RustDbApp {
         if sql.trim().is_empty() {
             return;
         }
+        let Some((conn_id, kind, read_only, driver)) = self.query_mut(id).map(|tab| {
+            (
+                tab.target.key.conn_id.clone(),
+                tab.target.kind,
+                tab.target.read_only,
+                tab.target.driver.clone(),
+            )
+        }) else {
+            return;
+        };
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let effective_ro = read_only || self.config(&conn_id).is_some_and(|c| c.read_only);
+        if let Err(msg) =
+            rustdb_core::write_guard::ensure_writable_script(effective_ro, &connection, kind, &sql)
+        {
+            if let Some(tab) = self.query_mut(id) {
+                tab.messages = vec![(true, msg.clone())];
+            }
+            self.log(&sql, 0, msg.clone(), true);
+            self.toast(true, msg);
+            return;
+        }
         let Some(tab) = self.query_mut(id) else {
             return;
         };
@@ -736,12 +779,7 @@ impl RustDbApp {
         tab.generation += 1;
         tab.messages.clear();
         tab.console_logs.clear();
-        let (driver, generation, conn_id) = (
-            tab.target.driver.clone(),
-            tab.generation,
-            tab.target.key.conn_id.clone(),
-        );
-        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let generation = tab.generation;
         self.history.push(&connection, &sql);
         self.spawn(async move {
             let result = driver
@@ -760,6 +798,28 @@ impl RustDbApp {
         if sql.trim().is_empty() {
             return;
         }
+        let Some((conn_id, kind, read_only, driver)) = self.query_designer_mut(id).map(|tab| {
+            (
+                tab.target.key.conn_id.clone(),
+                tab.target.kind,
+                tab.target.read_only,
+                tab.target.driver.clone(),
+            )
+        }) else {
+            return;
+        };
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let effective_ro = read_only || self.config(&conn_id).is_some_and(|c| c.read_only);
+        if let Err(msg) =
+            rustdb_core::write_guard::ensure_writable_script(effective_ro, &connection, kind, &sql)
+        {
+            if let Some(tab) = self.query_designer_mut(id) {
+                tab.messages = vec![(true, msg.clone())];
+            }
+            self.log(&sql, 0, msg.clone(), true);
+            self.toast(true, msg);
+            return;
+        }
         let Some(tab) = self.query_designer_mut(id) else {
             return;
         };
@@ -767,12 +827,7 @@ impl RustDbApp {
         tab.generation += 1;
         tab.messages.clear();
         tab.sub_tab = DesignerSubTab::Results;
-        let (driver, generation, conn_id) = (
-            tab.target.driver.clone(),
-            tab.generation,
-            tab.target.key.conn_id.clone(),
-        );
-        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let generation = tab.generation;
         self.history.push(&connection, &sql);
         self.spawn(async move {
             let result = driver
@@ -906,6 +961,15 @@ impl RustDbApp {
                 AppEvent::MongoCopied { target, report } => match report {
                     Ok(msg) => {
                         self.toast(false, msg);
+                        if !target.database.is_empty() {
+                            let server_key = SessionKey {
+                                conn_id: target.conn_id.clone(),
+                                database: String::new(),
+                            };
+                            if self.sessions.contains_key(&server_key) {
+                                self.connect(server_key);
+                            }
+                        }
                         self.connect(target);
                     }
                     Err(e) => {
@@ -1224,6 +1288,9 @@ impl RustDbApp {
     }
 
     pub fn copy_mongo_collections(&mut self, dlg: &crate::mongo_copy_dialog::MongoCopyDialog) {
+        if !self.ensure_conn_writable(&dlg.dst_conn_id, "copy collections") {
+            return;
+        }
         let src_key = SessionKey {
             conn_id: dlg.src_conn_id.clone(),
             database: dlg.src_db.clone(),
@@ -1263,11 +1330,13 @@ impl RustDbApp {
 
         let src_db = dlg.src_db.clone();
         let dst_db = dlg.dst_db.clone();
+        let views = dlg.views.clone();
+        let replace_existing = dlg.replace_existing;
         let mut items = dlg.items.clone();
         for item in &mut items {
             item.drop_target = dlg.replace_existing;
             item.copy_indexes = dlg.restore_indexes;
-            if item.target_db.is_none() && !dst_db.trim().is_empty() {
+            if !dst_db.trim().is_empty() {
                 item.target_db = Some(dst_db.clone());
             }
         }
@@ -1288,26 +1357,316 @@ impl RustDbApp {
                     .as_any()
                     .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>()),
             ) {
-                (Some(src), Some(dst)) => rustdb_drivers::mongo::copy_collections_with_mode(
-                    src,
-                    &src_db,
-                    dst,
-                    &dst_db,
-                    &items,
-                    conflict_mode,
-                )
-                .await
-                .map(|r| {
-                    format!(
-                        "Copied {} document(s), {} index(es) across {} collection(s)",
-                        r.copied_docs, r.copied_indexes, r.collections_processed
-                    )
-                })
-                .map_err(|e| e.to_string()),
+                (Some(src), Some(dst)) => {
+                    let coll_res = if !items.is_empty() {
+                        rustdb_drivers::mongo::copy_collections_with_mode(
+                            src,
+                            &src_db,
+                            dst,
+                            &dst_db,
+                            &items,
+                            conflict_mode,
+                        )
+                        .await
+                    } else {
+                        Ok(Default::default())
+                    };
+                    match coll_res {
+                        Ok(r) => {
+                            let view_res = if !views.is_empty() {
+                                rustdb_drivers::mongo::copy_views(
+                                    src,
+                                    &src_db,
+                                    dst,
+                                    &dst_db,
+                                    &views,
+                                    replace_existing,
+                                )
+                                .await
+                            } else {
+                                Ok(0)
+                            };
+                            view_res.map(|vc| {
+                                if vc > 0 {
+                                    format!(
+                                        "Copied {} document(s), {} index(es), {} collection(s), {} view(s)",
+                                        r.copied_docs, r.copied_indexes, r.collections_processed, vc
+                                    )
+                                } else {
+                                    format!(
+                                        "Copied {} document(s), {} index(es) across {} collection(s)",
+                                        r.copied_docs, r.copied_indexes, r.collections_processed
+                                    )
+                                }
+                            })
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
                 _ => Err("Source or target connection is not a MongoDB driver".to_string()),
             };
             let _ = tx.send(AppEvent::MongoCopied {
                 target: dst_key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn resolve_mongo_driver(&self, key: &SessionKey) -> Result<std::sync::Arc<dyn rustdb_core::driver::DbDriver>, String> {
+        if let Some(session) = self.sessions.get(key) {
+            return Ok(session.driver.clone());
+        }
+        let server_key = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: String::new(),
+        };
+        if let Some(session) = self.sessions.get(&server_key) {
+            return Ok(session.driver.clone());
+        }
+        let Some(mut cfg) = self.config(&key.conn_id).cloned() else {
+            return Err(format!("Connection '{}' not found", key.conn_id));
+        };
+        if !key.database.is_empty() {
+            cfg.database = key.database.clone();
+        }
+        create_driver(&cfg).map_err(|e| e.to_string())
+    }
+
+    pub fn create_mongo_collection(&mut self, key: SessionKey, coll_name: String) {
+        if !self.ensure_conn_writable(&key.conn_id, "create collection") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => rustdb_drivers::mongo::create_collection(m, &db_name, &coll_name)
+                    .await
+                    .map(|_| format!("Created collection `{db_name}.{coll_name}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn rename_mongo_collection(
+        &mut self,
+        key: SessionKey,
+        old_name: String,
+        new_name: String,
+    ) {
+        if !self.ensure_conn_writable(&key.conn_id, "rename collection") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => rustdb_drivers::mongo::rename_collection(
+                    m, &db_name, &old_name, &new_name,
+                )
+                .await
+                .map(|_| format!("Renamed `{old_name}` to `{new_name}`"))
+                .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn rename_mongo_database(&mut self, key: SessionKey, new_db: String) {
+        if !self.ensure_conn_writable(&key.conn_id, "rename database") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let old_db = key.database.clone();
+        self.sessions.remove(&key);
+        let target = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: new_db.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => rustdb_drivers::mongo::rename_database(m, &old_db, &new_db)
+                    .await
+                    .map(|_| format!("Renamed database `{old_db}` to `{new_db}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied { target, report });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn clear_mongo_collections(&mut self, key: SessionKey, names: Vec<String>) {
+        if !self.ensure_conn_writable(&key.conn_id, "clear collections") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => {
+                    let mut total = 0_u64;
+                    let mut err = None;
+                    for coll in &names {
+                        match rustdb_drivers::mongo::clear_collection(m, &db_name, coll).await {
+                            Ok(n) => total += n,
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(format!(
+                            "Cleared {total} document(s) from {} collection(s)",
+                            names.len()
+                        )),
+                    }
+                }
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn drop_mongo_collections(&mut self, key: SessionKey, names: Vec<String>) {
+        if !self.ensure_conn_writable(&key.conn_id, "drop collections") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => {
+                    let mut err = None;
+                    for coll in &names {
+                        if let Err(e) =
+                            rustdb_drivers::mongo::drop_collection(m, &db_name, coll).await
+                        {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(format!("Dropped {} collection(s)/view(s)", names.len())),
+                    }
+                }
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn drop_mongo_database(&mut self, key: SessionKey) {
+        if !self.ensure_conn_writable(&key.conn_id, "drop database") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        self.sessions.remove(&key);
+        let server_key = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: String::new(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<rustdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => rustdb_drivers::mongo::drop_database(m, &db_name)
+                    .await
+                    .map(|_| format!("Dropped database `{db_name}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: server_key,
                 report,
             });
             ctx.request_repaint();
@@ -1321,6 +1680,9 @@ impl RustDbApp {
         id_value: rustdb_core::mongo::MongoValue,
         new_doc: rustdb_core::mongo::MongoValue,
     ) {
+        if !self.ensure_conn_writable(&key.conn_id, "update document") {
+            return;
+        }
         let Some(driver) = self.sessions.get(&key).map(|s| s.driver.clone()) else {
             self.toast(true, "Not connected to MongoDB.".to_string());
             return;

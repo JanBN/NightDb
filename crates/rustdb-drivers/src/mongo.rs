@@ -2223,6 +2223,198 @@ async fn restore_indexes(
     Ok(copied)
 }
 
+pub async fn create_collection(
+    driver: &MongoDriver,
+    db_name: &str,
+    coll_name: &str,
+) -> DbResult<()> {
+    let client = driver.get_client().await?;
+    client
+        .database(db_name)
+        .create_collection(coll_name, None)
+        .await
+        .map_err(|e| DbError::Query(format!("create_collection failed: {e}")))
+}
+
+pub async fn drop_collection(
+    driver: &MongoDriver,
+    db_name: &str,
+    coll_name: &str,
+) -> DbResult<()> {
+    let client = driver.get_client().await?;
+    client
+        .database(db_name)
+        .collection::<Document>(coll_name)
+        .drop(None)
+        .await
+        .map_err(|e| DbError::Query(format!("drop_collection failed: {e}")))
+}
+
+pub async fn clear_collection(
+    driver: &MongoDriver,
+    db_name: &str,
+    coll_name: &str,
+) -> DbResult<u64> {
+    let client = driver.get_client().await?;
+    let res = client
+        .database(db_name)
+        .collection::<Document>(coll_name)
+        .delete_many(Document::new(), None)
+        .await
+        .map_err(|e| DbError::Query(format!("clear_collection failed: {e}")))?;
+    Ok(res.deleted_count)
+}
+
+pub async fn rename_collection(
+    driver: &MongoDriver,
+    db_name: &str,
+    old_name: &str,
+    new_name: &str,
+) -> DbResult<()> {
+    let client = driver.get_client().await?;
+    client
+        .database("admin")
+        .run_command(
+            doc! {
+                "renameCollection": format!("{db_name}.{old_name}"),
+                "to": format!("{db_name}.{new_name}"),
+            },
+            None,
+        )
+        .await
+        .map_err(|e| DbError::Query(format!("renameCollection failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn drop_database(driver: &MongoDriver, db_name: &str) -> DbResult<()> {
+    let client = driver.get_client().await?;
+    client
+        .database(db_name)
+        .drop(None)
+        .await
+        .map_err(|e| DbError::Query(format!("drop_database failed: {e}")))
+}
+
+pub async fn copy_views(
+    src: &MongoDriver,
+    src_db: &str,
+    dst: &MongoDriver,
+    dst_db: &str,
+    view_names: &[String],
+    drop_target: bool,
+) -> DbResult<u64> {
+    if view_names.is_empty() {
+        return Ok(0);
+    }
+    let src_client = src.get_client().await?;
+    let dst_client = dst.get_client().await?;
+    let src_database = src_client.database(src_db);
+    let dst_database = dst_client.database(dst_db);
+
+    let mut cursor = src_database
+        .list_collections(Some(doc! { "type": "view" }), None)
+        .await
+        .map_err(|e| DbError::Query(format!("list_collections (views) failed: {e}")))?;
+
+    let mut copied = 0_u64;
+    while let Some(spec) = cursor
+        .try_next()
+        .await
+        .map_err(|e| DbError::Query(format!("list_collections cursor error: {e}")))?
+    {
+        if !view_names.iter().any(|n| n == &spec.name) {
+            continue;
+        }
+        let Some(view_on) = spec.options.view_on.clone() else {
+            continue;
+        };
+        let pipeline: Vec<Bson> = spec
+            .options
+            .pipeline
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(Bson::Document)
+            .collect();
+
+        if drop_target {
+            let _ = dst_database
+                .collection::<Document>(&spec.name)
+                .drop(None)
+                .await;
+        }
+        dst_database
+            .run_command(
+                doc! {
+                    "create": &spec.name,
+                    "viewOn": view_on,
+                    "pipeline": pipeline,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| DbError::Query(format!("create view '{}' failed: {e}", spec.name)))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+pub async fn rename_database(
+    driver: &MongoDriver,
+    old_db: &str,
+    new_db: &str,
+) -> DbResult<()> {
+    if old_db == new_db {
+        return Ok(());
+    }
+    let client = driver.get_client().await?;
+    let src_database = client.database(old_db);
+    let mut cursor = src_database
+        .list_collections(None, None)
+        .await
+        .map_err(|e| DbError::Query(format!("list_collections failed: {e}")))?;
+
+    let mut colls = Vec::new();
+    let mut views = Vec::new();
+    while let Some(spec) = cursor
+        .try_next()
+        .await
+        .map_err(|e| DbError::Query(format!("list_collections cursor error: {e}")))?
+    {
+        if spec.name.starts_with("system.") {
+            continue;
+        }
+        if matches!(spec.collection_type, mongodb::results::CollectionType::View) {
+            views.push(spec.name);
+        } else {
+            colls.push(MongoCopyOptions {
+                source_collection: spec.name.clone(),
+                target_collection: spec.name,
+                target_db: Some(new_db.to_string()),
+                drop_target: true,
+                copy_indexes: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    if !colls.is_empty() {
+        copy_collections_with_mode(
+            driver,
+            old_db,
+            driver,
+            new_db,
+            &colls,
+            MongoCopyConflictMode::ErrorOnDuplicate,
+        )
+        .await?;
+    }
+    if !views.is_empty() {
+        copy_views(driver, old_db, driver, new_db, &views, true).await?;
+    }
+    drop_database(driver, old_db).await
+}
+
 // ============================================================================
 // 8. Minimal Base64 Helpers
 // ============================================================================

@@ -557,14 +557,9 @@ fn toolbar(
         }
         ui.separator();
 
-        ui.add(
-            egui::TextEdit::singleline(&mut tab.diagram.filter_text)
-                .hint_text("Filter tables or columns…")
-                .desired_width(160.0),
-        );
-        if !tab.diagram.filter_text.is_empty() && ui.small_button("×").clicked() {
-            tab.diagram.filter_text.clear();
-        }
+        widgets::clearable_text_edit(ui, &mut tab.diagram.filter_text, Some(160.0), |te| {
+            te.hint_text("Filter tables or columns…")
+        });
 
         if ui
             .small_button("Sync")

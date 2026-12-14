@@ -16,6 +16,7 @@ pub enum Icon {
     Database,
     Table,
     View,
+    ViewOff,
     Sql,
     Columns,
     Filter,
@@ -113,6 +114,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             arc(0.0, 2.0, 5.5, 215.0, 325.0);
             arc(0.0, -2.0, 5.5, 35.0, 145.0);
             painter.circle_filled(c, 1.8, color);
+        }
+        Icon::ViewOff => {
+            arc(0.0, 2.0, 5.5, 215.0, 325.0);
+            arc(0.0, -2.0, 5.5, 35.0, 145.0);
+            painter.circle_filled(c, 1.8, color);
+            line(&[(-4.5, 4.5), (4.5, -4.5)]);
         }
         Icon::Sql => {
             painter.add(Shape::closed_line(
@@ -704,16 +711,13 @@ pub fn filter_menu(
             .font(semibold(TextSize::SM))
             .color(p.text_dim),
     );
-    let input = ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(if class.is_temporal() {
-                "e.g. 2026-05 or 2026-05-01"
-            } else {
-                "Value"
-            })
-            .margin(egui::Margin::symmetric(8, 5))
-            .desired_width(f32::INFINITY),
-    );
+    let input = clearable_text_edit(ui, value, Some(f32::INFINITY), |te| {
+        te.hint_text(if class.is_temporal() {
+            "e.g. 2026-05 or 2026-05-01"
+        } else {
+            "Value"
+        })
+    });
     let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.add_space(Space::XS);
 
@@ -833,7 +837,7 @@ pub fn engine_color(kind: DbKind) -> Color32 {
         DbKind::Sqlite => Color32::from_rgb(56, 139, 253),
         DbKind::Postgres => Color32::from_rgb(77, 124, 204),
         DbKind::Mysql => Color32::from_rgb(234, 138, 30),
-        DbKind::Mssql => Color32::from_rgb(204, 41, 39),
+        DbKind::Mssql => Color32::from_rgb(20, 148, 165),
         DbKind::Mongo => Color32::from_rgb(16, 170, 80),
     }
 }
@@ -954,4 +958,103 @@ pub fn engine_badge(ui: &Ui, rect: Rect, kind: DbKind) {
     let icon_size = (rect.size().min_elem() - 2.0).clamp(10.0, 18.0);
     let icon_rect = Rect::from_center_size(rect.center(), vec2(icon_size, icon_size));
     paint_engine_icon_with_color(ui.painter(), icon_rect, kind, color);
+}
+
+/// Single-line `TextEdit` with an inline clear (`×`) button on the right whenever `text` is non-empty.
+pub fn clearable_text_edit(
+    ui: &mut Ui,
+    text: &mut String,
+    desired_width: Option<f32>,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
+    let p = Palette::of(ui);
+    let clear_w = 18.0;
+    let has_text = !text.is_empty() && ui.is_enabled();
+    let total_w = match desired_width {
+        Some(w) if w.is_infinite() => ui.available_width().max(40.0),
+        Some(w) => w,
+        None => ui.spacing().text_edit_width,
+    };
+    let inner_margin = egui::Margin::symmetric(6, 4);
+    let content_w = (total_w - inner_margin.sum().x).max(16.0);
+    let edit_w = if has_text {
+        (content_w - clear_w).max(16.0)
+    } else {
+        content_w
+    };
+
+    let mut cleared = false;
+    let mut edit_resp: Option<Response> = None;
+
+    let frame_resp = egui::Frame::new()
+        .fill(p.bg)
+        .corner_radius(Radius::MD)
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            ui.set_min_width(content_w);
+            ui.set_max_width(content_w);
+            ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.min(20.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let edit = configure(
+                    egui::TextEdit::singleline(text)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(edit_w),
+                );
+                let resp = ui.add(edit);
+                if has_text {
+                    let (clear_rect, clear_resp) = ui.allocate_exact_size(
+                        vec2(clear_w, resp.rect.height().max(16.0)),
+                        Sense::click(),
+                    );
+                    let clear_resp = clear_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Clear");
+                    let icon_rect =
+                        Rect::from_center_size(clear_rect.center(), vec2(14.0, 14.0));
+                    if clear_resp.hovered() {
+                        ui.painter().rect_filled(icon_rect, Radius::SM, p.hover);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        icon_rect,
+                        Icon::Close,
+                        if clear_resp.hovered() {
+                            p.text
+                        } else {
+                            p.text_dim
+                        },
+                    );
+                    if clear_resp.clicked() {
+                        cleared = true;
+                    }
+                }
+                edit_resp = Some(resp);
+            });
+        });
+
+    let mut resp = edit_resp.expect("TextEdit always rendered");
+    let frame_rect = frame_resp.response.rect;
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.0, p.accent)
+    } else if frame_resp.response.hovered() || resp.hovered() {
+        Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+    } else {
+        Stroke::new(1.0, p.border)
+    };
+    ui.painter()
+        .rect_stroke(frame_rect, Radius::MD, stroke, StrokeKind::Inside);
+
+    if frame_resp.response.clicked() {
+        resp.request_focus();
+    }
+    if cleared {
+        text.clear();
+        resp.mark_changed();
+        resp.request_focus();
+    }
+    resp.rect = frame_rect;
+    resp
 }

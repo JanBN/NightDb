@@ -6,6 +6,7 @@ use rustdb_core::mongo::{
 };
 
 use crate::theme::{Palette, Radius, Space, TextSize};
+use crate::widgets;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MongoVqbField {
@@ -191,8 +192,9 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
                 .show(ui, |ui| {
                     ui.set_width(tree_inner_w);
                     let has_fields = !dlg.available_fields.is_empty();
+                    let spacing = ui.spacing().item_spacing.x;
                     let label_w = 68.0;
-                    let drop_w = if has_fields { 22.0 } else { 0.0 };
+                    let drop_w = if has_fields { 22.0 + spacing } else { 0.0 };
 
                     // Row 1: Projection (full width, with type-ahead autocomplete)
                     ui.horizontal(|ui| {
@@ -205,7 +207,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
                                     .color(p.text),
                             ),
                         );
-                        let input_w = (tree_inner_w - label_w - drop_w - 20.0).max(200.0);
+                        let input_w = (tree_inner_w - label_w - drop_w - spacing - 12.0).max(160.0);
                         show_field_spec_autocomplete(
                             ui,
                             Id::unique("mongo-vqb-proj-ac"),
@@ -232,9 +234,9 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
                                     .color(p.text),
                             ),
                         );
-                        let skip_limit_w = 216.0;
-                        let sort_w = (tree_inner_w - label_w - drop_w - skip_limit_w - 28.0)
-                            .max(160.0);
+                        let skip_limit_w = 224.0 + spacing * 4.0;
+                        let sort_w = (tree_inner_w - label_w - drop_w - skip_limit_w - spacing * 2.0 - 12.0)
+                            .max(120.0);
 
                         show_field_spec_autocomplete(
                             ui,
@@ -255,7 +257,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
                                 .strong()
                                 .color(p.text),
                         );
-                        edit_opt_u64(ui, &mut dlg.state.skip, "0", 60.0);
+                        edit_opt_u64(ui, &mut dlg.state.skip, "0", 52.0);
 
                         ui.add_space(Space::XS);
                         ui.label(
@@ -264,7 +266,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
                                 .strong()
                                 .color(p.text),
                         );
-                        edit_opt_u64(ui, &mut dlg.state.limit, "100", 60.0);
+                        edit_opt_u64(ui, &mut dlg.state.limit, "100", 52.0);
                     });
                 });
 
@@ -363,11 +365,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoQueryBuilderDialog) -> Option<Vq
 
 fn edit_opt_u64(ui: &mut Ui, value: &mut Option<u64>, hint: &str, width: f32) {
     let mut buf = value.map(|v| v.to_string()).unwrap_or_default();
-    let resp = ui.add(
-        egui::TextEdit::singleline(&mut buf)
-            .hint_text(hint)
-            .desired_width(width),
-    );
+    let resp = widgets::clearable_text_edit(ui, &mut buf, Some(width), |te| te.hint_text(hint));
     if resp.changed() {
         buf.retain(|c| c.is_ascii_digit());
         *value = if buf.is_empty() {
@@ -391,21 +389,20 @@ fn show_field_spec_autocomplete(
     ac: &mut AutocompleteState,
     p: &Palette,
 ) {
-    let resp = ui.add(
-        egui::TextEdit::singleline(target)
-            .id(ac_id.with("edit"))
-            .hint_text(hint)
-            .desired_width(input_w),
-    );
+    let resp = widgets::clearable_text_edit(ui, target, Some(input_w), |te| {
+        te.id(ac_id.with("edit")).hint_text(hint)
+    });
 
     let mut toggle_clicked = false;
-    if !fields.is_empty()
-        && ui
+    let mut toggle_rect = resp.rect;
+    if !fields.is_empty() {
+        let btn_resp = ui
             .add_sized(vec2(20.0, 22.0), egui::Button::new("▾"))
-            .on_hover_text("Show fields")
-            .clicked()
-    {
-        toggle_clicked = true;
+            .on_hover_text("Show fields");
+        toggle_rect = btn_resp.rect;
+        if btn_resp.clicked() {
+            toggle_clicked = true;
+        }
     }
 
     if resp.changed() || resp.gained_focus() {
@@ -435,10 +432,13 @@ fn show_field_spec_autocomplete(
     let query = last_token.strip_prefix('-').unwrap_or(last_token);
     let q_lower = query.to_ascii_lowercase();
 
-    let matches: Vec<&MongoVqbField> = fields
+    let mut matches: Vec<&MongoVqbField> = fields
         .iter()
         .filter(|f| q_lower.is_empty() || f.name.to_ascii_lowercase().contains(&q_lower))
         .collect();
+    if !q_lower.is_empty() {
+        matches.sort_by_key(|f| !f.name.to_ascii_lowercase().starts_with(&q_lower));
+    }
 
     if matches.is_empty() {
         return;
@@ -486,11 +486,10 @@ fn show_field_spec_autocomplete(
 
     let popup_pos = pos2(resp.rect.left(), resp.rect.bottom() + 2.0);
     let popup_w = (input_w + 24.0).clamp(240.0, 380.0);
-    let mut keep_open = resp.has_focus() || ac.force_open;
     let mut picked: Option<String> = None;
 
     let area_resp = egui::Area::new(ac_id.with("popup"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .fixed_pos(popup_pos)
         .constrain(true)
         .show(ui.ctx(), |ui| {
@@ -547,11 +546,22 @@ fn show_field_spec_autocomplete(
         return;
     }
 
-    if ui.input(|i| i.pointer.any_pressed())
-        && !resp.hovered()
-        && !area_resp.response.hovered()
-        && !toggle_clicked
-    {
+    let (any_pressed, any_down, pointer_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.any_pressed(),
+            i.pointer.any_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let in_popup = pointer_pos.is_some_and(|pos| area_resp.response.rect.contains(pos));
+    let in_trigger = pointer_pos
+        .is_some_and(|pos| resp.rect.contains(pos) || toggle_rect.contains(pos));
+
+    let mut keep_open = resp.has_focus() || ac.force_open || in_popup;
+    if any_pressed && !in_popup && !in_trigger && !toggle_clicked {
+        keep_open = false;
+    }
+    if resp.lost_focus() && !in_popup && !ac.force_open && !any_down {
         keep_open = false;
     }
 
@@ -591,23 +601,22 @@ fn show_inline_autocomplete(
     p: &Palette,
 ) -> Option<(String, Option<MongoVqbType>)> {
     let has_cands = !candidates.is_empty();
-    let drop_w = if has_cands { 20.0 } else { 0.0 };
-    let edit_w = (total_w - drop_w - if has_cands { 2.0 } else { 0.0 }).max(70.0);
+    let spacing = ui.spacing().item_spacing.x;
+    let drop_w = if has_cands { 18.0 + spacing } else { 0.0 };
+    let edit_w = (total_w - drop_w - 8.0).max(70.0);
 
-    let resp = ui.add(
-        egui::TextEdit::singleline(text)
-            .id(ac_id.with("edit"))
-            .hint_text(hint)
-            .desired_width(edit_w),
-    );
+    let resp = widgets::clearable_text_edit(ui, text, Some(edit_w), |te| {
+        te.id(ac_id.with("edit")).hint_text(hint)
+    });
 
     let mut toggle_clicked = false;
-    if has_cands
-        && ui
-            .add_sized(vec2(18.0, 22.0), egui::Button::new("▾"))
-            .clicked()
-    {
-        toggle_clicked = true;
+    let mut toggle_rect = resp.rect;
+    if has_cands {
+        let btn_resp = ui.add_sized(vec2(18.0, 22.0), egui::Button::new("▾"));
+        toggle_rect = btn_resp.rect;
+        if btn_resp.clicked() {
+            toggle_clicked = true;
+        }
     }
 
     if resp.changed() || resp.gained_focus() {
@@ -633,7 +642,8 @@ fn show_inline_autocomplete(
     }
 
     let q_lower = text.trim().to_ascii_lowercase();
-    let matches: Vec<&(String, Option<MongoVqbType>)> = if ac.force_open || q_lower.is_empty() {
+    let mut matches: Vec<&(String, Option<MongoVqbType>)> = if ac.force_open || q_lower.is_empty()
+    {
         candidates.iter().collect()
     } else {
         candidates
@@ -641,6 +651,9 @@ fn show_inline_autocomplete(
             .filter(|(label, _)| label.to_ascii_lowercase().contains(&q_lower))
             .collect()
     };
+    if !ac.force_open && !q_lower.is_empty() {
+        matches.sort_by_key(|(label, _)| !label.to_ascii_lowercase().starts_with(&q_lower));
+    }
 
     if matches.is_empty() {
         return None;
@@ -677,10 +690,9 @@ fn show_inline_autocomplete(
     let popup_pos = pos2(resp.rect.left(), resp.rect.bottom() + 2.0);
     let popup_w = total_w.max(210.0);
     let mut picked: Option<(String, Option<MongoVqbType>)> = None;
-    let mut keep_open = resp.has_focus() || ac.force_open;
 
     let area_resp = egui::Area::new(ac_id.with("popup"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .fixed_pos(popup_pos)
         .constrain(true)
         .show(ui.ctx(), |ui| {
@@ -725,11 +737,22 @@ fn show_inline_autocomplete(
         return picked;
     }
 
-    if ui.input(|i| i.pointer.any_pressed())
-        && !resp.hovered()
-        && !area_resp.response.hovered()
-        && !toggle_clicked
-    {
+    let (any_pressed, any_down, pointer_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.any_pressed(),
+            i.pointer.any_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let in_popup = pointer_pos.is_some_and(|pos| area_resp.response.rect.contains(pos));
+    let in_trigger = pointer_pos
+        .is_some_and(|pos| resp.rect.contains(pos) || toggle_rect.contains(pos));
+
+    let mut keep_open = resp.has_focus() || ac.force_open || in_popup;
+    if any_pressed && !in_popup && !in_trigger && !toggle_clicked {
+        keep_open = false;
+    }
+    if resp.lost_focus() && !in_popup && !ac.force_open && !any_down {
         keep_open = false;
     }
 
@@ -854,7 +877,7 @@ fn show_group(
         let trunk_x = header_rect.left() + 14.0;
         let trunk_top_y = header_rect.bottom();
         let child_indent = 28.0;
-        let child_max_w = (inner_w - child_indent).max(380.0);
+        let child_max_w = (inner_w - child_indent - ui.spacing().item_spacing.x).max(380.0);
 
         if !group.rules.is_empty() {
             ui.add_space(Space::XS);
@@ -958,17 +981,19 @@ fn show_rule_row(
     let mut clone = false;
 
     ui.horizontal(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
         let actions_w = 56.0;
         let op_w = 118.0;
         let show_type = !rule.op.has_single_type();
         let type_w = if show_type { 82.0 } else { 0.0 };
         let show_val = rule.op.needs_value();
-        let gaps = 32.0;
+        let gap_count = 4.0 + if show_type { 1.0 } else { 0.0 };
+        let gaps = spacing * gap_count + 8.0;
         let remaining = (max_w - actions_w - op_w - type_w - gaps).max(180.0);
 
         let (field_w, value_w) = if show_val {
-            let fw = (remaining * 0.42).clamp(120.0, 220.0);
-            let vw = (remaining - fw - 8.0).max(100.0);
+            let fw = (remaining * 0.42).clamp(110.0, 220.0);
+            let vw = (remaining - fw - spacing).max(90.0);
             (fw, vw)
         } else {
             (remaining.clamp(140.0, 280.0), 0.0)
@@ -1147,4 +1172,290 @@ fn show_rule_row(
     });
 
     (remove, clone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+
+    fn sample_dialog() -> MongoQueryBuilderDialog {
+        MongoQueryBuilderDialog {
+            open: true,
+            collection: "dustbinCollectionPlanStates".to_string(),
+            state: MongoVqbState::default(),
+            available_fields: vec![
+                MongoVqbField {
+                    name: "_id".to_string(),
+                    ty: MongoVqbType::ObjectId,
+                    sample_values: vec!["6b0d926c8884".to_string()],
+                },
+                MongoVqbField {
+                    name: "collectionPlace".to_string(),
+                    ty: MongoVqbType::Json,
+                    sample_values: vec![],
+                },
+                MongoVqbField {
+                    name: "collectionPlace.collectionPlaceId".to_string(),
+                    ty: MongoVqbType::ObjectId,
+                    sample_values: vec!["6b0d926c8884".to_string()],
+                },
+                MongoVqbField {
+                    name: "collectionPlace.name".to_string(),
+                    ty: MongoVqbType::String,
+                    sample_values: vec!["Main".to_string()],
+                },
+                MongoVqbField {
+                    name: "collectionPlanShortcut".to_string(),
+                    ty: MongoVqbType::String,
+                    sample_values: vec!["plan1".to_string()],
+                },
+            ],
+            can_reload: false,
+            ac: AutocompleteState::default(),
+        }
+    }
+
+    fn make_harness() -> Harness<'static, (bool, MongoQueryBuilderDialog)> {
+        Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, (inited, dlg): &mut (bool, MongoQueryBuilderDialog)| {
+                    if !*inited {
+                        crate::fonts::install(ui.ctx());
+                        *inited = true;
+                    }
+                    show(ui.ctx(), dlg);
+                },
+                (false, sample_dialog()),
+            )
+    }
+
+    #[test]
+    fn vqb_dialog_does_not_grow_over_frames() {
+        let mut h = make_harness();
+
+        for _ in 0..5 {
+            h.step();
+        }
+        let w_initial = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("mongo-vqb-dialog")))
+            .expect("vqb window rect")
+            .width();
+
+        for _ in 0..20 {
+            h.step();
+        }
+        let w_after = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("mongo-vqb-dialog")))
+            .expect("vqb window rect")
+            .width();
+
+        assert!(
+            (w_after - w_initial).abs() < 1.0,
+            "VQB window grew from {w_initial} to {w_after}"
+        );
+    }
+
+    #[test]
+    fn vqb_field_autocomplete_click_selects_item() {
+        let mut h = make_harness();
+
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Click the Field dropdown toggle button "▾" (first one is rule 0 field)
+        let toggle = h.get_all_by_label("▾").next().expect("field toggle");
+        toggle.click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Click "collectionPlace" in the popup
+        let item = h.get_by_label("collectionPlace");
+        item.click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let rule = match &h.state().1.state.root.rules[0] {
+            MongoVqbNode::Rule(r) => r,
+            _ => panic!("expected rule"),
+        };
+        assert_eq!(
+            rule.field, "collectionPlace",
+            "clicking autocomplete item should populate rule.field"
+        );
+    }
+
+    #[test]
+    fn vqb_field_typing_then_click_selects_item() {
+        let mut h = make_harness();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Focus Field TextEdit (first TextInput) and type "colle" (force_open == false)
+        let field_edit = h
+            .get_all_by_role(Role::TextInput)
+            .next()
+            .expect("field text input");
+        field_edit.click();
+        field_edit.type_text("colle");
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Click "collectionPlace" in the popup
+        let item = h.get_by_label("collectionPlace");
+        item.click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let rule = match &h.state().1.state.root.rules[0] {
+            MongoVqbNode::Rule(r) => r,
+            _ => panic!("expected rule"),
+        };
+        assert_eq!(rule.field, "collectionPlace");
+    }
+
+    #[test]
+    fn vqb_operator_and_type_comboboxes_select_values() {
+        let mut h = make_harness();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Change Operator from "equal" to "greater than" (first ComboBox)
+        let op_combo = h
+            .get_all_by_role(Role::ComboBox)
+            .next()
+            .expect("op combobox");
+        op_combo.click();
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_label("not equal").click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Change Type from "String" to "Int32" (second ComboBox)
+        let type_combo = h
+            .get_all_by_role(Role::ComboBox)
+            .nth(1)
+            .expect("type combobox");
+        type_combo.click();
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_label("Int32").click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let rule = match &h.state().1.state.root.rules[0] {
+            MongoVqbNode::Rule(r) => r,
+            _ => panic!("expected rule"),
+        };
+        assert_eq!(rule.op, MongoVqbOp::NotEqual);
+        assert_eq!(rule.value_type, MongoVqbType::Int32);
+    }
+
+    #[test]
+    fn vqb_projection_autocomplete_click_selects_item() {
+        let mut h = make_harness();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        // Click the Projection "▾" button (3rd "▾": rule field, rule value? no, value has 0 or 1, proj, sort)
+        let toggles: Vec<_> = h.get_all_by_label("▾").collect();
+        // rule 0 has field "▾" (index 0), projection has "▾" (index 1), sort has "▾" (index 2)
+        toggles[1].click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        h.get_by_label("collectionPlace").click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        assert!(
+            h.state().1.state.projection.contains("collectionPlace"),
+            "projection was: {:?}",
+            h.state().1.state.projection
+        );
+    }
+
+    #[test]
+    fn vqb_nested_group_does_not_grow_over_frames() {
+        let mut h = make_harness();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        h.get_by_label("+ Group").click();
+        for _ in 0..5 {
+            h.step();
+        }
+
+        let w_initial = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("mongo-vqb-dialog")))
+            .expect("vqb window rect")
+            .width();
+
+        for _ in 0..20 {
+            h.step();
+        }
+        let w_after = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("mongo-vqb-dialog")))
+            .expect("vqb window rect")
+            .width();
+
+        assert!(
+            (w_after - w_initial).abs() < 1.0,
+            "VQB window with nested group grew from {w_initial} to {w_after}"
+        );
+    }
+
+    #[test]
+    fn vqb_dot_notation_suggests_and_selects_subdocument_field() {
+        let mut h = make_harness();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let field_edit = h
+            .get_all_by_role(Role::TextInput)
+            .next()
+            .expect("field text input");
+        field_edit.click();
+        field_edit.type_text("collectionPlace.");
+        for _ in 0..3 {
+            h.step();
+        }
+
+        h.get_by_label("collectionPlace.collectionPlaceId").click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let rule = match &h.state().1.state.root.rules[0] {
+            MongoVqbNode::Rule(r) => r,
+            _ => panic!("expected rule"),
+        };
+        assert_eq!(rule.field, "collectionPlace.collectionPlaceId");
+        assert_eq!(rule.value_type, MongoVqbType::ObjectId);
+    }
 }

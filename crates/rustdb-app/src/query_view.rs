@@ -1,7 +1,7 @@
 //! SQL editor tab: editor on top, result grids and messages below.
 use egui::{Frame, Margin, RichText, Stroke, Ui};
 use rustdb_core::export::{ExportFormat, export, export_mongo};
-use rustdb_core::filter::{eval_cell, parse_filter};
+use rustdb_core::filter::{eval_cell, parse_filter, typed};
 use rustdb_core::model::{CellValue, DatabaseSchema, DbKind, IndexInfo, SortDir, SortSpec};
 use rustdb_core::mongo::MongoValue;
 use rustdb_core::sql::statement_at;
@@ -195,11 +195,9 @@ fn history_menu(ui: &mut Ui, tab: &mut QueryTab, history: &mut History) {
             ui.set_width(520.0);
             let id = egui::Id::unique(("history-search", tab.id));
             let mut search: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-            ui.add(
-                egui::TextEdit::singleline(&mut search)
-                    .hint_text("Search history…")
-                    .desired_width(f32::INFINITY),
-            );
+            widgets::clearable_text_edit(ui, &mut search, Some(f32::INFINITY), |te| {
+                te.hint_text("Search history…")
+            });
             ui.data_mut(|d| d.insert_temp(id, search.clone()));
             let low = search.to_lowercase();
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -254,7 +252,8 @@ fn apply_view(set: &mut ResultSet) {
         .iter()
         .filter_map(|(name, text)| {
             let col = set.result.columns.iter().position(|c| &c.name == name)?;
-            Some((col, parse_filter(text).ok()?))
+            let class = set.result.columns[col].class();
+            Some((col, typed(parse_filter(text).ok()?, class)))
         })
         .collect();
     let rows = &set.result.rows;
@@ -447,7 +446,10 @@ fn results(
         } else {
             format!("{} of {} rows", group(shown as u64), group(all as u64))
         };
-        text.push_str(&format!(" · {} ms", set.result.elapsed_ms));
+        text.push_str(&format!(
+            " · {} ms",
+            group(u64::try_from(set.result.elapsed_ms).unwrap_or(u64::MAX))
+        ));
         if set.result.truncated {
             text.push_str(" · result truncated");
         }
@@ -455,22 +457,25 @@ fn results(
     };
     let stats = set.grid.selection_stats(set);
     egui::Panel::bottom(egui::Id::unique(("query-footer", tab_id)))
-        .exact_size(24.0)
+        .exact_size(32.0)
         .frame(
             Frame::new()
                 .fill(p.panel_bg)
-                .inner_margin(Margin::symmetric(10, 3)),
+                .inner_margin(Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(footer_text)
-                        .size(TextSize::XS)
+                        .size(TextSize::SM)
                         .color(p.text_dim),
                 );
                 if let Some(stats) = stats {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(stats).size(TextSize::XS));
+                        ui.add(
+                            egui::Label::new(RichText::new(stats).size(TextSize::SM).color(p.text))
+                                .truncate(),
+                        );
                     });
                 }
             });

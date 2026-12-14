@@ -6,7 +6,7 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{
     Align2, FontId, Key, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use rustdb_core::model::{ConnectionConfig, DatabaseSchema, RoutineInfo, RoutineKind, TableInfo};
+use rustdb_core::model::{ConnectionConfig, DatabaseSchema, DbKind, RoutineInfo, RoutineKind, TableInfo};
 use rustdb_core::search::{
     Hit, ObjectKind, ObjectRef, SearchQuery, SearchScope, fuzzy_match_query, search_schema,
 };
@@ -37,6 +37,8 @@ pub enum SidebarAction {
     ToggleReadOnly(String),
     SetColor(String, u8),
     SetGroup(String, String),
+    SetEnvironment(String, String),
+    OpenOrganizer,
     PromptNewGroupFor(String),
     PromptNewGroup,
     PromptRenameGroup(String),
@@ -47,7 +49,16 @@ pub enum SidebarAction {
     DeleteGroup(String),
     ConnectGroup(String),
     DisconnectGroup(String),
+    ConnectSubGroup(String, DbKind),
+    DisconnectSubGroup(String, DbKind),
+    ConnectIds(Vec<String>),
+    DisconnectIds(Vec<String>),
     MoveConnection(String, i32),
+    MoveConnectionToGroup { id: String, group: String },
+    MoveConnectionRelative { id: String, target_id: String, after: bool },
+    ReorderGroup { group: String, target_group: String, after: bool },
+    MoveGroupDelta(String, i32),
+    ReorderEngine { kind: DbKind, target_kind: DbKind, after: bool },
     ConnectAll,
     DisconnectAll,
     ExportConnections,
@@ -65,8 +76,16 @@ pub enum SidebarAction {
     OpenStructure(SessionKey, TableInfo),
     OpenDdl(SessionKey, TableInfo),
     OpenRoutine(SessionKey, RoutineInfo),
-    CopyCollections(SessionKey, Vec<String>),
+    CopyCollections(SessionKey, Vec<String>, Vec<String>),
+    CopyDatabase(SessionKey),
     PasteCollections(SessionKey),
+    CreateMongoDatabase(SessionKey),
+    CreateMongoCollection(SessionKey),
+    RenameMongoDatabase(SessionKey),
+    RenameMongoCollection(SessionKey, String),
+    ClearMongoCollections(SessionKey, Vec<String>),
+    DropMongoCollections(SessionKey, Vec<String>),
+    DropMongoDatabase(SessionKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,9 +142,49 @@ pub struct SidebarState {
     selected: usize,
     /// Groups collapsed while searching; forgotten when the query changes.
     search_collapsed: HashSet<(SessionKey, Group)>,
+    /// Connections collapsed while searching in the Connections pane; forgotten when the query changes.
+    conn_search_collapsed: HashSet<SessionKey>,
+    last_conn_search: String,
     scroll_to_selected: bool,
     pub selected_tables: HashSet<(SessionKey, String)>,
     sidebar_focused: bool,
+    drag: Option<SidebarDrag>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarDrag {
+    Connection(String),
+    Group(String),
+    Engine(DbKind),
+}
+
+#[derive(Clone, Debug)]
+enum DropTarget {
+    IntoGroup {
+        group: String,
+        rect: Rect,
+    },
+    ConnectionSlot {
+        target_id: String,
+        after: bool,
+        line_y: f32,
+        left: f32,
+        right: f32,
+    },
+    GroupSlot {
+        target_group: String,
+        after: bool,
+        line_y: f32,
+        left: f32,
+        right: f32,
+    },
+    EngineSlot {
+        target_kind: DbKind,
+        after: bool,
+        line_y: f32,
+        left: f32,
+        right: f32,
+    },
 }
 
 impl Default for SidebarState {
@@ -145,9 +204,12 @@ impl Default for SidebarState {
             cache: None,
             selected: 0,
             search_collapsed: HashSet::new(),
+            conn_search_collapsed: HashSet::new(),
+            last_conn_search: String::new(),
             scroll_to_selected: false,
             selected_tables: HashSet::new(),
             sidebar_focused: false,
+            drag: None,
         }
     }
 }
@@ -187,6 +249,20 @@ impl SidebarState {
 enum Row {
     ConnGroup {
         name: String,
+        dim: ConnectionGroupBy,
+        kind: Option<DbKind>,
+        count: usize,
+        connected: usize,
+        open: bool,
+    },
+    ConnSubGroup {
+        path_key: String,
+        parent_group: String,
+        label: String,
+        dim: ConnectionGroupBy,
+        kind: Option<DbKind>,
+        depth: usize,
+        conn_ids: Vec<String>,
         count: usize,
         connected: usize,
         open: bool,
@@ -698,6 +774,35 @@ impl Line {
         marks: &[usize],
         accent_color: Option<egui::Color32>,
     ) -> Self {
+        Self::show_with_accent_and_reserve(
+            ui,
+            depth,
+            chevron,
+            icon,
+            label,
+            trailing,
+            strong,
+            selected,
+            marks,
+            accent_color,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_with_accent_and_reserve(
+        ui: &mut Ui,
+        depth: usize,
+        chevron: Option<bool>,
+        icon: Option<(Icon, egui::Color32)>,
+        label: &str,
+        trailing: &str,
+        strong: bool,
+        selected: bool,
+        marks: &[usize],
+        accent_color: Option<egui::Color32>,
+        right_reserve: f32,
+    ) -> Self {
         let p = Palette::of(ui);
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), ROW_H),
@@ -706,32 +811,26 @@ impl Line {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, label)
         });
-        if let Some(c) = accent_color {
-            let card = rect.shrink2(vec2(0.0, 1.0));
-            let fill = if selected {
-                c.gamma_multiply(0.18)
-            } else if response.hovered() {
-                c.gamma_multiply(0.13)
-            } else {
-                c.gamma_multiply(0.075)
-            };
-            let border = c.gamma_multiply(if selected { 0.42 } else { 0.22 });
-            ui.painter().rect(
-                card,
-                Radius::SM,
-                fill,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
-            let pill = Rect::from_center_size(
-                pos2(card.left() + 3.0, card.center().y),
-                vec2(3.0, (card.height() - 8.0).max(8.0)),
-            );
-            ui.painter().rect_filled(pill, 1.5, c);
-        } else if selected {
+        if selected {
             ui.painter().rect_filled(rect, Radius::SM, p.selected);
         } else if response.hovered() {
             ui.painter().rect_filled(rect, Radius::SM, p.hover);
+        }
+        // Subtle tree indent guides for nested rows.
+        for d in 0..depth {
+            let gx = rect.left() + 2.0 + d as f32 * INDENT + 7.0;
+            ui.painter().line_segment(
+                [pos2(gx, rect.top()), pos2(gx, rect.bottom())],
+                Stroke::new(1.0, p.border.gamma_multiply(0.5)),
+            );
+        }
+        // Optional user-chosen connection colour: crisp 2.5px bar at this row's indent level.
+        if let Some(c) = accent_color {
+            let bar = Rect::from_center_size(
+                pos2(rect.left() + 1.5 + depth as f32 * INDENT, rect.center().y),
+                vec2(2.5, (rect.height() - 8.0).max(10.0)),
+            );
+            ui.painter().rect_filled(bar, 1.25, c);
         }
         let mut x = rect.left() + 2.0 + depth as f32 * INDENT;
         let cy = rect.center().y;
@@ -750,7 +849,7 @@ impl Line {
             widgets::paint_icon(ui.painter(), r, icon, color);
             x += 20.0;
         }
-        let mut right = rect.right() - 6.0;
+        let mut right = rect.right() - 6.0 - right_reserve;
         if !trailing.is_empty() {
             let galley = ui.painter().layout_no_wrap(
                 trailing.to_string(),
@@ -787,6 +886,72 @@ impl Line {
                 .interact_pointer_pos()
                 .is_some_and(|p| p.x <= edge)
     }
+}
+
+fn paint_spinner(ui: &Ui, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    ui.ctx().request_repaint();
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.4, color.gamma_multiply(0.22)));
+    let start = t * 4.5;
+    let sweep = std::f32::consts::TAU * 0.68;
+    let steps = 14usize;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|s| {
+            let a = start + sweep * (s as f32 / steps as f32);
+            pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+}
+
+fn status_pill_layout(ui: &Ui, status: &SessionStatus, p: &Palette) -> (egui::Galley, f32, egui::Color32, egui::Color32) {
+    let (text, dot_color, text_color) = match status {
+        SessionStatus::Connecting => ("Connecting", p.accent, p.accent),
+        SessionStatus::Ready => ("Online", p.added, p.text_dim),
+        SessionStatus::Failed(_) => ("Failed", p.deleted, p.deleted),
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(TextSize::XS), text_color);
+    let icon_w = 10.0;
+    let width = galley.size().x + icon_w + 4.0;
+    (
+        Arc::try_unwrap(galley).unwrap_or_else(|g| (*g).clone()),
+        width,
+        dot_color,
+        text_color,
+    )
+}
+
+fn status_pill_reserve(ui: &Ui, status: Option<&SessionStatus>, p: &Palette) -> f32 {
+    let Some(s) = status else {
+        return 0.0;
+    };
+    let (_, w, _, _) = status_pill_layout(ui, s, p);
+    w + 6.0
+}
+
+fn paint_status_pill(ui: &Ui, row_rect: Rect, status: &SessionStatus, p: &Palette) {
+    let (galley, total_w, dot_color, text_color) = status_pill_layout(ui, status, p);
+    let cy = row_rect.center().y;
+    let left = row_rect.right() - 6.0 - total_w;
+    let icon_center = pos2(left + 4.0, cy);
+    match status {
+        SessionStatus::Connecting => {
+            paint_spinner(ui, icon_center, 3.6, dot_color);
+        }
+        SessionStatus::Ready | SessionStatus::Failed(_) => {
+            ui.painter().circle_filled(icon_center, 2.7, dot_color);
+        }
+    }
+    let text_x = left + 11.0;
+    ui.painter().galley(
+        pos2(text_x, cy - galley.size().y / 2.0),
+        Arc::new(galley),
+        text_color,
+    );
 }
 
 fn session_rank(session: Option<&Session>) -> u8 {
@@ -902,6 +1067,50 @@ fn sorted_connection_indices(
     indices
 }
 
+pub(crate) fn engine_subgroup_key(group_name: &str, kind: DbKind) -> String {
+    format!("{group_name}::{}", kind.label())
+}
+
+fn env_rank(name: &str) -> u8 {
+    match name {
+        "Prod" => 0,
+        "Staging" => 1,
+        "Test" => 2,
+        "Dev" => 3,
+        "Local" => 4,
+        "Other" => 5,
+        _ => 6,
+    }
+}
+
+fn env_accent_color(env: &str, p: &Palette) -> Option<egui::Color32> {
+    match env {
+        "Prod" => Some(p.deleted),
+        "Staging" => Some(p.modified),
+        "Test" => Some(p.added),
+        "Dev" => Some(p.accent),
+        "Local" => Some(egui::Color32::from_rgb(78, 175, 165)),
+        _ => None,
+    }
+}
+
+pub(crate) fn ordered_group_names(
+    connections: &[ConnectionConfig],
+    sessions: &HashMap<SessionKey, Session>,
+    view: &ConnectionViewSettings,
+) -> Vec<String> {
+    let indices = sorted_connection_indices(connections, sessions, view);
+    let levels = view.effective_levels();
+    let Some(&dim) = levels.first() else {
+        return Vec::new();
+    };
+    group_connections_by(&indices, connections, sessions, view, dim)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 fn group_connections(
     indices: &[usize],
     connections: &[ConnectionConfig],
@@ -911,21 +1120,44 @@ fn group_connections(
     if view.group_by == ConnectionGroupBy::None {
         return vec![(String::new(), indices.to_vec())];
     }
+    group_connections_by(indices, connections, sessions, view, view.group_by)
+        .into_iter()
+        .map(|(name, _, members)| (name, members))
+        .collect()
+}
 
-    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+fn group_connections_by(
+    indices: &[usize],
+    connections: &[ConnectionConfig],
+    sessions: &HashMap<SessionKey, Session>,
+    view: &ConnectionViewSettings,
+    dim: ConnectionGroupBy,
+) -> Vec<(String, Option<DbKind>, Vec<usize>)> {
+    if dim == ConnectionGroupBy::None {
+        return vec![(String::new(), None, indices.to_vec())];
+    }
+
+    let mut map: HashMap<String, (Option<DbKind>, Vec<usize>)> = HashMap::new();
     for &i in indices {
         let c = &connections[i];
-        match view.group_by {
+        match dim {
             ConnectionGroupBy::Group => {
                 let name = if c.group.trim().is_empty() {
                     "Ungrouped".to_string()
                 } else {
                     c.group.trim().to_string()
                 };
-                map.entry(name).or_default().push(i);
+                map.entry(name).or_insert((None, Vec::new())).1.push(i);
+            }
+            ConnectionGroupBy::Environment => {
+                let env = c.effective_environment().to_string();
+                map.entry(env).or_insert((None, Vec::new())).1.push(i);
             }
             ConnectionGroupBy::Engine => {
-                map.entry(c.kind.label().to_string()).or_default().push(i);
+                map.entry(c.kind.label().to_string())
+                    .or_insert((Some(c.kind), Vec::new()))
+                    .1
+                    .push(i);
             }
             ConnectionGroupBy::Status => {
                 let key = SessionKey {
@@ -933,21 +1165,31 @@ fn group_connections(
                     database: String::new(),
                 };
                 map.entry(status_label(sessions.get(&key)).to_string())
-                    .or_default()
+                    .or_insert((None, Vec::new()))
+                    .1
                     .push(i);
             }
             ConnectionGroupBy::Color => {
                 let label = TabColor::ALL
                     .get(c.color as usize)
                     .map_or("No colour", |tc| tc.label());
-                map.entry(label.to_string()).or_default().push(i);
+                map.entry(label.to_string())
+                    .or_insert((None, Vec::new()))
+                    .1
+                    .push(i);
             }
             ConnectionGroupBy::Tag => {
                 if c.tags.is_empty() {
-                    map.entry("Untagged".to_string()).or_default().push(i);
+                    map.entry("Untagged".to_string())
+                        .or_insert((None, Vec::new()))
+                        .1
+                        .push(i);
                 } else {
                     for t in &c.tags {
-                        map.entry(t.clone()).or_default().push(i);
+                        map.entry(t.clone())
+                            .or_insert((None, Vec::new()))
+                            .1
+                            .push(i);
                     }
                 }
             }
@@ -955,10 +1197,41 @@ fn group_connections(
         }
     }
 
-    let mut groups: Vec<(String, Vec<usize>)> = map.into_iter().collect();
-    groups.sort_by(|(a, _), (b, _)| {
-        let a_last = matches!(a.as_str(), "Ungrouped" | "Untagged" | "None");
-        let b_last = matches!(b.as_str(), "Ungrouped" | "Untagged" | "None");
+    let mut groups: Vec<(String, Option<DbKind>, Vec<usize>)> = map
+        .into_iter()
+        .map(|(name, (kind, members))| (name, kind, members))
+        .collect();
+
+    groups.sort_by(|(a, ka, _), (b, kb, _)| {
+        if dim == ConnectionGroupBy::Engine && !view.engine_order.is_empty() {
+            let pos_a = ka.and_then(|k| view.engine_order.iter().position(|x| *x == k));
+            let pos_b = kb.and_then(|k| view.engine_order.iter().position(|x| *x == k));
+            match (pos_a, pos_b) {
+                (Some(pa), Some(pb)) => return pa.cmp(&pb),
+                (Some(_), None) => return std::cmp::Ordering::Less,
+                (None, Some(_)) => return std::cmp::Ordering::Greater,
+                (None, None) => {}
+            }
+        }
+        if matches!(dim, ConnectionGroupBy::Group | ConnectionGroupBy::Environment)
+            && !view.group_order.is_empty()
+        {
+            let pos_a = view.group_order.iter().position(|g| g == a);
+            let pos_b = view.group_order.iter().position(|g| g == b);
+            match (pos_a, pos_b) {
+                (Some(pa), Some(pb)) => return pa.cmp(&pb),
+                (Some(_), None) => return std::cmp::Ordering::Less,
+                (None, Some(_)) => return std::cmp::Ordering::Greater,
+                (None, None) => {}
+            }
+        }
+        if dim == ConnectionGroupBy::Environment {
+            return env_rank(a)
+                .cmp(&env_rank(b))
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        }
+        let a_last = matches!(a.as_str(), "Ungrouped" | "Untagged" | "None" | "Other");
+        let b_last = matches!(b.as_str(), "Ungrouped" | "Untagged" | "None" | "Other");
         let a_pin = view.group_meta.get(a).is_some_and(|m| m.pinned);
         let b_pin = view.group_meta.get(b).is_some_and(|m| m.pinned);
         a_last
@@ -1111,53 +1384,127 @@ fn build_connection_rows(
 
     let query = state.conn_search.trim();
     if query.is_empty() {
-        let grouped = group_connections(&ordered, connections, sessions, view);
-        let has_headers = view.group_by != ConnectionGroupBy::None;
-        let conn_depth = usize::from(has_headers);
-        for (group_name, members) in grouped {
-            if has_headers {
-                let open = !view.collapsed_groups.contains(&group_name);
-                let connected = members
+        let levels = view.effective_levels();
+        let conn_depth = levels.len();
+        #[allow(clippy::too_many_arguments)]
+        fn push_level_rows(
+            rows: &mut Vec<Row>,
+            levels: &[ConnectionGroupBy],
+            level_idx: usize,
+            parent_path: &str,
+            parent_label: &str,
+            members: &[usize],
+            conn_depth: usize,
+            state: &SidebarState,
+            connections: &[ConnectionConfig],
+            sessions: &HashMap<SessionKey, Session>,
+            catalog: &CatalogCache,
+            view: &ConnectionViewSettings,
+        ) {
+            if level_idx >= levels.len() {
+                for &i in members {
+                    let config = &connections[i];
+                    rows.push(Row::Connection(i, conn_depth, Vec::new()));
+                    let key = SessionKey {
+                        conn_id: config.id.clone(),
+                        database: String::new(),
+                    };
+                    let dbs = sessions
+                        .get(&key)
+                        .filter(|s| !s.databases.is_empty())
+                        .map(|s| s.databases.as_slice())
+                        .or_else(|| catalog.databases_for(&config.id));
+                    let Some(databases) = dbs else {
+                        continue;
+                    };
+                    if !state.expanded.contains(&key) || databases.is_empty() {
+                        continue;
+                    }
+                    for database in databases {
+                        let db_key = SessionKey {
+                            conn_id: config.id.clone(),
+                            database: database.clone(),
+                        };
+                        rows.push(Row::Database(db_key, conn_depth + 1, Vec::new()));
+                    }
+                }
+                return;
+            }
+
+            let dim = levels[level_idx];
+            for (label, kind, sub_members) in
+                group_connections_by(members, connections, sessions, view, dim)
+            {
+                let path_key = if parent_path.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{parent_path}::{label}")
+                };
+                let open = !view.collapsed_groups.contains(&path_key);
+                let connected = sub_members
                     .iter()
                     .filter(|&&i| is_connected(sessions, &connections[i].id))
                     .count();
-                rows.push(Row::ConnGroup {
-                    name: group_name,
-                    count: members.len(),
-                    connected,
-                    open,
-                });
-                if !open {
-                    continue;
+                if level_idx == 0 {
+                    rows.push(Row::ConnGroup {
+                        name: label.clone(),
+                        dim,
+                        kind,
+                        count: sub_members.len(),
+                        connected,
+                        open,
+                    });
+                } else {
+                    let conn_ids = sub_members
+                        .iter()
+                        .map(|&i| connections[i].id.clone())
+                        .collect();
+                    rows.push(Row::ConnSubGroup {
+                        path_key: path_key.clone(),
+                        parent_group: parent_label.to_string(),
+                        label: label.clone(),
+                        dim,
+                        kind,
+                        depth: level_idx,
+                        conn_ids,
+                        count: sub_members.len(),
+                        connected,
+                        open,
+                    });
                 }
-            }
-            for i in members {
-                let config = &connections[i];
-                rows.push(Row::Connection(i, conn_depth, Vec::new()));
-                let key = SessionKey {
-                    conn_id: config.id.clone(),
-                    database: String::new(),
-                };
-                let dbs = sessions
-                    .get(&key)
-                    .filter(|s| !s.databases.is_empty())
-                    .map(|s| s.databases.as_slice())
-                    .or_else(|| catalog.databases_for(&config.id));
-                let Some(databases) = dbs else {
-                    continue;
-                };
-                if !state.expanded.contains(&key) || databases.is_empty() {
-                    continue;
-                }
-                for database in databases {
-                    let db_key = SessionKey {
-                        conn_id: config.id.clone(),
-                        database: database.clone(),
-                    };
-                    rows.push(Row::Database(db_key, conn_depth + 1, Vec::new()));
+                if open {
+                    push_level_rows(
+                        rows,
+                        levels,
+                        level_idx + 1,
+                        &path_key,
+                        &label,
+                        &sub_members,
+                        conn_depth,
+                        state,
+                        connections,
+                        sessions,
+                        catalog,
+                        view,
+                    );
                 }
             }
         }
+
+        push_level_rows(
+            &mut rows,
+            &levels,
+            0,
+            "",
+            "",
+            &ordered,
+            conn_depth,
+            state,
+            connections,
+            sessions,
+            catalog,
+            view,
+        );
         return (rows, false);
     }
 
@@ -1246,6 +1593,9 @@ fn build_connection_rows(
             database: String::new(),
         };
         rows.push(Row::Connection(m.index, 0, m.marks));
+        if state.conn_search_collapsed.contains(&key) {
+            continue;
+        }
         if !m.db_hits.is_empty() {
             for (database, _, db_marks) in m.db_hits {
                 let db_key = SessionKey {
@@ -1379,23 +1729,115 @@ pub fn show(
                 .find(|c| c.id == conn_id)
                 .is_some_and(|c| c.kind == rustdb_core::model::DbKind::Mongo)
         };
-        if !state.selected_tables.is_empty()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-            && let Some((first_key, _)) = state
-                .selected_tables
-                .iter()
-                .find(|(k, _)| is_mongo_conn(&k.conn_id))
-                .cloned()
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::C)) {
+            if !state.selected_tables.is_empty() {
+                let mut names: Vec<String> = state
+                    .selected_tables
+                    .iter()
+                    .map(|(_, n)| n.clone())
+                    .collect();
+                names.sort();
+                if !names.is_empty() {
+                    ui.ctx().copy_text(names.join("\n"));
+                }
+            } else if let Some(key) = &selected_source {
+                if !key.database.is_empty() {
+                    ui.ctx().copy_text(key.database.clone());
+                } else if let Some(c) = connections.iter().find(|c| c.id == key.conn_id) {
+                    ui.ctx().copy_text(c.name.clone());
+                }
+            }
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
+            if !state.selected_tables.is_empty()
+                && let Some((first_key, _)) = state
+                    .selected_tables
+                    .iter()
+                    .find(|(k, _)| is_mongo_conn(&k.conn_id))
+                    .cloned()
+            {
+                let schema = schema_for(&first_key, sessions, catalog);
+                let mut colls = Vec::new();
+                let mut views = Vec::new();
+                for (k, n) in &state.selected_tables {
+                    if k != &first_key {
+                        continue;
+                    }
+                    let is_view = schema
+                        .and_then(|s| s.tables.iter().find(|t| t.name == *n))
+                        .is_some_and(|t| t.is_view);
+                    if is_view {
+                        views.push(n.clone());
+                    } else {
+                        colls.push(n.clone());
+                    }
+                }
+                colls.sort();
+                views.sort();
+                if !colls.is_empty() || !views.is_empty() {
+                    actions.push(SidebarAction::CopyCollections(first_key, colls, views));
+                }
+            } else if let Some(key) = selected_source
+                .as_ref()
+                .filter(|k| !k.database.is_empty() && is_mongo_conn(&k.conn_id))
+            {
+                actions.push(SidebarAction::CopyDatabase(key.clone()));
+            }
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            if !state.selected_tables.is_empty()
+                && let Some((first_key, _)) = state
+                    .selected_tables
+                    .iter()
+                    .find(|(k, _)| is_mongo_conn(&k.conn_id))
+                    .cloned()
+            {
+                let mut names: Vec<String> = state
+                    .selected_tables
+                    .iter()
+                    .filter(|(k, _)| k == &first_key)
+                    .map(|(_, n)| n.clone())
+                    .collect();
+                names.sort();
+                if !names.is_empty() {
+                    actions.push(SidebarAction::DropMongoCollections(first_key, names));
+                }
+            } else if let Some(key) = selected_source
+                .as_ref()
+                .filter(|k| !k.database.is_empty() && is_mongo_conn(&k.conn_id))
+            {
+                actions.push(SidebarAction::DropMongoDatabase(key.clone()));
+            }
+        }
+        if state.search.trim().is_empty()
+            && let Some(key) = selected_source.as_ref()
+            && let Some(schema) = schema_for(key, sessions, catalog)
+            && !schema.tables.is_empty()
         {
-            let mut names: Vec<String> = state
-                .selected_tables
-                .iter()
-                .filter(|(k, _)| k == &first_key)
-                .map(|(_, name)| name.clone())
-                .collect();
-            names.sort();
-            if !names.is_empty() {
-                actions.push(SidebarAction::CopyCollections(first_key, names));
+            let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+            let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+            let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            if down || up {
+                let current_idx = state
+                    .selected_tables
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, n)| schema.tables.iter().position(|t| t.name == *n));
+                let next_idx = match (current_idx, down, up) {
+                    (Some(i), true, _) => (i + 1).min(schema.tables.len() - 1),
+                    (Some(i), false, true) => i.saturating_sub(1),
+                    (None, true, _) => 0,
+                    (None, false, true) => schema.tables.len() - 1,
+                    _ => 0,
+                };
+                let next_name = schema.tables[next_idx].name.clone();
+                state.selected_tables.clear();
+                state.selected_tables.insert((key.clone(), next_name));
+            } else if enter
+                && let Some((_, name)) = state.selected_tables.iter().find(|(k, _)| k == key)
+                && let Some(table) = schema.tables.iter().find(|t| t.name == *name)
+            {
+                actions.push(SidebarAction::OpenTable(key.clone(), table.clone()));
             }
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)) {
@@ -1509,10 +1951,19 @@ fn show_connections_pane(
                     }
                 }
                 state.expanded.clear();
+                if !state.conn_search.trim().is_empty() {
+                    for c in connections {
+                        state.conn_search_collapsed.insert(SessionKey {
+                            conn_id: c.id.clone(),
+                            database: String::new(),
+                        });
+                    }
+                }
                 actions.push(SidebarAction::SettingsChanged);
             }
             if widgets::icon_button(ui, Icon::ExpandAll, "Expand all groups").clicked() {
                 view.collapsed_groups.clear();
+                state.conn_search_collapsed.clear();
                 actions.push(SidebarAction::SettingsChanged);
             }
             let more_btn = widgets::icon_button(ui, Icon::More, "Connection actions…");
@@ -1589,24 +2040,73 @@ fn show_connections_pane(
                 }
             });
 
-            let group_tint = (view.group_by != ConnectionGroupBy::Group
+            let levels = view.effective_levels();
+            let levels_summary = if levels.is_empty() {
+                "Flat".to_string()
+            } else {
+                levels
+                    .iter()
+                    .map(|l| l.short_label())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            };
+            let group_tint = (levels.as_slice() != [ConnectionGroupBy::Group]
                 || view.connected_only
                 || view.engine_filter.is_some())
-                .then_some(p.accent);
+            .then_some(p.accent);
             let group_btn = widgets::icon_button_tinted(
                 ui,
                 Icon::Folder,
-                &format!("Group: {}", view.group_by.label()),
+                &format!("Group: {levels_summary}"),
                 group_tint,
             );
             egui::Popup::menu(&group_btn).show(|ui| {
-                ui.set_min_width(185.0);
+                ui.set_min_width(215.0);
+                if ui
+                    .button(RichText::new("Organize & Group…").strong().color(p.accent))
+                    .clicked()
+                {
+                    actions.push(SidebarAction::OpenOrganizer);
+                    ui.close();
+                }
+                ui.separator();
                 ui.label(RichText::new("Group connections by").size(TextSize::XS).color(p.text_dim));
                 for mode in ConnectionGroupBy::ALL {
-                    if ui.selectable_label(view.group_by == mode, mode.label()).clicked() {
-                        view.group_by = mode;
+                    let active = if mode == ConnectionGroupBy::None {
+                        levels.is_empty()
+                    } else {
+                        levels.first().copied() == Some(mode)
+                    };
+                    if ui.selectable_label(active, mode.label()).clicked() {
+                        if mode == ConnectionGroupBy::None {
+                            view.set_levels(Vec::new());
+                        } else if view.subgroup_by_engine && mode != ConnectionGroupBy::Engine {
+                            view.set_levels(vec![mode, ConnectionGroupBy::Engine]);
+                        } else {
+                            view.set_levels(vec![mode]);
+                        }
                         actions.push(SidebarAction::SettingsChanged);
                         ui.close();
+                    }
+                }
+                if let Some(&first) = levels.first()
+                    && first != ConnectionGroupBy::Engine
+                {
+                    ui.separator();
+                    let mut sub_engine = levels.get(1).copied() == Some(ConnectionGroupBy::Engine);
+                    if ui
+                        .checkbox(&mut sub_engine, "Sub-group by engine")
+                        .on_hover_text(
+                            "Nest connections by engine (SQL Server, MongoDB, SQLite, …) inside each group",
+                        )
+                        .changed()
+                    {
+                        if sub_engine {
+                            view.set_levels(vec![first, ConnectionGroupBy::Engine]);
+                        } else {
+                            view.set_levels(vec![first]);
+                        }
+                        actions.push(SidebarAction::SettingsChanged);
                     }
                 }
                 ui.separator();
@@ -1670,6 +2170,10 @@ fn show_connections_pane(
         "Search connections, databases…",
         None,
     );
+    if state.conn_search != state.last_conn_search {
+        state.last_conn_search = state.conn_search.clone();
+        state.conn_search_collapsed.clear();
+    }
 
     if view.connected_only || view.engine_filter.is_some() {
         ui.add_space(Space::XS);
@@ -1834,26 +2338,75 @@ fn show_objects_pane(
 
     let (active_schema, is_cached) = match sessions.get(key) {
         Some(session) => {
-            if !matches!(session.status, SessionStatus::Ready) {
-                let rows = vec![Row::Status(key.clone(), 0)];
-                let mut dummy_view = ConnectionViewSettings::default();
-                render_rows(
-                    ui,
-                    state,
-                    connections,
-                    sessions,
-                    catalog,
-                    &mut dummy_view,
-                    active,
-                    open_tables,
-                    actions,
-                    &rows,
-                    &[],
-                    false,
-                );
-                return;
+            match &session.status {
+                SessionStatus::Ready => (session.schema.clone(), false),
+                SessionStatus::Connecting => {
+                    egui::Frame::new()
+                        .fill(p.accent.gamma_multiply(0.08))
+                        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.30)))
+                        .corner_radius(Radius::MD)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (spin_rect, _) = ui.allocate_exact_size(
+                                    vec2(16.0, 16.0),
+                                    Sense::hover(),
+                                );
+                                paint_spinner(ui, spin_rect.center(), 6.0, p.accent);
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Connecting to server…")
+                                            .font(semibold(TextSize::SM))
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new("Establishing session and loading schema")
+                                            .size(TextSize::XS)
+                                            .color(p.text_dim),
+                                    );
+                                });
+                            });
+                        });
+                    return;
+                }
+                SessionStatus::Failed(err) => {
+                    egui::Frame::new()
+                        .fill(p.deleted.gamma_multiply(0.08))
+                        .stroke(Stroke::new(1.0, p.deleted.gamma_multiply(0.35)))
+                        .corner_radius(Radius::MD)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Connection Failed")
+                                        .font(semibold(TextSize::SM))
+                                        .color(p.deleted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Retry").pointer().clicked() {
+                                            actions.push(SidebarAction::Connect(key.clone()));
+                                        }
+                                        if ui.small_button("Copy").pointer().clicked() {
+                                            ui.ctx().copy_text(err.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .size(TextSize::XS)
+                                    .color(p.text),
+                            );
+                        });
+                    return;
+                }
             }
-            (session.schema.clone(), false)
         }
         None => match catalog.schema_for(key) {
             Some(cached) => (cached.clone(), true),
@@ -2002,6 +2555,12 @@ fn render_rows(
             set.insert(key.clone());
         }
     };
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        state.drag = None;
+    }
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let mut drop_target: Option<DropTarget> = None;
+
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -2019,6 +2578,8 @@ fn render_rows(
                 match row {
                     Row::ConnGroup {
                         name,
+                        dim,
+                        kind,
                         count,
                         connected,
                         open,
@@ -2026,36 +2587,98 @@ fn render_rows(
                         let meta = view.group_meta.get(name);
                         let group_color = meta
                             .and_then(|m| TabColor::ALL.get(m.color as usize))
-                            .and_then(|c| c.rgb());
+                            .and_then(|c| c.rgb())
+                            .or_else(|| kind.map(widgets::engine_color))
+                            .or_else(|| {
+                                (*dim == ConnectionGroupBy::Environment)
+                                    .then(|| env_accent_color(name, &p))
+                                    .flatten()
+                            });
                         let is_pinned = meta.is_some_and(|m| m.pinned);
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + 2.0), Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), ROW_H + 2.0),
+                            Sense::click_and_drag(),
+                        );
+                        if response.drag_started() {
+                            match dim {
+                                ConnectionGroupBy::Group | ConnectionGroupBy::Environment => {
+                                    state.drag = Some(SidebarDrag::Group(name.clone()));
+                                }
+                                ConnectionGroupBy::Engine => {
+                                    if let Some(k) = kind {
+                                        state.drag = Some(SidebarDrag::Engine(*k));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(pos) = pointer_pos
+                            && rect.contains(pos)
+                        {
+                            match &state.drag {
+                                Some(SidebarDrag::Connection(_))
+                                    if *dim == ConnectionGroupBy::Group =>
+                                {
+                                    drop_target = Some(DropTarget::IntoGroup {
+                                        group: if name == "Ungrouped" {
+                                            String::new()
+                                        } else {
+                                            name.clone()
+                                        },
+                                        rect,
+                                    });
+                                }
+                                Some(SidebarDrag::Group(drag_g))
+                                    if drag_g != name
+                                        && matches!(
+                                            dim,
+                                            ConnectionGroupBy::Group
+                                                | ConnectionGroupBy::Environment
+                                        ) =>
+                                {
+                                    let after = pos.y > rect.center().y;
+                                    drop_target = Some(DropTarget::GroupSlot {
+                                        target_group: name.clone(),
+                                        after,
+                                        line_y: if after { rect.bottom() } else { rect.top() },
+                                        left: rect.left() + 4.0,
+                                        right: rect.right() - 4.0,
+                                    });
+                                }
+                                Some(SidebarDrag::Engine(drag_k))
+                                    if *dim == ConnectionGroupBy::Engine
+                                        && kind.is_some_and(|k| k != *drag_k) =>
+                                {
+                                    if let Some(k) = kind {
+                                        let after = pos.y > rect.center().y;
+                                        drop_target = Some(DropTarget::EngineSlot {
+                                            target_kind: *k,
+                                            after,
+                                            line_y: if after { rect.bottom() } else { rect.top() },
+                                            left: rect.left() + 4.0,
+                                            right: rect.right() - 4.0,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
                         });
-                        let bg = if response.hovered() {
-                            p.hover
-                        } else if let Some(c) = group_color {
-                            c.gamma_multiply(0.09)
-                        } else {
-                            p.control.gamma_multiply(0.28)
-                        };
-                        let border = group_color
-                            .map(|c| c.gamma_multiply(0.25))
-                            .unwrap_or(egui::Color32::TRANSPARENT);
-                        let card = rect.shrink2(vec2(0.0, 1.0));
-                        ui.painter()
-                            .rect(card, Radius::MD, bg, Stroke::new(1.0, border), StrokeKind::Inside);
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, Radius::SM, p.hover);
+                        }
                         if let Some(c) = group_color {
                             let bar = Rect::from_center_size(
-                                pos2(card.left() + 3.0, card.center().y),
-                                vec2(3.0, (card.height() - 8.0).max(8.0)),
+                                pos2(rect.left() + 1.5, rect.center().y),
+                                vec2(2.5, (rect.height() - 8.0).max(10.0)),
                             );
-                            ui.painter().rect_filled(bar, 1.5, c);
+                            ui.painter().rect_filled(bar, 1.25, c);
                         }
-                        let cy = card.center().y;
-                        let mut x = card.left() + 6.0;
-                        let chev = Rect::from_center_size(pos2(x + 6.0, cy), vec2(13.0, 13.0));
+                        let cy = rect.center().y;
+                        let mut x = rect.left() + 2.0;
+                        let chev = Rect::from_center_size(pos2(x + 7.0, cy), vec2(14.0, 14.0));
                         widgets::paint_icon(
                             ui.painter(),
                             chev,
@@ -2064,57 +2687,48 @@ fn render_rows(
                         );
                         x += 16.0;
                         let folder_rect = Rect::from_center_size(pos2(x + 7.0, cy), vec2(14.0, 14.0));
-                        widgets::paint_icon(
-                            ui.painter(),
-                            folder_rect,
-                            Icon::Folder,
-                            group_color.unwrap_or(p.text_dim),
-                        );
+                        if let Some(k) = kind {
+                            widgets::paint_engine_icon(ui.painter(), folder_rect, *k);
+                        } else {
+                            widgets::paint_icon(
+                                ui.painter(),
+                                folder_rect,
+                                Icon::Folder,
+                                group_color.unwrap_or(p.text_dim),
+                            );
+                        }
                         x += 20.0;
                         if is_pinned {
                             let star = Rect::from_center_size(pos2(x + 4.0, cy), vec2(10.0, 10.0));
                             widgets::paint_icon(ui.painter(), star, Icon::StarFilled, p.modified);
                             x += 14.0;
                         }
-                        let pill_text = if *connected > 0 {
+                        let count_text = if *connected > 0 {
                             format!("{connected}/{count}")
                         } else {
                             count.to_string()
                         };
-                        let pill_galley = ui.painter().layout_no_wrap(
-                            pill_text,
+                        let count_galley = ui.painter().layout_no_wrap(
+                            count_text,
                             FontId::proportional(TextSize::XS),
-                            if *connected > 0 { p.text } else { p.text_dim },
+                            p.text_dim,
                         );
-                        let dot_space = if *connected > 0 { 10.0 } else { 0.0 };
-                        let pill_w = pill_galley.size().x + 12.0 + dot_space;
-                        let pill_rect = Rect::from_center_size(
-                            pos2(card.right() - 6.0 - pill_w / 2.0, cy),
-                            vec2(pill_w, 16.0),
-                        );
-                        ui.painter().rect_filled(
-                            pill_rect,
-                            Radius::LG,
-                            if *connected > 0 {
-                                p.added.gamma_multiply(0.16)
-                            } else {
-                                p.bg.gamma_multiply(0.55)
-                            },
-                        );
-                        let mut text_x = pill_rect.left() + 6.0;
+                        let dot_space = if *connected > 0 { 9.0 } else { 0.0 };
+                        let count_w = count_galley.size().x + dot_space;
+                        let mut text_x = rect.right() - 6.0 - count_w;
                         if *connected > 0 {
                             ui.painter()
                                 .circle_filled(pos2(text_x + 2.5, cy), 2.5, p.added);
                             text_x += dot_space;
                         }
                         ui.painter().galley(
-                            pos2(text_x, cy - pill_galley.size().y / 2.0),
-                            pill_galley,
-                            p.text,
+                            pos2(text_x, cy - count_galley.size().y / 2.0),
+                            count_galley,
+                            p.text_dim,
                         );
-                        let label_right = pill_rect.left() - 6.0;
+                        let label_right = rect.right() - 6.0 - count_w - 6.0;
                         ui.painter()
-                            .with_clip_rect(Rect::from_min_max(pos2(x, card.top()), pos2(label_right, card.bottom())))
+                            .with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(label_right, rect.bottom())))
                             .text(
                                 pos2(x, cy),
                                 Align2::LEFT_CENTER,
@@ -2146,6 +2760,15 @@ fn render_rows(
                                 }
                                 if ui.button("Disconnect all").clicked() {
                                     actions.push(SidebarAction::DisconnectGroup(name.clone()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Move group up").clicked() {
+                                    actions.push(SidebarAction::MoveGroupDelta(name.clone(), -1));
+                                    ui.close();
+                                }
+                                if ui.button("Move group down").clicked() {
+                                    actions.push(SidebarAction::MoveGroupDelta(name.clone(), 1));
                                     ui.close();
                                 }
                                 if name != "Ungrouped" {
@@ -2203,6 +2826,161 @@ fn render_rows(
                             });
                         }
                     }
+                    Row::ConnSubGroup {
+                        path_key,
+                        parent_group,
+                        label,
+                        dim,
+                        kind,
+                        depth,
+                        conn_ids,
+                        count,
+                        connected,
+                        open,
+                    } => {
+                        let indent_px = (*depth as f32) * INDENT;
+                        let accent = kind
+                            .map(widgets::engine_color)
+                            .or_else(|| {
+                                (*dim == ConnectionGroupBy::Environment)
+                                    .then(|| env_accent_color(label, &p))
+                                    .flatten()
+                            })
+                            .unwrap_or(p.text_dim);
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), ROW_H),
+                            Sense::click_and_drag(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+                        });
+                        if *dim == ConnectionGroupBy::Engine
+                            && let Some(k) = kind
+                            && response.drag_started()
+                        {
+                            state.drag = Some(SidebarDrag::Engine(*k));
+                        }
+                        if let Some(pos) = pointer_pos
+                            && rect.contains(pos)
+                        {
+                            match &state.drag {
+                                Some(SidebarDrag::Connection(_))
+                                    if view.effective_levels().first().copied()
+                                        == Some(ConnectionGroupBy::Group) =>
+                                {
+                                    drop_target = Some(DropTarget::IntoGroup {
+                                        group: if parent_group == "Ungrouped" {
+                                            String::new()
+                                        } else {
+                                            parent_group.clone()
+                                        },
+                                        rect,
+                                    });
+                                }
+                                Some(SidebarDrag::Engine(drag_k))
+                                    if *dim == ConnectionGroupBy::Engine
+                                        && kind.is_some_and(|k| k != *drag_k) =>
+                                {
+                                    if let Some(k) = kind {
+                                        let after = pos.y > rect.center().y;
+                                        drop_target = Some(DropTarget::EngineSlot {
+                                            target_kind: *k,
+                                            after,
+                                            line_y: if after { rect.bottom() } else { rect.top() },
+                                            left: rect.left() + indent_px + 4.0,
+                                            right: rect.right() - 4.0,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, Radius::SM, p.hover);
+                        }
+                        for d in 0..*depth {
+                            let gx = rect.left() + 2.0 + d as f32 * INDENT + 7.0;
+                            ui.painter().line_segment(
+                                [pos2(gx, rect.top()), pos2(gx, rect.bottom())],
+                                Stroke::new(1.0, p.border.gamma_multiply(0.5)),
+                            );
+                        }
+
+                        let cy = rect.center().y;
+                        let mut x = rect.left() + 2.0 + indent_px;
+                        let chev = Rect::from_center_size(pos2(x + 7.0, cy), vec2(14.0, 14.0));
+                        widgets::paint_icon(
+                            ui.painter(),
+                            chev,
+                            if *open { Icon::ChevronDown } else { Icon::ChevronRight },
+                            p.text_dim,
+                        );
+                        x += 16.0;
+                        let icon_rect = Rect::from_center_size(pos2(x + 7.0, cy), vec2(14.0, 14.0));
+                        if let Some(k) = kind {
+                            widgets::paint_engine_icon(ui.painter(), icon_rect, *k);
+                        } else {
+                            widgets::paint_icon(ui.painter(), icon_rect, Icon::Folder, accent);
+                        }
+                        x += 20.0;
+
+                        let count_text = if *connected > 0 {
+                            format!("{connected}/{count}")
+                        } else {
+                            count.to_string()
+                        };
+                        let count_galley = ui.painter().layout_no_wrap(
+                            count_text,
+                            FontId::proportional(TextSize::XS),
+                            p.text_dim,
+                        );
+                        let dot_space = if *connected > 0 { 9.0 } else { 0.0 };
+                        let count_w = count_galley.size().x + dot_space;
+                        let mut text_x = rect.right() - 6.0 - count_w;
+                        if *connected > 0 {
+                            ui.painter()
+                                .circle_filled(pos2(text_x + 2.5, cy), 2.5, p.added);
+                            text_x += dot_space;
+                        }
+                        ui.painter().galley(
+                            pos2(text_x, cy - count_galley.size().y / 2.0),
+                            count_galley,
+                            p.text_dim,
+                        );
+                        let label_right = rect.right() - 6.0 - count_w - 6.0;
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_max(
+                                pos2(x, rect.top()),
+                                pos2(label_right, rect.bottom()),
+                            ))
+                            .text(
+                                pos2(x, cy),
+                                Align2::LEFT_CENTER,
+                                label,
+                                semibold(TextSize::XS),
+                                p.text_dim,
+                            );
+
+                        if response.clicked() {
+                            if !view.collapsed_groups.remove(path_key) {
+                                view.collapsed_groups.insert(path_key.clone());
+                            }
+                            actions.push(SidebarAction::SettingsChanged);
+                        }
+                        let tip = format!("{parent_group} · {label} ({connected}/{count} connected)");
+                        response.on_hover_text(tip).context_menu(|ui| {
+                            ui.set_min_width(185.0);
+                            if ui.button("Connect all").clicked() {
+                                actions.push(SidebarAction::ConnectIds(conn_ids.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Disconnect all").clicked() {
+                                actions.push(SidebarAction::DisconnectIds(conn_ids.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
                     Row::Connection(i, depth, marks) => {
                         let config = &connections[*i];
                         let key = SessionKey {
@@ -2212,7 +2990,15 @@ fn render_rows(
                         let session = sessions.get(&key);
                         let has_dbs = session.is_some_and(|s| !s.databases.is_empty())
                             || catalog.databases_for(&config.id).is_some_and(|d| !d.is_empty());
-                        let open = searching || (state.expanded.contains(&key) && has_dbs);
+                        let has_visible_dbs = matches!(
+                            rows.get(index + 1),
+                            Some(Row::Database(db_key, _, _)) if db_key.conn_id == config.id
+                        );
+                        let open = if searching {
+                            has_visible_dbs
+                        } else {
+                            state.expanded.contains(&key) && has_dbs
+                        };
                         let chevron = (session.is_none() || has_dbs).then_some(open);
                         let is_selected = state.selected_source.as_ref() == Some(&key);
                         let mut trailing_parts = Vec::new();
@@ -2226,7 +3012,9 @@ fn render_rows(
                         let conn_color = TabColor::ALL
                             .get(config.color as usize)
                             .and_then(|c| c.rgb());
-                        let line = Line::show_with_accent(
+                        let status_ref = session.map(|s| &s.status);
+                        let reserve = status_pill_reserve(ui, status_ref, &p);
+                        let line = Line::show_with_accent_and_reserve(
                             ui,
                             *depth,
                             chevron,
@@ -2237,6 +3025,7 @@ fn render_rows(
                             is_selected,
                             marks,
                             conn_color,
+                            reserve,
                         );
                         let badge_x = line.rect.left() + 27.0 + (*depth as f32 * INDENT);
                         let badge = Rect::from_center_size(
@@ -2244,19 +3033,8 @@ fn render_rows(
                             vec2(20.0, 16.0),
                         );
                         widgets::engine_badge(ui, badge, config.kind);
-                        // Status dot on the badge corner.
-                        if let Some(session) = session {
-                            let color = match session.status {
-                                SessionStatus::Ready => p.added,
-                                SessionStatus::Connecting => p.modified,
-                                SessionStatus::Failed(_) => p.deleted,
-                            };
-                            ui.painter().circle(
-                                badge.right_bottom(),
-                                3.0,
-                                color,
-                                egui::Stroke::new(1.0, p.panel_bg),
-                            );
+                        if let Some(status) = status_ref {
+                            paint_status_pill(ui, line.rect, status, &p);
                         }
                         if config.pinned {
                             let star = Rect::from_center_size(
@@ -2265,16 +3043,62 @@ fn render_rows(
                             );
                             widgets::paint_icon(ui.painter(), star, Icon::StarFilled, p.modified);
                         }
+                        if line.response.drag_started() {
+                            state.drag = Some(SidebarDrag::Connection(config.id.clone()));
+                        }
+                        if let Some(pos) = pointer_pos
+                            && line.rect.contains(pos)
+                            && let Some(SidebarDrag::Connection(drag_id)) = &state.drag
+                            && drag_id != &config.id
+                        {
+                            let after = pos.y > line.rect.center().y;
+                            drop_target = Some(DropTarget::ConnectionSlot {
+                                target_id: config.id.clone(),
+                                after,
+                                line_y: if after {
+                                    line.rect.bottom()
+                                } else {
+                                    line.rect.top()
+                                },
+                                left: line.rect.left() + 4.0 + (*depth as f32 * INDENT),
+                                right: line.rect.right() - 4.0,
+                            });
+                        }
                         if line.response.clicked() {
-                            if has_dbs && !searching && line.chevron_clicked(*depth) {
-                                toggle(&mut state.expanded, &key);
+                            if has_dbs && line.chevron_clicked(*depth) {
+                                if searching {
+                                    if !state.conn_search_collapsed.remove(&key) {
+                                        if has_visible_dbs {
+                                            state.conn_search_collapsed.insert(key.clone());
+                                        } else {
+                                            state.expanded.insert(key.clone());
+                                        }
+                                    }
+                                } else {
+                                    toggle(&mut state.expanded, &key);
+                                }
                             } else {
                                 state.selected_source = Some(key.clone());
+                                state.selected_tables.clear();
                                 if session.is_none() {
                                     state.expanded.insert(key.clone());
+                                    state.conn_search_collapsed.remove(&key);
                                     actions.push(SidebarAction::Connect(key.clone()));
-                                } else if has_dbs && !searching {
-                                    if is_selected {
+                                } else if has_dbs {
+                                    if searching {
+                                        if is_selected {
+                                            if !state.conn_search_collapsed.remove(&key) {
+                                                if has_visible_dbs {
+                                                    state.conn_search_collapsed.insert(key.clone());
+                                                } else {
+                                                    state.expanded.insert(key.clone());
+                                                }
+                                            }
+                                        } else {
+                                            state.conn_search_collapsed.remove(&key);
+                                            state.expanded.insert(key.clone());
+                                        }
+                                    } else if is_selected {
                                         toggle(&mut state.expanded, &key);
                                     } else {
                                         state.expanded.insert(key.clone());
@@ -2304,6 +3128,14 @@ fn render_rows(
                                         }
                                         if ui.button("ER Diagram").clicked() {
                                             picked = Some(SidebarAction::OpenErDiagram(key.clone()));
+                                        }
+                                    }
+                                    if is_mongo {
+                                        if ui.button("Create Database…").clicked() {
+                                            picked = Some(SidebarAction::CreateMongoDatabase(key.clone()));
+                                        }
+                                        if ui.button("Paste Database").clicked() {
+                                            picked = Some(SidebarAction::PasteCollections(key.clone()));
                                         }
                                     }
                                     if ui.button("Refresh").clicked() {
@@ -2364,6 +3196,35 @@ fn render_rows(
                                         ui.close();
                                     }
                                 });
+                                ui.menu_button("Set environment", |ui| {
+                                    ui.set_min_width(150.0);
+                                    let is_auto = config.environment.trim().is_empty();
+                                    if ui
+                                        .selectable_label(
+                                            is_auto,
+                                            format!("Auto ({})", config.detect_environment()),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked = Some(SidebarAction::SetEnvironment(
+                                            config.id.clone(),
+                                            String::new(),
+                                        ));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    for env in ["Prod", "Staging", "Test", "Dev", "Local", "Other"]
+                                    {
+                                        let active = config.environment.trim() == env;
+                                        if ui.selectable_label(active, env).clicked() {
+                                            picked = Some(SidebarAction::SetEnvironment(
+                                                config.id.clone(),
+                                                env.to_string(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                                 ui.menu_button("Set colour", |ui| {
                                     if let Some(idx) = color_swatch_menu(ui, config.color, &p) {
                                         picked = Some(SidebarAction::SetColor(
@@ -2421,8 +3282,13 @@ fn render_rows(
                     }
                     Row::Database(key, depth, marks) => {
                         let is_selected = state.selected_source.as_ref() == Some(key);
-                        let is_connected_db = sessions.contains_key(key);
+                        let db_session = sessions.get(key);
+                        let is_connected_db = db_session.is_some();
                         let is_cached_db = !is_connected_db && catalog.schema_for(key).is_some();
+                        let db_status = db_session.and_then(|s| match s.status {
+                            SessionStatus::Connecting | SessionStatus::Failed(_) => Some(&s.status),
+                            SessionStatus::Ready => None,
+                        });
                         let trailing = if is_connected_db {
                             ""
                         } else if is_cached_db {
@@ -2430,7 +3296,8 @@ fn render_rows(
                         } else {
                             "offline"
                         };
-                        let line = Line::show(
+                        let reserve = status_pill_reserve(ui, db_status, &p);
+                        let line = Line::show_with_accent_and_reserve(
                             ui,
                             *depth,
                             None,
@@ -2440,14 +3307,21 @@ fn render_rows(
                             is_selected,
                             is_selected,
                             marks,
+                            None,
+                            reserve,
                         );
+                        if let Some(status) = db_status {
+                            paint_status_pill(ui, line.rect, status, &p);
+                        }
                         if line.response.double_clicked() {
                             state.selected_source = Some(key.clone());
+                            state.selected_tables.clear();
                             if !is_connected_db {
                                 actions.push(SidebarAction::Connect(key.clone()));
                             }
                         } else if line.response.clicked() {
                             state.selected_source = Some(key.clone());
+                            state.selected_tables.clear();
                             // Single click shows cached schema offline; if uncached and server is connected, connect.
                             let server_key = SessionKey {
                                 conn_id: key.conn_id.clone(),
@@ -2481,11 +3355,31 @@ fn render_rows(
                                     ui.close();
                                 }
                             }
-                            if is_mongo_db
-                                && ui.button("Paste Collection(s)").clicked()
-                            {
-                                actions.push(SidebarAction::PasteCollections(key.clone()));
-                                ui.close();
+                            if is_mongo_db {
+                                if ui.button("Create Collection…").clicked() {
+                                    actions.push(SidebarAction::CreateMongoCollection(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Copy Database").clicked() {
+                                    actions.push(SidebarAction::CopyDatabase(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Paste Collection(s)").clicked() {
+                                    actions.push(SidebarAction::PasteCollections(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Rename Database…").clicked() {
+                                    actions.push(SidebarAction::RenameMongoDatabase(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Drop Database").clicked() {
+                                    actions.push(SidebarAction::DropMongoDatabase(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Copy name").clicked() {
+                                    ui.ctx().copy_text(key.database.clone());
+                                    ui.close();
+                                }
                             }
                             if ui.button("Refresh").clicked() {
                                 actions.push(SidebarAction::Refresh(key.clone()));
@@ -2584,6 +3478,7 @@ fn render_rows(
                                 state.selected = pos;
                             }
                             let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            state.selected_source = Some(key.clone());
                             if ctrl {
                                 if !state.selected_tables.remove(&entry) {
                                     state.selected_tables.insert(entry.clone());
@@ -2683,7 +3578,8 @@ fn render_rows(
                             ui.separator();
                             if is_mongo_coll
                             {
-                                let mut copy_names: Vec<String> = if state.selected_tables.contains(&entry) {
+                                let schema = schema_for(key, sessions, catalog);
+                                let mut all_selected: Vec<String> = if state.selected_tables.contains(&entry) {
                                     state
                                         .selected_tables
                                         .iter()
@@ -2693,16 +3589,74 @@ fn render_rows(
                                 } else {
                                     vec![table.name.clone()]
                                 };
-                                copy_names.sort();
+                                all_selected.sort();
+                                let mut copy_colls = Vec::new();
+                                let mut copy_views = Vec::new();
+                                for n in &all_selected {
+                                    let is_v = schema
+                                        .and_then(|s| s.tables.iter().find(|t| t.name == *n))
+                                        .is_some_and(|t| t.is_view);
+                                    if is_v {
+                                        copy_views.push(n.clone());
+                                    } else {
+                                        copy_colls.push(n.clone());
+                                    }
+                                }
                                 pick(
                                     ui,
-                                    "Copy Collection(s)",
-                                    SidebarAction::CopyCollections(key.clone(), copy_names),
+                                    if copy_colls.is_empty() && !copy_views.is_empty() {
+                                        "Copy View(s)"
+                                    } else {
+                                        "Copy Collection(s)"
+                                    },
+                                    SidebarAction::CopyCollections(
+                                        key.clone(),
+                                        copy_colls.clone(),
+                                        copy_views.clone(),
+                                    ),
                                 );
                                 pick(
                                     ui,
                                     "Paste Collection(s)",
                                     SidebarAction::PasteCollections(key.clone()),
+                                );
+                                if all_selected.len() == 1 && !table.is_view {
+                                    pick(
+                                        ui,
+                                        "Rename Collection…",
+                                        SidebarAction::RenameMongoCollection(
+                                            key.clone(),
+                                            table.name.clone(),
+                                        ),
+                                    );
+                                }
+                                if !copy_colls.is_empty() {
+                                    pick(
+                                        ui,
+                                        if copy_colls.len() > 1 {
+                                            "Clear Collections"
+                                        } else {
+                                            "Clear Collection"
+                                        },
+                                        SidebarAction::ClearMongoCollections(
+                                            key.clone(),
+                                            copy_colls,
+                                        ),
+                                    );
+                                }
+                                pick(
+                                    ui,
+                                    if table.is_view && copy_views.len() == all_selected.len() {
+                                        if all_selected.len() > 1 { "Drop Views" } else { "Drop View" }
+                                    } else if all_selected.len() > 1 {
+                                        "Drop Collections"
+                                    } else {
+                                        "Drop Collection"
+                                    },
+                                    SidebarAction::DropMongoCollections(
+                                        key.clone(),
+                                        all_selected,
+                                    ),
                                 );
                                 ui.separator();
                             }
@@ -2832,6 +3786,122 @@ fn render_rows(
                 }
             }
         });
+
+    if let Some(drag) = state.drag.clone() {
+        match &drop_target {
+            Some(DropTarget::IntoGroup { rect, .. }) => {
+                ui.painter().rect_stroke(
+                    rect.shrink2(vec2(1.0, 1.0)),
+                    Radius::MD,
+                    Stroke::new(1.5, p.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            Some(
+                DropTarget::ConnectionSlot {
+                    line_y,
+                    left,
+                    right,
+                    ..
+                }
+                | DropTarget::GroupSlot {
+                    line_y,
+                    left,
+                    right,
+                    ..
+                }
+                | DropTarget::EngineSlot {
+                    line_y,
+                    left,
+                    right,
+                    ..
+                },
+            ) => {
+                ui.painter().line_segment(
+                    [pos2(*left, *line_y), pos2(*right, *line_y)],
+                    Stroke::new(2.0, p.accent),
+                );
+                ui.painter().circle_filled(pos2(*left, *line_y), 3.0, p.accent);
+            }
+            None => {}
+        }
+
+        if let Some(pos) = pointer_pos {
+            let label = match &drag {
+                SidebarDrag::Connection(id) => connections
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .map(|c| format!("{} · {}", c.kind.short_label(), c.name))
+                    .unwrap_or_else(|| "Connection".to_string()),
+                SidebarDrag::Group(g) => format!("Group: {g}"),
+                SidebarDrag::Engine(k) => k.label().to_string(),
+            };
+            egui::Area::new(ui.scope_id().with("sidebar_drag_ghost"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .fixed_pos(pos + vec2(12.0, 12.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(p.panel_bg)
+                        .stroke(Stroke::new(1.0, p.accent))
+                        .corner_radius(Radius::SM)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).size(TextSize::XS).color(p.text));
+                        });
+                });
+        }
+
+        if !ui.input(|i| i.pointer.primary_down()) {
+            state.drag = None;
+            if let Some(target) = drop_target {
+                match (drag, target) {
+                    (SidebarDrag::Connection(id), DropTarget::IntoGroup { group, .. }) => {
+                        actions.push(SidebarAction::MoveConnectionToGroup { id, group });
+                    }
+                    (
+                        SidebarDrag::Connection(id),
+                        DropTarget::ConnectionSlot {
+                            target_id, after, ..
+                        },
+                    ) => {
+                        actions.push(SidebarAction::MoveConnectionRelative {
+                            id,
+                            target_id,
+                            after,
+                        });
+                    }
+                    (
+                        SidebarDrag::Group(group),
+                        DropTarget::GroupSlot {
+                            target_group,
+                            after,
+                            ..
+                        },
+                    ) => {
+                        actions.push(SidebarAction::ReorderGroup {
+                            group,
+                            target_group,
+                            after,
+                        });
+                    }
+                    (
+                        SidebarDrag::Engine(kind),
+                        DropTarget::EngineSlot {
+                            target_kind, after, ..
+                        },
+                    ) => {
+                        actions.push(SidebarAction::ReorderEngine {
+                            kind,
+                            target_kind,
+                            after,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2957,6 +4027,61 @@ mod tests {
     }
 
     #[test]
+    fn connection_search_can_collapse_connections() {
+        let mut c1 = ConnectionConfig::new_sqlite("TMB STAGING", "");
+        c1.id = "c1".into();
+        c1.kind = DbKind::Mssql;
+        let mut c2 = ConnectionConfig::new_sqlite("TMOBILE TEST", "");
+        c2.id = "c2".into();
+        c2.kind = DbKind::Mongo;
+        let conns = vec![c1, c2];
+
+        let mut sessions = HashMap::new();
+        for (id, dbs) in [
+            ("c1", vec!["AVECZ_STAGING", "AVECZ_STAGING_PD3"]),
+            ("c2", vec!["avecz-pd-video", "avecz-pd-addresses"]),
+        ] {
+            sessions.insert(
+                SessionKey {
+                    conn_id: id.into(),
+                    database: String::new(),
+                },
+                Session {
+                    status: SessionStatus::Ready,
+                    driver: Arc::new(rustdb_drivers::sqlite::SqliteDriver::new(":memory:")),
+                    schema: Arc::new(DatabaseSchema::default()),
+                    databases: dbs.into_iter().map(String::from).collect(),
+                },
+            );
+        }
+
+        let mut state = SidebarState::default();
+        state.conn_search = "avecz".into();
+        let view = ConnectionViewSettings::default();
+
+        // Collapse c1 while keeping c2 expanded.
+        state.conn_search_collapsed.insert(SessionKey {
+            conn_id: "c1".into(),
+            database: String::new(),
+        });
+        let (rows, searching) =
+            build_connection_rows(&state, &conns, &sessions, &CatalogCache::default(), &view);
+        assert!(searching);
+        // Both connection rows are still visible.
+        assert!(rows.iter().any(|r| matches!(r, Row::Connection(0, _, _))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Connection(1, _, _))));
+        // Only c2's databases are shown; c1's databases are collapsed.
+        let dbs: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Database(k, _, _) => Some(k.conn_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dbs, vec!["c2", "c2"]);
+    }
+
+    #[test]
     fn offline_catalog_search_finds_disconnected_databases_and_tables() {
         let mut mssql = ConnectionConfig::new_sqlite("LOCALHOST", "");
         mssql.id = "ms1".into();
@@ -2997,5 +4122,140 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].0, pd3_key);
         assert_eq!(sources[0].1.tables[0].name, "orders");
+    }
+
+    #[test]
+    fn subgroups_by_engine_and_respects_custom_orders() {
+        let mut c1 = ConnectionConfig::new_sqlite("LocalDB", "/a.db");
+        c1.id = "c1".into();
+        c1.group = "Prod".into();
+        let mut c2 = ConnectionConfig::new_sqlite("MongoMain", "");
+        c2.id = "c2".into();
+        c2.kind = DbKind::Mongo;
+        c2.group = "Prod".into();
+        let mut c3 = ConnectionConfig::new_sqlite("SqlSrv", "");
+        c3.id = "c3".into();
+        c3.kind = DbKind::Mssql;
+        c3.group = String::new(); // Ungrouped
+
+        let conns = vec![c1, c2, c3];
+        let sessions = HashMap::new();
+        let catalog = CatalogCache::default();
+        let state = SidebarState::default();
+        let mut view = ConnectionViewSettings {
+            subgroup_by_engine: true,
+            group_order: vec!["Ungrouped".into(), "Prod".into()],
+            engine_order: vec![DbKind::Sqlite, DbKind::Mongo, DbKind::Mssql],
+            ..Default::default()
+        };
+
+        let (rows, searching) =
+            build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        assert!(!searching);
+
+        // Expect: Ungrouped -> MSSQL subgroup -> c3, then Prod -> SQLite subgroup -> c1, Mongo subgroup -> c2.
+        let summary: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(format!("G:{name}")),
+                Row::ConnSubGroup {
+                    parent_group, kind, ..
+                } => Some(format!(
+                    "S:{parent_group}:{}",
+                    kind.expect("engine").short_label()
+                )),
+                Row::Connection(i, depth, _) => Some(format!("C:{}:{depth}", conns[*i].id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                "G:Ungrouped",
+                "S:Ungrouped:MSSQL",
+                "C:c3:2",
+                "G:Prod",
+                "S:Prod:SQLite",
+                "C:c1:2",
+                "S:Prod:Mongo",
+                "C:c2:2",
+            ]
+        );
+
+        // Collapsing Prod::SQLite hides c1 while keeping c2 visible.
+        view.collapsed_groups
+            .insert(engine_subgroup_key("Prod", DbKind::Sqlite));
+        let (rows_collapsed, _) =
+            build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        assert!(!rows_collapsed
+            .iter()
+            .any(|r| matches!(r, Row::Connection(0, _, _))));
+        assert!(rows_collapsed
+            .iter()
+            .any(|r| matches!(r, Row::Connection(1, _, _))));
+    }
+
+    #[test]
+    fn multi_level_environment_and_engine_hierarchy() {
+        let mut prod = ConnectionConfig::new_sqlite("OLO - OSTRA", "");
+        prod.id = "p1".into();
+        prod.kind = DbKind::Mssql;
+
+        let mut stg = ConnectionConfig::new_sqlite("TMB - STAGING", "");
+        stg.id = "s1".into();
+        stg.kind = DbKind::Mssql;
+
+        let mut test_mg = ConnectionConfig::new_sqlite("MONGO - TMOBILE - TEST", "");
+        test_mg.id = "t1".into();
+        test_mg.kind = DbKind::Mongo;
+
+        let mut local = ConnectionConfig::new_sqlite("LOCALHOST", "");
+        local.id = "l1".into();
+        local.kind = DbKind::Mssql;
+
+        let conns = vec![test_mg, local, stg, prod];
+        let sessions = HashMap::new();
+        let catalog = CatalogCache::default();
+        let state = SidebarState::default();
+
+        // Environment -> Engine
+        let mut view = ConnectionViewSettings::default();
+        view.set_levels(vec![ConnectionGroupBy::Environment, ConnectionGroupBy::Engine]);
+        let (rows, _) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        let top: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(top, vec!["Prod", "Staging", "Test", "Local"]);
+
+        // Flip to Engine -> Environment
+        view.set_levels(vec![ConnectionGroupBy::Engine, ConnectionGroupBy::Environment]);
+        let (rows2, _) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        let summary2: Vec<String> = rows2
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(format!("G:{name}")),
+                Row::ConnSubGroup {
+                    parent_group,
+                    label,
+                    ..
+                } => Some(format!("S:{parent_group}:{label}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary2,
+            vec![
+                "G:Microsoft SQL Server",
+                "S:Microsoft SQL Server:Prod",
+                "S:Microsoft SQL Server:Staging",
+                "S:Microsoft SQL Server:Local",
+                "G:MongoDB",
+                "S:MongoDB:Test",
+            ]
+        );
     }
 }

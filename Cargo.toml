@@ -11,18 +11,31 @@ version = "0.1.1"
 edition = "2024"
 
 [workspace.dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+argon2 = "0.5"
 async-trait = "0.1"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wgpu_no_default_features"] }
 egui = "0.38.0"
+hex = "0.4"
+hmac = "0.12"
+md-5 = "0.10"
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
 makiko = "0.2"
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
 thiserror = "2"
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls", "winauth", "sql-browser-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+zeroize = { version = "1.8", features = ["derive"] }
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

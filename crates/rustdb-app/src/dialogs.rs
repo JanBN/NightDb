@@ -14,6 +14,9 @@ pub struct ConnectionForm {
     tags_input: String,
     uri_input: String,
     show_uri_import: bool,
+    show_password: bool,
+    show_ssh_password: bool,
+    show_ssh_passphrase: bool,
     pub existing_groups: Vec<String>,
     is_new: bool,
     pub testing: bool,
@@ -33,6 +36,9 @@ impl ConnectionForm {
             tags_input: String::new(),
             uri_input: String::new(),
             show_uri_import: false,
+            show_password: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
             existing_groups: Vec::new(),
             is_new: true,
             testing: false,
@@ -55,6 +61,9 @@ impl ConnectionForm {
             tags_input: config.tags_csv(),
             uri_input: String::new(),
             show_uri_import: false,
+            show_password: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
             existing_groups: Vec::new(),
             config,
             is_new: false,
@@ -141,12 +150,30 @@ pub enum FormResult {
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) {
     let p = Palette::of(ui);
     ui.label(RichText::new(label).color(p.text_dim));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .password(password)
-            .desired_width(300.0),
-    );
+    widgets::clearable_text_edit(ui, value, Some(300.0), |te| {
+        te.hint_text(hint).password(password)
+    });
+    ui.end_row();
+}
+
+fn password_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, show: &mut bool) {
+    let p = Palette::of(ui);
+    ui.label(RichText::new(label).color(p.text_dim));
+    ui.horizontal(|ui| {
+        let btn_w = 24.0;
+        let gap = ui.spacing().item_spacing.x;
+        widgets::clearable_text_edit(ui, value, Some(300.0 - btn_w - gap), |te| {
+            te.hint_text(hint).password(!*show)
+        });
+        let (icon, tip) = if *show {
+            (Icon::ViewOff, "Hide password")
+        } else {
+            (Icon::View, "Show password")
+        };
+        if widgets::icon_button(ui, icon, tip).clicked() {
+            *show = !*show;
+        }
+    });
     ui.end_row();
 }
 
@@ -185,11 +212,9 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                 } else {
                     "postgres://user:pass@host:5432/db or mongodb://..."
                 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.uri_input)
-                        .hint_text(uri_hint)
-                        .desired_width(370.0),
-                );
+                widgets::clearable_text_edit(ui, &mut form.uri_input, Some(370.0), |te| {
+                    te.hint_text(uri_hint)
+                });
                 if ui.button("Parse").clicked() {
                     match ConnectionConfig::from_uri(&form.uri_input) {
                         Ok(mut parsed) => {
@@ -320,7 +345,7 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                         ""
                     };
                     field(ui, "User", &mut c.username, user_hint, false);
-                    field(ui, "Password", &mut c.password, "", true);
+                    password_field(ui, "Password", &mut c.password, "", &mut form.show_password);
                     let db_hint = if c.kind == DbKind::Mongo {
                         "Default (e.g. admin)"
                     } else {
@@ -353,15 +378,22 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                         ui.end_row();
                         match c.ssh.auth_method {
                             SshAuthMethod::Password => {
-                                field(ui, "SSH Password", &mut c.ssh.password, "", true);
+                                password_field(
+                                    ui,
+                                    "SSH Password",
+                                    &mut c.ssh.password,
+                                    "",
+                                    &mut form.show_ssh_password,
+                                );
                             }
                             SshAuthMethod::PrivateKey => {
                                 ui.label(RichText::new("Key File").color(p.text_dim));
                                 ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut c.ssh.private_key_path)
-                                            .hint_text(r"C:\Users\you\.ssh\id_ed25519")
-                                            .desired_width(220.0),
+                                    widgets::clearable_text_edit(
+                                        ui,
+                                        &mut c.ssh.private_key_path,
+                                        Some(220.0),
+                                        |te| te.hint_text(r"C:\Users\you\.ssh\id_ed25519"),
                                     );
                                     if widgets::icon_text_button(
                                         ui,
@@ -380,12 +412,12 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                                     }
                                 });
                                 ui.end_row();
-                                field(
+                                password_field(
                                     ui,
                                     "Passphrase",
                                     &mut c.ssh.passphrase,
                                     "Optional key passphrase",
-                                    true,
+                                    &mut form.show_ssh_passphrase,
                                 );
                             }
                         }
@@ -400,15 +432,14 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                 ui.end_row();
                 ui.label(RichText::new("Group").color(p.text_dim));
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut c.group)
-                            .hint_text("e.g. Production, Local (optional)")
-                            .desired_width(if form.existing_groups.is_empty() {
-                                300.0
-                            } else {
-                                210.0
-                            }),
-                    );
+                    let group_w = if form.existing_groups.is_empty() {
+                        300.0
+                    } else {
+                        210.0
+                    };
+                    widgets::clearable_text_edit(ui, &mut c.group, Some(group_w), |te| {
+                        te.hint_text("e.g. Production, Local (optional)")
+                    });
                     if !form.existing_groups.is_empty() {
                         egui::ComboBox::from_id_salt("conn-group-picker")
                             .selected_text("Pick…")
@@ -637,11 +668,9 @@ pub fn group_dialog(ctx: &egui::Context, dialog: &mut GroupDialog) -> Option<boo
             .spacing([Space::MD, Space::SM])
             .show(ui, |ui| {
                 ui.label(RichText::new("Name").color(p.text_dim));
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.name)
-                        .hint_text("e.g. Production, Analytics, Local")
-                        .desired_width(270.0),
-                );
+                let edit = widgets::clearable_text_edit(ui, &mut dialog.name, Some(270.0), |te| {
+                    te.hint_text("e.g. Production, Analytics, Local")
+                });
                 if dialog.name.is_empty() {
                     edit.request_focus();
                 }
@@ -673,11 +702,9 @@ pub fn group_dialog(ctx: &egui::Context, dialog: &mut GroupDialog) -> Option<boo
                 ui.end_row();
 
                 ui.label(RichText::new("Notes").color(p.text_dim));
-                ui.add(
-                    egui::TextEdit::singleline(&mut dialog.notes)
-                        .hint_text("Optional description")
-                        .desired_width(270.0),
-                );
+                widgets::clearable_text_edit(ui, &mut dialog.notes, Some(270.0), |te| {
+                    te.hint_text("Optional description")
+                });
                 ui.end_row();
             });
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -691,6 +718,88 @@ pub fn group_dialog(ctx: &egui::Context, dialog: &mut GroupDialog) -> Option<boo
                 .inner
                 .clicked()
                 || (enter && can_save)
+            {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+#[derive(Debug, Clone)]
+pub enum MongoPromptTarget {
+    CreateDatabase { conn_id: String },
+    CreateCollection { key: crate::state::SessionKey },
+    RenameCollection { key: crate::state::SessionKey, old_name: String },
+    RenameDatabase { key: crate::state::SessionKey },
+}
+
+#[derive(Debug, Clone)]
+pub struct MongoPromptDialog {
+    pub title: String,
+    pub primary_label: String,
+    pub primary_value: String,
+    pub secondary_label: Option<String>,
+    pub secondary_value: String,
+    pub submit_label: String,
+    pub target: MongoPromptTarget,
+}
+
+/// Modal prompt for MongoDB database/collection creation & renaming.
+pub fn mongo_prompt_dialog(ctx: &egui::Context, dialog: &mut MongoPromptDialog) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("mongo-prompt-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(400.0);
+        ui.label(RichText::new(&dialog.title).font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+        egui::Grid::new("mongo-prompt-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                ui.label(RichText::new(&dialog.primary_label).color(p.text_dim));
+                let resp = widgets::clearable_text_edit(
+                    ui,
+                    &mut dialog.primary_value,
+                    Some(260.0),
+                    |te| te,
+                );
+                if dialog.primary_value.is_empty() {
+                    resp.request_focus();
+                }
+                ui.end_row();
+                if let Some(sec_label) = &dialog.secondary_label {
+                    ui.label(RichText::new(sec_label).color(p.text_dim));
+                    widgets::clearable_text_edit(
+                        ui,
+                        &mut dialog.secondary_value,
+                        Some(260.0),
+                        |te| te,
+                    );
+                    ui.end_row();
+                }
+            });
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_submit = !dialog.primary_value.trim().is_empty()
+                && dialog
+                    .secondary_label
+                    .as_ref()
+                    .is_none_or(|_| !dialog.secondary_value.trim().is_empty());
+            if ui
+                .add_enabled_ui(can_submit, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Check), &dialog.submit_label)
+                })
+                .inner
+                .clicked()
+                || (enter && can_submit)
             {
                 answer = Some(true);
             }

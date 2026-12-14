@@ -48,6 +48,8 @@ pub fn load_connections() -> Option<Vec<ConnectionConfig>> {
     let mut list: Vec<ConnectionConfig> = read("connections.json")?;
     for c in &mut list {
         c.password = decrypt(&c.password);
+        c.ssh.password = decrypt(&c.ssh.password);
+        c.ssh.passphrase = decrypt(&c.ssh.passphrase);
     }
     Some(list)
 }
@@ -55,9 +57,12 @@ pub fn load_connections() -> Option<Vec<ConnectionConfig>> {
 pub fn save_connections(connections: &[ConnectionConfig]) -> Result<(), String> {
     let list: Vec<ConnectionConfig> = connections
         .iter()
-        .map(|c| ConnectionConfig {
-            password: encrypt(&c.password),
-            ..c.clone()
+        .map(|c| {
+            let mut copy = c.clone();
+            copy.password = encrypt(&c.password);
+            copy.ssh.password = encrypt(&c.ssh.password);
+            copy.ssh.passphrase = encrypt(&c.ssh.passphrase);
+            copy
         })
         .collect();
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
@@ -242,5 +247,15 @@ mod tests {
         let stored = encrypt("s3cret pä$$");
         assert!(stored.starts_with(PREFIX) && !stored.contains("s3cret"));
         assert_eq!(decrypt(&stored), "s3cret pä$$");
+    }
+
+    #[test]
+    fn ssh_secrets_are_encrypted_too() {
+        let stored_pw = encrypt("ssh-pass");
+        let stored_pp = encrypt("key-passphrase");
+        assert!(stored_pw.starts_with(PREFIX) && !stored_pw.contains("ssh-pass"));
+        assert!(stored_pp.starts_with(PREFIX) && !stored_pp.contains("key-passphrase"));
+        assert_eq!(decrypt(&stored_pw), "ssh-pass");
+        assert_eq!(decrypt(&stored_pp), "key-passphrase");
     }
 }

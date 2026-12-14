@@ -99,6 +99,15 @@ fn split_top_level_commas(input: &str) -> Result<Vec<String>, FilterParseError> 
             current.push(c);
         } else if c == ',' {
             parts.push(std::mem::take(&mut current));
+        } else if c == '|' && chars.peek() == Some(&'|') {
+            chars.next();
+            if current.trim().is_empty() {
+                return Err(FilterParseError::ExpectedValue("||".to_string()));
+            }
+            parts.push(std::mem::take(&mut current));
+            if chars.clone().all(char::is_whitespace) {
+                return Err(FilterParseError::UnexpectedEof);
+            }
         } else {
             current.push(c);
         }
@@ -206,12 +215,15 @@ impl<'a> Scanner<'a> {
 
         let mut out = String::new();
         while let Some(&(idx, c)) = self.chars.peek() {
-            if c.is_whitespace() {
+            if c.is_whitespace() || self.src[idx..].starts_with("&&") || self.src[idx..].starts_with("||") {
                 break;
             }
             out.push(c);
             self.pos = idx + c.len_utf8();
             self.chars.next();
+        }
+        if out.is_empty() {
+            return Err(FilterParseError::UnexpectedEof);
         }
         if is_full_date(&out) {
             let rest = &self.src[self.pos..];
@@ -241,6 +253,16 @@ fn parse_and_group(group: &str) -> Result<FilterExpr, FilterParseError> {
     let mut exprs = Vec::new();
 
     while !scanner.is_eof() {
+        if scanner.peek_prefix("&&") {
+            if exprs.is_empty() {
+                return Err(FilterParseError::ExpectedValue("&&".to_string()));
+            }
+            scanner.consume_bytes(2);
+            if scanner.is_eof() || scanner.peek_prefix("&&") {
+                return Err(FilterParseError::ExpectedValue("&&".to_string()));
+            }
+            continue;
+        }
         exprs.push(parse_element(&mut scanner)?);
     }
 
@@ -298,6 +320,17 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
     for (op, kind) in [("!^", "not_starts"), ("!$", "not_ends"), ("!=", "ne"), ("<>", "ne"), ("<=", "le"), (">=", "ge")] {
         if scanner.peek_prefix(op) {
             scanner.consume_bytes(op.len());
+            if matches!(kind, "ne" | "le" | "ge") {
+                scanner.skip_ws();
+                if let Some((start, end)) = try_parse_relative_range(scanner) {
+                    return Ok(match kind {
+                        "ne" => FilterExpr::Not(Box::new(FilterExpr::DateRange { start, end })),
+                        "le" => FilterExpr::Lt(end),
+                        "ge" => FilterExpr::Ge(start),
+                        _ => unreachable!(),
+                    });
+                }
+            }
             let val = scanner.read_value().map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
             return Ok(match kind {
                 "not_starts" => FilterExpr::Not(Box::new(FilterExpr::StartsWith(val))),
@@ -314,6 +347,17 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
     for (op, kind) in [("=", "eq"), ("<", "lt"), (">", "gt"), ("^", "starts"), ("$", "ends"), ("+", "contains"), ("~", "not_contains")] {
         if scanner.peek_prefix(op) {
             scanner.consume_bytes(op.len());
+            if matches!(kind, "eq" | "lt" | "gt") {
+                scanner.skip_ws();
+                if let Some((start, end)) = try_parse_relative_range(scanner) {
+                    return Ok(match kind {
+                        "eq" => FilterExpr::DateRange { start, end },
+                        "lt" => FilterExpr::Lt(start),
+                        "gt" => FilterExpr::Ge(end),
+                        _ => unreachable!(),
+                    });
+                }
+            }
             let val = scanner.read_value().map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
             return Ok(match kind {
                 "eq" => FilterExpr::Eq(val),
@@ -333,11 +377,11 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
     Ok(FilterExpr::Contains(val))
 }
 
-fn date_range(start: NaiveDate, end_exclusive: NaiveDate) -> FilterExpr {
-    FilterExpr::DateRange {
-        start: start.format("%Y-%m-%d").to_string(),
-        end: end_exclusive.format("%Y-%m-%d").to_string(),
-    }
+fn date_range_pair(start: NaiveDate, end_exclusive: NaiveDate) -> (String, String) {
+    (
+        start.format("%Y-%m-%d").to_string(),
+        end_exclusive.format("%Y-%m-%d").to_string(),
+    )
 }
 
 fn month_start(year: i32, month: i32) -> Option<NaiveDate> {
@@ -345,6 +389,11 @@ fn month_start(year: i32, month: i32) -> Option<NaiveDate> {
 }
 
 fn try_parse_relative_date(scanner: &mut Scanner<'_>) -> Option<FilterExpr> {
+    let (start, end) = try_parse_relative_range(scanner)?;
+    Some(FilterExpr::DateRange { start, end })
+}
+
+fn try_parse_relative_range(scanner: &mut Scanner<'_>) -> Option<(String, String)> {
     let today = Local::now().date_naive();
     let day = Duration::days(1);
 
@@ -352,7 +401,7 @@ fn try_parse_relative_date(scanner: &mut Scanner<'_>) -> Option<FilterExpr> {
         if scanner.starts_with_ci(kw) {
             scanner.consume_bytes(kw.len());
             let d = today + Duration::days(shift);
-            return Some(date_range(d, d + day));
+            return Some(date_range_pair(d, d + day));
         }
     }
 
@@ -365,18 +414,18 @@ fn try_parse_relative_date(scanner: &mut Scanner<'_>) -> Option<FilterExpr> {
                 scanner.consume_bytes(4);
                 let days_from_mon = today.weekday().num_days_from_monday() as i64;
                 let mon = today - Duration::days(days_from_mon) + Duration::weeks(offset as i64);
-                return Some(date_range(mon, mon + Duration::weeks(1)));
+                return Some(date_range_pair(mon, mon + Duration::weeks(1)));
             }
             if scanner.starts_with_ci("MONTH") {
                 scanner.consume_bytes(5);
                 let (y, m) = shift_month(today.year(), today.month() as i32, offset);
                 let (ny, nm) = shift_month(y, m, 1);
-                return Some(date_range(month_start(y, m)?, month_start(ny, nm)?));
+                return Some(date_range_pair(month_start(y, m)?, month_start(ny, nm)?));
             }
             if scanner.starts_with_ci("YEAR") {
                 scanner.consume_bytes(4);
                 let y = today.year() + offset;
-                return Some(date_range(month_start(y, 1)?, month_start(y + 1, 1)?));
+                return Some(date_range_pair(month_start(y, 1)?, month_start(y + 1, 1)?));
             }
             *scanner = Scanner::new(scanner.src);
             scanner.consume_bytes(saved);
@@ -424,9 +473,11 @@ fn partial_date(value: &str) -> Option<(String, String)> {
     None
 }
 
-/// Reinterpret an expression for a column type: on date columns `2025-06` means the whole month.
+/// Reinterpret an expression for a column type: on date columns `2025-06` means the whole month,
+/// on numeric columns a bare number like `6` means `= 6`, and on boolean columns `1`/`0`/`true`/`false`
+/// map to `BoolEq`.
 pub fn typed(expr: FilterExpr, class: TypeClass) -> FilterExpr {
-    if !class.is_temporal() {
+    if !class.is_temporal() && !class.is_numeric() && class != TypeClass::Bool {
         return expr;
     }
     match expr {
@@ -435,25 +486,118 @@ pub fn typed(expr: FilterExpr, class: TypeClass) -> FilterExpr {
             FilterExpr::And(items.into_iter().map(|e| typed(e, class)).collect())
         }
         FilterExpr::Not(inner) => FilterExpr::Not(Box::new(typed(*inner, class))),
-        FilterExpr::Eq(v) | FilterExpr::Contains(v) if partial_date(&v).is_some() => {
+        FilterExpr::Contains(v) if class.is_numeric() && is_valid_number(&v) => FilterExpr::Eq(v),
+        FilterExpr::Contains(ref v) | FilterExpr::Eq(ref v) if class == TypeClass::Bool => {
+            match parse_bool_token(v) {
+                Some(b) => FilterExpr::BoolEq(b),
+                None => expr,
+            }
+        }
+        FilterExpr::Ne(ref v) if class == TypeClass::Bool => match parse_bool_token(v) {
+            Some(b) => FilterExpr::Not(Box::new(FilterExpr::BoolEq(b))),
+            None => expr,
+        },
+        FilterExpr::Eq(v) | FilterExpr::Contains(v)
+            if class.is_temporal() && partial_date(&v).is_some() =>
+        {
             let (start, end) = partial_date(&v).unwrap_or_default();
             FilterExpr::DateRange { start, end }
         }
-        FilterExpr::Ne(v) if partial_date(&v).is_some() => {
+        FilterExpr::Ne(v) if class.is_temporal() && partial_date(&v).is_some() => {
             let (start, end) = partial_date(&v).unwrap_or_default();
             FilterExpr::Not(Box::new(FilterExpr::DateRange { start, end }))
         }
-        FilterExpr::Lt(v) => FilterExpr::Lt(partial_date(&v).map_or(v, |r| r.0)),
-        FilterExpr::Ge(v) => FilterExpr::Ge(partial_date(&v).map_or(v, |r| r.0)),
-        FilterExpr::Gt(v) => match partial_date(&v) {
+        FilterExpr::Lt(v) if class.is_temporal() => {
+            FilterExpr::Lt(partial_date(&v).map_or(v, |r| r.0))
+        }
+        FilterExpr::Ge(v) if class.is_temporal() => {
+            FilterExpr::Ge(partial_date(&v).map_or(v, |r| r.0))
+        }
+        FilterExpr::Gt(v) if class.is_temporal() => match partial_date(&v) {
             Some(r) => FilterExpr::Ge(r.1),
             None => FilterExpr::Gt(v),
         },
-        FilterExpr::Le(v) => match partial_date(&v) {
+        FilterExpr::Le(v) if class.is_temporal() => match partial_date(&v) {
             Some(r) => FilterExpr::Lt(r.1),
             None => FilterExpr::Le(v),
         },
         other => other,
+    }
+}
+
+fn is_valid_number(v: &str) -> bool {
+    v.trim().parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn parse_bool_token(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Validates filter syntax and value compatibility against a column's `TypeClass`.
+pub fn validate_filter(input: &str, class: TypeClass) -> Result<(), String> {
+    let expr = parse_filter(input).map_err(|e| e.to_string())?;
+    validate_expr(&expr, class)
+}
+
+fn validate_expr(expr: &FilterExpr, class: TypeClass) -> Result<(), String> {
+    match expr {
+        FilterExpr::MatchAll
+        | FilterExpr::IsNull
+        | FilterExpr::IsNotNull
+        | FilterExpr::IsEmpty
+        | FilterExpr::IsNotEmpty
+        | FilterExpr::BoolEq(_)
+        | FilterExpr::DateRange { .. } => Ok(()),
+        FilterExpr::Or(items) | FilterExpr::And(items) => {
+            for item in items {
+                validate_expr(item, class)?;
+            }
+            Ok(())
+        }
+        FilterExpr::Not(inner) => validate_expr(inner, class),
+        FilterExpr::Eq(v)
+        | FilterExpr::Ne(v)
+        | FilterExpr::Lt(v)
+        | FilterExpr::Le(v)
+        | FilterExpr::Gt(v)
+        | FilterExpr::Ge(v) => {
+            if class.is_temporal()
+                && partial_date(v).is_none()
+                && normalize_mssql_temporal(v).is_none()
+            {
+                return Err(format!("Invalid date/time value: '{v}'"));
+            }
+            if class.is_numeric() && !is_valid_number(v) {
+                return Err(format!("Invalid number: '{v}'"));
+            }
+            if class == TypeClass::Bool
+                && matches!(expr, FilterExpr::Eq(_) | FilterExpr::Ne(_))
+                && parse_bool_token(v).is_none()
+            {
+                return Err(format!("Invalid boolean: '{v}'"));
+            }
+            Ok(())
+        }
+        FilterExpr::Contains(v) => {
+            if class.is_temporal()
+                && partial_date(v).is_none()
+                && normalize_mssql_temporal(v).is_none()
+            {
+                return Err(format!("Invalid date/time value: '{v}'"));
+            }
+            if class.is_numeric() && !is_valid_number(v) {
+                return Err(format!("Invalid number: '{v}'"));
+            }
+            if class == TypeClass::Bool && parse_bool_token(v).is_none() {
+                return Err(format!("Invalid boolean: '{v}'"));
+            }
+            Ok(())
+        }
+        FilterExpr::StartsWith(_) | FilterExpr::EndsWith(_) => Ok(()),
     }
 }
 
@@ -650,14 +794,39 @@ fn condition(
             format!("{col_text} {like_op} {ph}{escape}")
         }
         FilterExpr::DateRange { start, end } => {
-            let p1 = push_param(SqlParam::Text(start.clone()), params);
-            let p2 = push_param(SqlParam::Text(end.clone()), params);
             // SQLite stores dates as text; servers compare natively.
             let as_text = kind == DbKind::Sqlite || (kind == DbKind::Mssql && !class.is_temporal());
+            let (start_val, end_val) = if kind == DbKind::Mssql && class.is_temporal() {
+                (
+                    normalize_mssql_temporal(start).unwrap_or_else(|| start.clone()),
+                    normalize_mssql_temporal(end).unwrap_or_else(|| end.clone()),
+                )
+            } else {
+                (start.clone(), end.clone())
+            };
+            let p1 = push_param(SqlParam::Text(start_val), params);
+            let p2 = push_param(SqlParam::Text(end_val), params);
             let lhs = if as_text { &col_text } else { &col };
             format!("({lhs} >= {p1} AND {lhs} < {p2})")
         }
     }
+}
+
+/// Formats an ISO date/datetime as `YYYY-MM-DDTHH:MM:SS[.f]` so SQL Server parses it
+/// independently of the connection's `DATEFORMAT` / `LANGUAGE` setting.
+pub(crate) fn normalize_mssql_temporal(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok() {
+        return Some(format!("{v}T00:00:00"));
+    }
+    let spaced = v.replace('T', " ");
+    if NaiveDateTime::parse_from_str(&spaced, "%Y-%m-%d %H:%M").is_ok() {
+        return Some(format!("{}T{}:00", &spaced[..10], &spaced[11..16]));
+    }
+    if NaiveDateTime::parse_from_str(&spaced, "%Y-%m-%d %H:%M:%S%.f").is_ok() {
+        return Some(spaced.replacen(' ', "T", 1));
+    }
+    None
 }
 
 fn compile_cmp(
@@ -669,6 +838,19 @@ fn compile_cmp(
     kind: DbKind,
     params: &mut Vec<SqlParam>,
 ) -> String {
+    if class.is_temporal()
+        && kind != DbKind::Sqlite
+        && let Some(iso) = normalize_mssql_temporal(raw)
+    {
+        let value = if kind == DbKind::Mssql {
+            iso
+        } else {
+            raw.trim().to_string()
+        };
+        params.push(SqlParam::Text(value));
+        let ph = placeholder(kind, params.len());
+        return format!("{col} {op} {ph}");
+    }
     let param = cmp_param(raw, class, kind);
     let use_text = matches!(param, SqlParam::Text(_));
     params.push(param);
@@ -682,8 +864,11 @@ fn compile_cmp(
 
 /// The parameter a compared value is sent as; `Text` also means the column is cast to text.
 fn cmp_param(raw: &str, class: TypeClass, kind: DbKind) -> SqlParam {
-    // SQL Server would convert the whole text column to a number and fail on the first word.
-    let numbers = kind != DbKind::Mssql || class.is_numeric() || class == TypeClass::Bool;
+    // Only bind numbers for numeric/bool columns (or untyped `Other` outside SQL Server, which
+    // would otherwise coerce the whole text column to a number and fail on the first word).
+    let numbers = class.is_numeric()
+        || class == TypeClass::Bool
+        || (class == TypeClass::Other && kind != DbKind::Mssql);
     if !numbers {
         SqlParam::Text(raw.to_string())
     } else if let Ok(i) = raw.parse::<i64>() {
@@ -777,13 +962,20 @@ fn compare_cell(cell: &CellValue, raw: &str, pred: fn(std::cmp::Ordering) -> boo
     if cell.is_null() {
         return false;
     }
+    if let (CellValue::Int(a), Ok(b)) = (cell, raw.trim().parse::<i64>()) {
+        return pred(a.cmp(&b));
+    }
     if let (Some(a), Ok(b)) = (cell.as_f64(), raw.trim().parse::<f64>()) {
         if let Some(ord) = a.partial_cmp(&b) {
             return pred(ord);
         }
     }
-    let a_str = cell.as_display_string().to_lowercase();
-    let b_str = raw.to_lowercase();
+    let mut a_str = cell.as_display_string().to_lowercase();
+    let mut b_str = raw.to_lowercase();
+    if partial_date(raw).is_some() || normalize_mssql_temporal(raw).is_some() {
+        a_str = a_str.replace('t', " ");
+        b_str = b_str.replace('t', " ");
+    }
     pred(a_str.cmp(&b_str))
 }
 
@@ -896,7 +1088,24 @@ mod tests {
 
         let (sql, params) = compile("at", "2025-06");
         assert_eq!(sql, " WHERE ([at] >= @P1 AND [at] < @P2)");
-        assert_eq!(params, vec![text("2025-06-01"), text("2025-07-01")]);
+        assert_eq!(
+            params,
+            vec![text("2025-06-01T00:00:00"), text("2025-07-01T00:00:00")]
+        );
+        let (sql, params) = compile("at", "TODAY");
+        assert_eq!(sql, " WHERE ([at] >= @P1 AND [at] < @P2)");
+        assert_eq!(params.len(), 2);
+        assert!(matches!(&params[0], SqlParam::Text(s) if s.ends_with("T00:00:00")));
+        assert!(matches!(&params[1], SqlParam::Text(s) if s.ends_with("T00:00:00")));
+
+        let (sql, params) = compile("at", "<2025-01-01");
+        assert_eq!(sql, " WHERE [at] < @P1");
+        assert_eq!(params, vec![text("2025-01-01T00:00:00")]);
+
+        let (sql, params) = compile("at", ">=TODAY");
+        assert_eq!(sql, " WHERE [at] >= @P1");
+        assert!(matches!(&params[0], SqlParam::Text(s) if s.ends_with("T00:00:00")));
+
         let (sql, _) = compile("at", "~x");
         assert_eq!(sql, " WHERE (NOT CONVERT(NVARCHAR(50), [at], 121) LIKE @P1 ESCAPE '\\')");
     }
@@ -921,5 +1130,157 @@ mod tests {
             parse_filter(">=2025-06-01 10:30").unwrap(),
             FilterExpr::Ge("2025-06-01 10:30".into())
         );
+    }
+
+    #[test]
+    fn spaced_operators_and_logical_symbols_and_validation() {
+        assert_eq!(parse_filter("> 2026").unwrap(), FilterExpr::Gt("2026".into()));
+        assert_eq!(
+            parse_filter(">2026 && < 2027").unwrap(),
+            FilterExpr::And(vec![
+                FilterExpr::Gt("2026".into()),
+                FilterExpr::Lt("2027".into()),
+            ])
+        );
+        assert_eq!(
+            parse_filter(">=2026&&<2027").unwrap(),
+            FilterExpr::And(vec![
+                FilterExpr::Ge("2026".into()),
+                FilterExpr::Lt("2027".into()),
+            ])
+        );
+        assert_eq!(
+            parse_filter("2025 || 2026").unwrap(),
+            FilterExpr::Or(vec![
+                FilterExpr::Contains("2025".into()),
+                FilterExpr::Contains("2026".into()),
+            ])
+        );
+        assert!(validate_filter("> 2026", TypeClass::DateTime).is_ok());
+        assert!(validate_filter(">=2026 && < 2027", TypeClass::DateTime).is_ok());
+        assert!(validate_filter("TODAY", TypeClass::DateTime).is_ok());
+        assert!(validate_filter("> 2026a", TypeClass::DateTime).is_err());
+        assert!(validate_filter("2026a", TypeClass::DateTime).is_err());
+        assert!(validate_filter(">2026 &&", TypeClass::DateTime).is_err());
+        assert!(validate_filter("> 12a", TypeClass::Int).is_err());
+        assert!(validate_filter("> 12", TypeClass::Int).is_ok());
+    }
+
+    #[test]
+    fn numeric_columns_filter_by_exact_value_not_substring() {
+        // Bare number on int/float/decimal means equality, so "6" matches 6 and NOT 16 or 60.
+        for class in [TypeClass::Int, TypeClass::Float, TypeClass::Decimal] {
+            let expr = typed(parse_filter("6").unwrap(), class);
+            assert_eq!(expr, FilterExpr::Eq("6".into()));
+            assert!(eval_cell(&expr, &CellValue::Int(6)));
+            assert!(!eval_cell(&expr, &CellValue::Int(16)));
+            assert!(!eval_cell(&expr, &CellValue::Int(60)));
+        }
+
+        // Text columns still use substring matching for bare values.
+        let text_expr = typed(parse_filter("6").unwrap(), TypeClass::Text);
+        assert_eq!(text_expr, FilterExpr::Contains("6".into()));
+        assert!(eval_cell(&text_expr, &CellValue::Text("16".into())));
+
+        // SQL compilation uses `=` and `IN` with typed numeric params instead of `LIKE '%6%'`.
+        let cols = [
+            ColumnInfo::named("Hour", "int"),
+            ColumnInfo::named("Label", "text"),
+        ];
+        let mut params = Vec::new();
+        let sql = compile_table_where(
+            &[("Hour".into(), "6".into())],
+            None,
+            &cols,
+            DbKind::Sqlite,
+            &mut params,
+        )
+        .unwrap();
+        assert_eq!(sql, r#" WHERE "Hour" = ?"#);
+        assert_eq!(params, vec![SqlParam::Int(6)]);
+
+        let mut list_params = Vec::new();
+        let list_sql = compile_table_where(
+            &[("Hour".into(), "6, 16".into())],
+            None,
+            &cols,
+            DbKind::Mssql,
+            &mut list_params,
+        )
+        .unwrap();
+        assert_eq!(list_sql, " WHERE ([Hour] IN (@P1, @P2))");
+        assert_eq!(list_params, vec![SqlParam::Int(6), SqlParam::Int(16)]);
+
+        // Validation rejects non-numeric bare values on numeric columns.
+        assert!(validate_filter("6", TypeClass::Int).is_ok());
+        assert!(validate_filter("6, 16", TypeClass::Int).is_ok());
+        assert!(validate_filter("abc", TypeClass::Int).is_err());
+
+        // Global search text with non-numeric input does not fail on numeric columns.
+        let mut search_params = Vec::new();
+        let search_sql = compile_table_where(
+            &[],
+            Some("abc"),
+            &cols,
+            DbKind::Sqlite,
+            &mut search_params,
+        )
+        .unwrap();
+        assert!(search_sql.contains(r#"CAST("Hour" AS TEXT) LIKE ?"#));
+
+        // Exact 64-bit integer comparison avoids f64 precision loss.
+        let big = typed(parse_filter("9007199254740993").unwrap(), TypeClass::Int);
+        assert!(eval_cell(&big, &CellValue::Int(9007199254740993)));
+        assert!(!eval_cell(&big, &CellValue::Int(9007199254740992)));
+    }
+
+    #[test]
+    fn bool_text_and_datetime_type_classes() {
+        // Bool: 1/0 and true/false work both in-memory and in SQL.
+        let b1 = typed(parse_filter("1").unwrap(), TypeClass::Bool);
+        assert_eq!(b1, FilterExpr::BoolEq(true));
+        assert!(eval_cell(&b1, &CellValue::Bool(true)));
+        assert!(!eval_cell(&b1, &CellValue::Bool(false)));
+        assert!(eval_cell(&b1, &CellValue::Int(1)));
+
+        let b0 = typed(parse_filter("0").unwrap(), TypeClass::Bool);
+        assert_eq!(b0, FilterExpr::BoolEq(false));
+        assert!(eval_cell(&b0, &CellValue::Bool(false)));
+
+        assert!(validate_filter("1", TypeClass::Bool).is_ok());
+        assert!(validate_filter("true", TypeClass::Bool).is_ok());
+        assert!(validate_filter("abc", TypeClass::Bool).is_err());
+
+        let bool_cols = [ColumnInfo::named("active", "boolean")];
+        let mut params = Vec::new();
+        let sql = compile_table_where(
+            &[("active".into(), "1".into())],
+            None,
+            &bool_cols,
+            DbKind::Postgres,
+            &mut params,
+        )
+        .unwrap();
+        assert_eq!(sql, r#" WHERE "active" = $1"#);
+        assert_eq!(params, vec![SqlParam::Bool(true)]);
+
+        // Text: =007 / =123 keeps Text parameter even on Postgres and SQLite.
+        let text_cols = [ColumnInfo::named("code", "varchar(20)")];
+        let mut tparams = Vec::new();
+        let tsql = compile_table_where(
+            &[("code".into(), "=007".into())],
+            None,
+            &text_cols,
+            DbKind::Postgres,
+            &mut tparams,
+        )
+        .unwrap();
+        assert_eq!(tsql, r#" WHERE CAST("code" AS TEXT) = $1"#);
+        assert_eq!(tparams, vec![SqlParam::Text("007".into())]);
+
+        // DateTime: ISO 'T' separator compares accurately against space-separated bounds.
+        let lt_dt = typed(parse_filter("<2026-01-01 01:00").unwrap(), TypeClass::DateTime);
+        assert!(eval_cell(&lt_dt, &CellValue::Text("2026-01-01T00:30:00".into())));
+        assert!(!eval_cell(&lt_dt, &CellValue::Text("2026-01-01T02:00:00".into())));
     }
 }

@@ -11,23 +11,23 @@ use crate::state::{ChangeDelta, DetailLink, Loading, MAX_DETAIL_KEYS, TableTab, 
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon};
 
-/// Requests the app has to carry out. `detail` targets the lower pane.
+/// Requests the app has to carry out.
 pub enum TableAction {
-    Reload { detail: bool },
-    LoadMore { detail: bool },
-    ReviewChanges { detail: bool },
+    Reload { tab_id: u64 },
+    LoadMore { tab_id: u64 },
+    ReviewChanges { tab_id: u64 },
     FetchDdl,
     /// Open `table` filtered to `column = value`.
     OpenTable { schema: Option<String>, table: String, column: String, value: CellValue },
-    OpenDetail(DetailLink),
-    CloseDetail,
-    SyncDetail,
+    OpenDetail { parent_id: u64, link: DetailLink },
+    CloseDetail { parent_id: u64 },
+    SyncDetail { parent_id: u64 },
     OpenQuery { sql: String },
     ToggleInspector,
     ShowInspector,
     Cancel,
     Toast { error: bool, text: String },
-    Export { format: ExportFormat, detail: bool },
+    Export { format: ExportFormat, tab_id: u64 },
     OpenMongoQueryBuilder,
     RunMongoExplain,
     CopyText(String),
@@ -78,58 +78,181 @@ impl Relations {
     }
 }
 
-pub fn show(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
+struct DetailHeader {
+    parent_id: u64,
+    link: Option<DetailLink>,
+    capped: bool,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    tab: &mut TableTab,
+    show_panel: bool,
+    panel_width: &mut f32,
+    schema_tables: &[TableInfo],
+    actions: &mut Vec<TableAction>,
+) {
+    show_level(
+        ui,
+        tab,
+        show_panel,
+        panel_width,
+        schema_tables,
+        None,
+        actions,
+    );
+}
+
+fn show_level(
+    ui: &mut Ui,
+    tab: &mut TableTab,
+    show_panel: bool,
+    panel_width: &mut f32,
+    schema_tables: &[TableInfo],
+    detail_header: Option<DetailHeader>,
+    actions: &mut Vec<TableAction>,
+) {
+    let p = Palette::of(ui);
+    if let Some(hdr) = &detail_header {
+        toolbar_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(vec2(16.0, 24.0), egui::Sense::hover());
+                widgets::paint_icon(ui.painter(), icon, Icon::Link, p.accent);
+                ui.label(
+                    RichText::new(tab.table.display_name())
+                        .font(semibold(TextSize::MD))
+                        .color(p.text),
+                );
+                if let Some(link) = &hdr.link {
+                    ui.label(
+                        RichText::new(format!("{} = {}", link.detail_col, link.master_col))
+                            .size(TextSize::SM)
+                            .color(p.text_dim),
+                    );
+                }
+                if hdr.capped {
+                    ui.label(
+                        RichText::new(format!("first {MAX_DETAIL_KEYS} selected values only"))
+                            .size(TextSize::SM)
+                            .color(FILTER_ACTIVE),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, "Close detail").clicked() {
+                        actions.push(TableAction::CloseDetail {
+                            parent_id: hdr.parent_id,
+                        });
+                    }
+                });
+            });
+        });
+    }
+
     if tab.detail.is_none() {
-        pane(ui, tab, false, actions);
+        level_body(
+            ui,
+            tab,
+            show_panel,
+            panel_width,
+            schema_tables,
+            detail_header.is_some(),
+            actions,
+        );
         return;
     }
-    let p = Palette::of(ui);
+
+    let parent_id = tab.id;
+    let link = tab.detail_link.clone();
+    let capped = tab.detail_capped;
     egui::Panel::bottom(egui::Id::unique(("detail", tab.id)))
         .resizable(true)
         .default_size((ui.available_height() * 0.42).max(160.0))
         .min_size(130.0)
         .frame(Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)))
         .show(ui, |ui| {
-            let link = tab.detail_link.clone();
-            let capped = tab.detail_capped;
             let Some(detail) = tab.detail.as_deref_mut() else {
                 return;
             };
-            toolbar_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(16.0, 24.0), egui::Sense::hover());
-                    widgets::paint_icon(ui.painter(), icon, Icon::Link, p.accent);
-                    ui.label(
-                        RichText::new(detail.table.display_name())
-                            .font(semibold(TextSize::MD))
-                            .color(p.text),
-                    );
-                    if let Some(link) = &link {
-                        ui.label(
-                            RichText::new(format!("{} = {}", link.detail_col, link.master_col))
-                                .size(TextSize::SM)
-                                .color(p.text_dim),
-                        );
-                    }
-                    if capped {
-                        ui.label(
-                            RichText::new(format!("first {MAX_DETAIL_KEYS} selected values only"))
-                                .size(TextSize::SM)
-                                .color(FILTER_ACTIVE),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, "Close detail").clicked() {
-                            actions.push(TableAction::CloseDetail);
-                        }
-                    });
-                });
-            });
-            pane(ui, detail, true, actions);
+            show_level(
+                ui,
+                detail,
+                show_panel,
+                panel_width,
+                schema_tables,
+                Some(DetailHeader {
+                    parent_id,
+                    link,
+                    capped,
+                }),
+                actions,
+            );
         });
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.bg))
-        .show(ui, |ui| pane(ui, tab, false, actions));
+        .show(ui, |ui| {
+            level_body(
+                ui,
+                tab,
+                show_panel,
+                panel_width,
+                schema_tables,
+                detail_header.is_some(),
+                actions,
+            );
+        });
+}
+
+fn level_body(
+    ui: &mut Ui,
+    tab: &mut TableTab,
+    show_panel: bool,
+    panel_width: &mut f32,
+    schema_tables: &[TableInfo],
+    detail: bool,
+    actions: &mut Vec<TableAction>,
+) {
+    let p = Palette::of(ui);
+    if !show_panel {
+        pane(ui, tab, detail, actions);
+        return;
+    }
+
+    let relations = Relations::of(&tab.table, schema_tables);
+    let resp = egui::Panel::left(egui::Id::unique(("table-panel", tab.id)))
+        .exact_size(*panel_width)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(p.panel_bg)
+                .stroke(Stroke::new(1.0, p.border)),
+        )
+        .show(ui, |ui| {
+            crate::table_panel::show(ui, tab, &relations, actions);
+        });
+    let rect = resp.response.rect;
+    let resize_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - 3.0, rect.top()),
+        egui::pos2(rect.right() + 3.0, rect.bottom()),
+    );
+    let resize = ui.interact(
+        resize_rect,
+        ui.scope_id().with(("table-panel-resize", tab.id)),
+        egui::Sense::drag(),
+    );
+    if resize.hovered() || resize.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        ui.painter()
+            .vline(rect.right(), rect.y_range(), Stroke::new(2.0, p.accent));
+    }
+    if resize.dragged() {
+        *panel_width = (*panel_width + resize.drag_delta().x).clamp(200.0, 480.0);
+    }
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(p.bg))
+        .show(ui, |ui| {
+            pane(ui, tab, detail, actions);
+        });
 }
 
 fn toolbar_frame(p: Palette) -> Frame {
@@ -144,6 +267,7 @@ fn pane(
     detail: bool,
     actions: &mut Vec<TableAction>,
 ) {
+    let tab_id = tab.id;
     let p = Palette::of(ui);
     if !detail {
         toolbar_frame(p).show(ui, |ui| {
@@ -173,27 +297,27 @@ fn pane(
 
     // Footer first, so that the content gets every remaining pixel.
     egui::Panel::bottom(egui::Id::unique(("table-footer", tab.id)))
-        .exact_size(26.0)
+        .exact_size(32.0)
         .frame(
             Frame::new()
                 .fill(p.panel_bg)
-                .inner_margin(Margin::symmetric(10, 3)),
+                .inner_margin(Margin::symmetric(12, 6)),
         )
-        .show(ui, |ui| footer(ui, tab, detail, actions));
+        .show(ui, |ui| footer(ui, tab, actions));
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.bg))
         .show(ui, |ui| match tab.view {
-            TableView::Data => data(ui, tab, detail, actions),
-            TableView::Form => form(ui, tab, actions, detail),
+            TableView::Data => data(ui, tab, actions),
+            TableView::Form => form(ui, tab, actions),
             TableView::Json => json_view(ui, tab),
             TableView::Structure => structure(ui, tab),
             TableView::Ddl => ddl(ui, tab, actions),
         });
+    let _ = tab_id;
 }
 
 fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let p = Palette::of(ui);
-    let detail = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(Space::XS, Space::XS);
 
@@ -218,7 +342,7 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
             .on_hover_text("F5")
             .clicked()
         {
-            actions.push(TableAction::Reload { detail });
+            actions.push(TableAction::Reload { tab_id: tab.id });
         }
         if !matches!(tab.view, TableView::Data | TableView::Form) {
             return;
@@ -251,7 +375,7 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
                     .on_hover_text(review_hint)
                     .clicked()
                 {
-                    actions.push(TableAction::ReviewChanges { detail });
+                    actions.push(TableAction::ReviewChanges { tab_id: tab.id });
                 }
                 if widgets::icon_text_button(ui, Icon::Discard, "Revert", false, None).clicked() {
                     tab.discard_changes();
@@ -294,7 +418,7 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
             tab.filters.clear();
             tab.panel_filters.clear();
             tab.search.clear();
-            apply_filters(tab, detail, actions);
+            apply_filters(tab, false, actions);
         }
 
         export_menu(ui, tab, actions);
@@ -336,7 +460,7 @@ fn export_menu(ui: &mut Ui, tab: &TableTab, actions: &mut Vec<TableAction>) {
             if ui.button(format!("{} file…", format.label())).clicked() {
                 actions.push(TableAction::Export {
                     format,
-                    detail: false,
+                    tab_id: tab.id,
                 });
                 ui.close();
             }
@@ -344,11 +468,11 @@ fn export_menu(ui: &mut Ui, tab: &TableTab, actions: &mut Vec<TableAction>) {
     });
 }
 
-fn footer(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAction>) {
+fn footer(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let p = Palette::of(ui);
-    ui.horizontal(|ui| {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = Space::MD;
-        let small = |text: String| RichText::new(text).size(TextSize::XS).color(p.text_dim);
+        let label_text = |text: String| RichText::new(text).size(TextSize::SM).color(p.text_dim);
         let loaded = group(tab.rows.len() as u64);
         let rows = match tab.total {
             Some(1) if tab.rows.len() == 1 => "1 row".into(),
@@ -356,12 +480,12 @@ fn footer(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<Table
             Some(total) => format!("{loaded} of {} rows loaded", group(total)),
             None => format!("{loaded} rows loaded"),
         };
-        ui.label(small(rows));
+        ui.label(label_text(rows));
         if !matches!(tab.view, TableView::Data | TableView::Form) {
             return;
         }
         if tab.loading.is_some() || tab.committing {
-            ui.add(egui::Spinner::new().size(12.0));
+            ui.add(egui::Spinner::new().size(13.0));
             let text = if tab.committing {
                 "Saving…"
             } else if tab.loading == Some(Loading::Append) {
@@ -369,28 +493,34 @@ fn footer(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<Table
             } else {
                 "Loading…"
             };
-            ui.label(small(text.into()));
+            ui.label(label_text(text.into()));
             if !tab.committing && ui.small_button("Cancel").clicked() {
                 actions.push(TableAction::Cancel);
             }
         } else {
-            ui.label(small(format!("{} ms", tab.elapsed_ms)));
+            ui.label(label_text(format!(
+                "{} ms",
+                group(u64::try_from(tab.elapsed_ms).unwrap_or(u64::MAX))
+            )));
             if !tab.exhausted
                 && !tab.rows.is_empty()
                 && ui.small_button("Load next 1 000").clicked()
             {
-                actions.push(TableAction::LoadMore { detail });
+                actions.push(TableAction::LoadMore { tab_id: tab.id });
             }
         }
         if let Some(reason) = tab.read_only_reason() {
-            ui.label(small("Read-only".into())).on_hover_text(reason);
+            ui.label(label_text("Read-only".into())).on_hover_text(reason);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(stats) = tab.grid.selection_stats(tab) {
-                ui.label(RichText::new(stats).size(TextSize::XS).color(p.text));
+                ui.add(
+                    egui::Label::new(RichText::new(stats).size(TextSize::SM).color(p.text))
+                        .truncate(),
+                );
             } else if !tab.sql.is_empty() {
                 let sql = ui.add(
-                    egui::Label::new(small(tab.sql.clone()))
+                    egui::Label::new(label_text(tab.sql.clone()))
                         .truncate()
                         .sense(egui::Sense::click()),
                 );
@@ -405,7 +535,7 @@ fn footer(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<Table
 }
 
 /// Send the typed filters to the server, unless staged changes would be lost.
-pub(crate) fn apply_filters(tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAction>) {
+pub(crate) fn apply_filters(tab: &mut TableTab, _detail: bool, actions: &mut Vec<TableAction>) {
     let changed = tab.search != tab.applied_search
         || tab
             .filters
@@ -422,7 +552,7 @@ pub(crate) fn apply_filters(tab: &mut TableTab, detail: bool, actions: &mut Vec<
             .iter()
             .any(|(k, v)| v.trim() != tab.applied_filters.get(k).map_or("", |s| s.trim()));
     if changed {
-        actions.push(TableAction::Reload { detail });
+        actions.push(TableAction::Reload { tab_id: tab.id });
     }
 }
 
@@ -497,7 +627,7 @@ pub fn delete_selected(tab: &mut TableTab) {
     }
 }
 
-fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAction>) {
+fn data(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     if tab.target.kind == DbKind::Mongo
         && let Some(mongo_res) = tab.mongo_result.as_ref()
         && mongo_res.mongo.is_some()
@@ -522,7 +652,7 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
                     actions.push(TableAction::CopyText(text));
                 }
                 MongoViewAction::Refresh => {
-                    actions.push(TableAction::Reload { detail });
+                    actions.push(TableAction::Reload { tab_id: tab.id });
                 }
                 MongoViewAction::EditDocument(doc) => {
                     let coll = mongo_res
@@ -618,7 +748,7 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
                     reload = true;
                 }
             }
-            GridEvent::FilterSubmit => apply_filters(tab, detail, actions),
+            GridEvent::FilterSubmit => apply_filters(tab, false, actions),
             GridEvent::Edit { row, col, value } => {
                 if editable {
                     if let Some(delta) = tab.set_value_recorded(row, col, value) {
@@ -655,7 +785,7 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
             GridEvent::OpenInspector => actions.push(TableAction::ShowInspector),
             GridEvent::SelectionChanged => {
                 if tab.detail.is_some() {
-                    actions.push(TableAction::SyncDetail);
+                    actions.push(TableAction::SyncDetail { parent_id: tab.id });
                 }
             }
             GridEvent::InsertRow => {
@@ -720,13 +850,13 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
         }
     }
     if reload {
-        actions.push(TableAction::Reload { detail });
+        actions.push(TableAction::Reload { tab_id: tab.id });
     }
 
     let near_end = tab.grid.last_visible_row + 250 >= tab.row_count();
     if near_end && !tab.exhausted && tab.loading.is_none() && tab.error.is_none() && !tab.rows.is_empty()
     {
-        actions.push(TableAction::LoadMore { detail });
+        actions.push(TableAction::LoadMore { tab_id: tab.id });
     }
 }
 
@@ -750,7 +880,7 @@ fn follow(tab: &TableTab, row: usize, col: usize, actions: &mut Vec<TableAction>
 }
 
 /// One record at a time, fields listed vertically.
-fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>, detail: bool) {
+fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let p = Palette::of(ui);
     let count = tab.row_count();
     if count == 0 {
@@ -784,7 +914,7 @@ fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>, detail:
     if let Some(row) = go {
         tab.grid.select(row, 0);
         if row + 50 >= count && !tab.exhausted && tab.loading.is_none() {
-            actions.push(TableAction::LoadMore { detail });
+            actions.push(TableAction::LoadMore { tab_id: tab.id });
         }
     }
     widgets::hline(ui);
@@ -824,19 +954,33 @@ fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>, detail:
                                 let long = text.len() > 80 || text.contains('\n');
                                 let width = (ui.available_width() - 90.0).clamp(240.0, 720.0);
                                 ui.horizontal(|ui| {
-                                    let field = if long {
-                                        egui::TextEdit::multiline(&mut text).desired_rows(4)
+                                    let hint = if value.is_null() { "NULL" } else { "" };
+                                    let response = if long {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut text)
+                                                .desired_rows(4)
+                                                .id(field_id)
+                                                .hint_text(hint)
+                                                .interactive(editable)
+                                                .desired_width(width),
+                                        )
+                                    } else if editable {
+                                        widgets::clearable_text_edit(
+                                            ui,
+                                            &mut text,
+                                            Some(width),
+                                            |te| te.id(field_id).hint_text(hint),
+                                        )
                                     } else {
-                                        egui::TextEdit::singleline(&mut text)
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut text)
+                                                .id(field_id)
+                                                .hint_text(hint)
+                                                .interactive(false)
+                                                .desired_width(width),
+                                        )
                                     };
-                                    let response = ui.add(
-                                        field
-                                            .id(field_id)
-                                            .hint_text(if value.is_null() { "NULL" } else { "" })
-                                            .interactive(editable)
-                                            .desired_width(width),
-                                    );
-                                    if response.has_focus() {
+                                    if response.has_focus() || response.changed() {
                                         ui.data_mut(|d| d.insert_temp(field_id, text.clone()));
                                     }
                                     if response.lost_focus() {

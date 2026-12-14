@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::{quote_ident, quote_table};
-use crate::filter::{parse_filter, FilterExpr, FilterParseError};
+use crate::filter::{normalize_mssql_temporal, parse_filter, typed, FilterExpr, FilterParseError};
 use crate::model::{DbKind, TableInfo, TypeClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -752,6 +752,12 @@ fn literal_for_value(raw: &str, class: TypeClass, kind: DbKind) -> String {
             return raw.to_string();
         }
     }
+    if kind == DbKind::Mssql
+        && class.is_temporal()
+        && let Some(iso) = normalize_mssql_temporal(raw)
+    {
+        return quote_sql_string(&iso, kind);
+    }
     quote_sql_string(raw, kind)
 }
 
@@ -849,11 +855,21 @@ fn compile_filter_expr_inline(
             "{col_text} {like_op} {}",
             quote_sql_string(&format!("%{v}"), kind)
         )),
-        FilterExpr::DateRange { start, end } => Some(format!(
-            "({expr_sql} >= {} AND {expr_sql} < {})",
-            quote_sql_string(start, kind),
-            quote_sql_string(end, kind)
-        )),
+        FilterExpr::DateRange { start, end } => {
+            let (s, e) = if kind == DbKind::Mssql && class.is_temporal() {
+                (
+                    normalize_mssql_temporal(start).unwrap_or_else(|| start.clone()),
+                    normalize_mssql_temporal(end).unwrap_or_else(|| end.clone()),
+                )
+            } else {
+                (start.clone(), end.clone())
+            };
+            Some(format!(
+                "({expr_sql} >= {} AND {expr_sql} < {})",
+                quote_sql_string(&s, kind),
+                quote_sql_string(&e, kind)
+            ))
+        }
     }
 }
 
@@ -967,6 +983,7 @@ fn build_where_for_tables(
                 column_ref_sql(designer, col, kind)
             };
             let class = column_type_class(designer, col);
+            let parsed = typed(parsed, class);
             if let Some(cond) = compile_filter_expr_inline(&parsed, &expr_sql, class, kind) {
                 and_parts.push(cond);
             }

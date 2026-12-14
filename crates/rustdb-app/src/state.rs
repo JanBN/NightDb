@@ -226,6 +226,7 @@ pub struct TableTab {
     pub detail: Option<Box<TableTab>>,
     /// More than `MAX_DETAIL_KEYS` master values are selected; the detail shows only the first.
     pub detail_capped: bool,
+    pub panel: crate::table_panel::TablePanel,
     pub mongo_result: Option<QueryResult>,
     pub mongo_view: crate::mongo_view::MongoViewState,
 }
@@ -272,6 +273,7 @@ impl TableTab {
             detail_link: None,
             detail: None,
             detail_capped: false,
+            panel: Default::default(),
             mongo_result: None,
             mongo_view: Default::default(),
         }
@@ -279,6 +281,28 @@ impl TableTab {
 
     pub fn has_changes(&self) -> bool {
         !self.edits.is_empty() || !self.deleted.is_empty() || !self.inserted.is_empty()
+    }
+
+    pub fn has_any_changes(&self) -> bool {
+        self.has_changes() || self.detail.as_ref().is_some_and(|d| d.has_any_changes())
+    }
+
+    pub fn total_change_count(&self) -> usize {
+        self.change_count() + self.detail.as_ref().map_or(0, |d| d.total_change_count())
+    }
+
+    pub fn discard_all_changes(&mut self) {
+        self.discard_changes();
+        if let Some(d) = &mut self.detail {
+            d.discard_all_changes();
+        }
+    }
+
+    pub fn find_mut(&mut self, id: u64) -> Option<&mut TableTab> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.detail.as_deref_mut().and_then(|d| d.find_mut(id))
     }
 
     pub fn change_count(&self) -> usize {
@@ -866,9 +890,7 @@ impl WorkspaceTab {
 
     pub fn pending_edits_count(&self) -> usize {
         match self {
-            WorkspaceTab::Table(t) => {
-                t.change_count() + t.detail.as_ref().map_or(0, |d| d.change_count())
-            }
+            WorkspaceTab::Table(t) => t.total_change_count(),
             WorkspaceTab::Query(_)
             | WorkspaceTab::QueryDesigner(_)
             | WorkspaceTab::ErDiagram(_) => 0,
