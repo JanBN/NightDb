@@ -1,22 +1,26 @@
 //! Window layout, keyboard shortcuts and dispatch of what the views ask for.
 use std::collections::HashSet;
+use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
 
-use egui::{Align2, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, Ui, vec2};
+use egui::{Align2, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use rustdb_core::filter::parse_filter;
-use rustdb_core::model::{CellValue, ConnectionConfig, new_connection_id};
+use rustdb_core::model::{CellValue, ConnectionConfig, DbKind, new_connection_id};
 use rustdb_core::sql::split_statements;
 
-use crate::dialogs::{self, ConnectionForm, FormResult};
+use crate::dialogs::{self, ConnectionForm, FormResult, GroupDialog, GroupDialogTarget};
 use crate::fonts::semibold;
 use crate::grid::GridModel;
+use crate::query_designer_view::{self, QueryDesignerAction};
 use crate::query_view::{self, QueryAction};
 use crate::quick_open::{self, Pick, QuickOpen};
 use crate::settings::render_settings_modal;
 use crate::sidebar::{self, SidebarAction};
 use crate::state::*;
 use crate::table_view::{self, Relations, TableAction};
-use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode};
+use crate::tabs::{TabBarContext, contrasting_fg};
+use crate::theme::{Palette, Radius, Space, TabColor, TextSize, ThemeMode};
 use crate::widgets::{self, Icon};
 use crate::{Confirm, RustDbApp, config, inspector, table_panel};
 
@@ -35,15 +39,36 @@ impl RustDbApp {
         let ctx = ui.ctx().clone();
         self.process_events();
         self.guard_quit();
+        self.handle_wheel_zoom(&ctx);
         self.shortcuts(&ctx);
         let p = Palette::of(ui);
+
+        let status_key = self.status_bar_key();
+        let status_conn_rgb = status_key
+            .as_ref()
+            .and_then(|k| self.config(&k.conn_id))
+            .and_then(|c| TabColor::ALL.get(c.color as usize))
+            .and_then(|tc| tc.rgb());
+        let (status_frame, status_fg, status_fg_dim, status_colored) =
+            if let Some(rgb) = status_conn_rgb {
+                let fg = contrasting_fg(rgb);
+                let frame = Frame::new()
+                    .fill(rgb)
+                    .inner_margin(Margin::symmetric(10, 3))
+                    .stroke(Stroke::new(1.0, p.border));
+                (frame, fg, fg.gamma_multiply(0.82), true)
+            } else {
+                (bar(p, 10, 3), p.text, p.text_dim, false)
+            };
 
         egui::Panel::top("top-bar")
             .frame(bar(p, 10, 7))
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status-bar")
-            .frame(bar(p, 10, 3))
-            .show(ui, |ui| self.status_bar(ui));
+            .frame(status_frame)
+            .show(ui, |ui| {
+                self.status_bar(ui, status_key, status_fg, status_fg_dim, status_colored)
+            });
         egui::Panel::left("activity-bar")
             .resizable(false)
             .exact_size(ACTIVITY_W)
@@ -65,7 +90,7 @@ impl RustDbApp {
                 .show(ui, |ui| self.themes_sidebar_ui(ui));
         } else if self.show_sidebar {
             let mut actions = Vec::new();
-            egui::Panel::left("explorer")
+            let explorer = egui::Panel::left("explorer")
                 .default_size(250.0)
                 .size_range(180.0..=520.0)
                 .resizable(true)
@@ -84,6 +109,8 @@ impl RustDbApp {
                         &mut self.sidebar,
                         &self.connections,
                         &self.sessions,
+                        &self.catalog,
+                        &mut self.settings.connection_view,
                         active.as_ref(),
                         &mut actions,
                     );
@@ -91,6 +118,23 @@ impl RustDbApp {
             for action in actions {
                 self.sidebar_action(action);
             }
+            if self.settings.show_only_tabs_from_selected_db
+                && let Some(sel) = &self.sidebar.selected_source
+            {
+                let active_matches = self.active_tab.is_some_and(|id| {
+                    self.tabs
+                        .iter()
+                        .any(|t| t.id() == id && &t.target().key == sel)
+                });
+                if !active_matches {
+                    self.active_tab = self
+                        .tabs
+                        .iter()
+                        .rfind(|t| &t.target().key == sel)
+                        .map(|t| t.id());
+                }
+            }
+            self.handle_explorer_file_drop(&ctx, explorer.response.rect, p);
         }
         self.table_sidebar(ui);
         if self.inspector.open {
@@ -137,6 +181,50 @@ impl RustDbApp {
                 }
                 None => self.form = Some(ConnectionForm::new_connection()),
             },
+        }
+    }
+
+    fn new_query_designer(&mut self) {
+        match self.current_key() {
+            Some(key) => self.open_query_designer(&key, None),
+            None => match self.connections.first() {
+                Some(c) => {
+                    let key = SessionKey {
+                        conn_id: c.id.clone(),
+                        database: String::new(),
+                    };
+                    self.open_query_designer(&key, None);
+                }
+                None => self.form = Some(ConnectionForm::new_connection()),
+            },
+        }
+    }
+
+    /// UI Zoom with Ctrl + MouseWheel (0.5% per step).
+    fn handle_wheel_zoom(&mut self, ctx: &egui::Context) {
+        let wheel_steps: f32 = ctx.input_mut(|i| {
+            let mut steps = 0.0f32;
+            i.events.retain(|ev| {
+                if let egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } = ev
+                    && modifiers.command
+                    && delta.y != 0.0
+                {
+                    steps += delta.y.signum();
+                    return false;
+                }
+                true
+            });
+            if steps != 0.0 {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+            steps
+        });
+        if wheel_steps != 0.0 {
+            let next = (self.settings.ui_scale + wheel_steps * 0.005).clamp(0.80, 1.50);
+            self.settings.set_ui_scale(next);
+            ctx.set_zoom_factor(self.settings.ui_scale);
         }
     }
 
@@ -212,11 +300,19 @@ impl RustDbApp {
             {
                 self.new_query();
             }
+            if widgets::icon_text_button(ui, Icon::Columns, "Query designer", false, None)
+                .on_hover_text("Visual Query Designer")
+                .clicked()
+            {
+                self.new_query_designer();
+            }
 
             // Search field in the middle of the bar.
-            let width = 340.0_f32.min(ui.available_width());
+            let right_btn_w = 24.0 + Space::SM;
+            let avail_for_search = (ui.available_width() - right_btn_w).max(0.0);
+            let width = 340.0_f32.min(avail_for_search);
             if width > 140.0 {
-                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                ui.add_space(((avail_for_search - width) / 2.0).max(0.0));
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
                 let border = if response.hovered() { p.accent } else { p.border };
                 ui.painter().rect(
@@ -247,6 +343,20 @@ impl RustDbApp {
                     self.quick_open = Some(QuickOpen::default());
                 }
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let icon = match self.settings.theme_mode {
+                    ThemeMode::Light => Icon::Sun,
+                    ThemeMode::System => Icon::ThemeSystem,
+                    ThemeMode::Dark => Icon::Moon,
+                };
+                let tip = format!("Theme: {}", self.settings.theme_mode.label());
+                if widgets::icon_button(ui, icon, &tip).clicked() {
+                    let next = self.settings.theme_mode.next();
+                    self.settings.set_theme_mode(next);
+                    self.apply_theme(ui.ctx());
+                }
+            });
         });
     }
 
@@ -312,17 +422,6 @@ impl RustDbApp {
                 if item(ui, Icon::Theme, themes, "Colour themes") {
                     self.open_theme_store(&ui.ctx().clone());
                 }
-                let icon = match self.settings.theme_mode {
-                    ThemeMode::Light => Icon::Sun,
-                    ThemeMode::System => Icon::ThemeSystem,
-                    ThemeMode::Dark => Icon::Moon,
-                };
-                let tip = format!("Theme: {}", self.settings.theme_mode.label());
-                if item(ui, icon, false, &tip) {
-                    let next = self.settings.theme_mode.next();
-                    self.settings.set_theme_mode(next);
-                    self.apply_theme(ui.ctx());
-                }
                 if item(ui, Icon::Terminal, self.show_sql_log, "SQL log") {
                     self.show_sql_log = !self.show_sql_log;
                 }
@@ -375,23 +474,52 @@ impl RustDbApp {
         }
     }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
+    fn status_bar_key(&self) -> Option<SessionKey> {
+        if self.settings.show_only_tabs_from_selected_db {
+            self.sidebar
+                .selected_source
+                .clone()
+                .or_else(|| self.current_key())
+        } else {
+            self.active_tab
+                .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
+                .map(|t| t.target().key.clone())
+                .or_else(|| self.sidebar.selected_source.clone())
+                .or_else(|| self.current_key())
+        }
+    }
+
+    fn status_bar(
+        &mut self,
+        ui: &mut Ui,
+        status_key: Option<SessionKey>,
+        fg: egui::Color32,
+        fg_dim: egui::Color32,
+        is_colored: bool,
+    ) {
         let p = Palette::of(ui);
-        let small = |text: String| RichText::new(text).size(TextSize::XS).color(p.text_dim);
+        let small = |text: String| RichText::new(text).size(TextSize::XS).color(fg_dim);
         ui.horizontal(|ui| {
-            match self.current_key() {
+            match status_key {
                 Some(key) => {
                     let session = self.sessions.get(&key);
-                    let (color, status) = match session.map(|s| &s.status) {
+                    let (dot_color, status) = match session.map(|s| &s.status) {
                         Some(SessionStatus::Ready) => (p.added, "connected"),
                         Some(SessionStatus::Connecting) => (p.modified, "connecting…"),
                         Some(SessionStatus::Failed(_)) => (p.deleted, "connection failed"),
-                        None => (p.text_dim, "disconnected"),
+                        None => (fg_dim, "disconnected"),
                     };
-                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.5, color);
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, dot_color);
+                    if is_colored {
+                        ui.painter().circle_stroke(
+                            dot.center(),
+                            4.0,
+                            Stroke::new(1.0, fg.gamma_multiply(0.55)),
+                        );
+                    }
                     if let Some(c) = self.config(&key.conn_id) {
-                        ui.label(RichText::new(&c.name).font(semibold(TextSize::XS)));
+                        ui.label(RichText::new(&c.name).font(semibold(TextSize::XS)).color(fg));
                         ui.label(small(format!("{} · {status}", c.kind.label())));
                     }
                     if !key.database.is_empty() {
@@ -477,13 +605,29 @@ impl RustDbApp {
             self.welcome(ui);
             return;
         }
-        let (new_query, new_connection) =
-            self.tab_manager
-                .render_tab_bar(ui, &mut self.tabs, &mut self.active_tab);
-        if new_query {
+        let selected_db = self
+            .sidebar
+            .selected_source
+            .clone()
+            .or_else(|| self.current_key());
+        let tab_out = self.tab_manager.render_tab_bar(
+            ui,
+            &mut self.tabs,
+            &mut self.active_tab,
+            &TabBarContext {
+                connections: &self.connections,
+                selected_db: selected_db.as_ref(),
+                show_only_tabs_from_selected_db: self.settings.show_only_tabs_from_selected_db,
+                show_server_name_in_tab_group: self.settings.show_server_name_in_tab_group,
+            },
+        );
+        if let Some(db) = tab_out.select_db {
+            self.sidebar.selected_source = Some(db);
+        }
+        if tab_out.new_query {
             self.new_query();
         }
-        if new_connection {
+        if tab_out.new_connection {
             self.form = Some(ConnectionForm::new_connection());
         }
         if let Some(tab) = self.tab_manager.confirm_close.take() {
@@ -495,11 +639,21 @@ impl RustDbApp {
             self.confirm = Some(Confirm::CloseTab { tab, count });
         }
         let Some(id) = self.active_tab else {
+            if self.settings.show_only_tabs_from_selected_db {
+                self.welcome(ui);
+            }
             return;
         };
         let Some(index) = self.tabs.iter().position(|t| t.id() == id) else {
             return;
         };
+        if self.settings.show_only_tabs_from_selected_db
+            && let Some(sel) = &self.sidebar.selected_source
+            && &self.tabs[index].target().key != sel
+        {
+            self.welcome(ui);
+            return;
+        }
         let key = self.tabs[index].target().key.clone();
         let schema = self
             .sessions
@@ -517,6 +671,7 @@ impl RustDbApp {
             });
         let mut table_actions = Vec::new();
         let mut query_actions = Vec::new();
+        let mut designer_actions = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
         match &mut self.tabs[index] {
             WorkspaceTab::Table(t) => {
@@ -538,12 +693,21 @@ impl RustDbApp {
                     );
                 });
             }
+            WorkspaceTab::QueryDesigner(d) => {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
+                    query_designer_view::show(ui, d, &schema, &mut designer_actions);
+                });
+            }
         }
         for action in table_actions {
             self.table_action(id, action);
         }
         for action in query_actions {
             self.query_action(id, action);
+        }
+        for action in designer_actions {
+            self.query_designer_action(id, action);
         }
     }
 
@@ -612,11 +776,15 @@ impl RustDbApp {
     fn sidebar_action(&mut self, action: SidebarAction) {
         match action {
             SidebarAction::Connect(key) | SidebarAction::Refresh(key) => self.connect(key),
+            SidebarAction::IndexCatalog(id) => self.index_catalog(&id),
             SidebarAction::Disconnect(id) => self.disconnect(&id),
-            SidebarAction::NewConnection => self.form = Some(ConnectionForm::new_connection()),
+            SidebarAction::NewConnection => {
+                self.form = Some(ConnectionForm::new_connection().with_groups(self.group_names()));
+            }
             SidebarAction::EditConnection(id) => {
+                let groups = self.group_names();
                 if let Some(c) = self.config(&id) {
-                    self.form = Some(ConnectionForm::edit(c.clone()));
+                    self.form = Some(ConnectionForm::edit(c.clone()).with_groups(groups));
                 }
             }
             SidebarAction::DuplicateConnection(id) => {
@@ -638,36 +806,311 @@ impl RustDbApp {
                     });
                 }
             }
-            SidebarAction::NewQuery(key) => self.open_query(&key, None, String::new()),
-            SidebarAction::OpenTable(key, table) => {
-                self.open_table(&key, table);
+            SidebarAction::TogglePin(id) => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                    c.pinned = !c.pinned;
+                    self.save_connections();
+                }
             }
-            SidebarAction::OpenColumn(key, table, column) => {
-                if let Some(id) = self.open_table(&key, table)
-                    && let Some(t) = self.table_mut(id)
-                {
-                    t.view = TableView::Data;
-                    if let Some(col) = t.columns.iter().position(|c| c.name == column) {
-                        t.grid.focus_column(col);
+            SidebarAction::ToggleReadOnly(id) => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                    c.read_only = !c.read_only;
+                    self.save_connections();
+                }
+            }
+            SidebarAction::SetColor(id, color) => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                    c.color = color;
+                    self.save_connections();
+                }
+            }
+            SidebarAction::SetGroup(id, group) => {
+                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                    c.group = group;
+                    self.save_connections();
+                }
+            }
+            SidebarAction::PromptNewGroupFor(id) => {
+                self.group_dialog = Some(GroupDialog {
+                    title: "Move to new group".into(),
+                    name: String::new(),
+                    color: 0,
+                    pinned: false,
+                    notes: String::new(),
+                    target: GroupDialogTarget::AssignConnection(id),
+                });
+            }
+            SidebarAction::PromptNewGroup => {
+                self.group_dialog = Some(GroupDialog {
+                    title: "New connection group".into(),
+                    name: String::new(),
+                    color: 0,
+                    pinned: false,
+                    notes: String::new(),
+                    target: GroupDialogTarget::NewGroup,
+                });
+            }
+            SidebarAction::PromptRenameGroup(old) => {
+                let meta = self
+                    .settings
+                    .connection_view
+                    .group_meta
+                    .get(&old)
+                    .cloned()
+                    .unwrap_or_default();
+                self.group_dialog = Some(GroupDialog {
+                    title: format!("Edit group “{old}”"),
+                    name: old.clone(),
+                    color: meta.color,
+                    pinned: meta.pinned,
+                    notes: meta.notes,
+                    target: GroupDialogTarget::RenameGroup(old),
+                });
+            }
+            SidebarAction::NewConnectionInGroup(group) => {
+                let mut form = ConnectionForm::new_connection().with_groups(self.group_names());
+                if let Some(meta) = self.settings.connection_view.group_meta.get(&group) {
+                    form.config.color = meta.color;
+                }
+                form.config.group = group;
+                self.form = Some(form);
+            }
+            SidebarAction::ToggleGroupPin(group) => {
+                let meta = self
+                    .settings
+                    .connection_view
+                    .group_meta
+                    .entry(group)
+                    .or_default();
+                meta.pinned = !meta.pinned;
+                self.settings.save();
+            }
+            SidebarAction::SetGroupColor(group, color) => {
+                let meta = self
+                    .settings
+                    .connection_view
+                    .group_meta
+                    .entry(group)
+                    .or_default();
+                meta.color = color;
+                self.settings.save();
+            }
+            SidebarAction::SetGroupReadOnly(group, read_only) => {
+                let mut changed = false;
+                for c in &mut self.connections {
+                    let g = c.group.trim();
+                    let matches = if group == "Ungrouped" {
+                        g.is_empty()
+                    } else {
+                        g == group
+                    };
+                    if matches && c.read_only != read_only {
+                        c.read_only = read_only;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save_connections();
+                }
+            }
+            SidebarAction::DeleteGroup(group) => {
+                let mut changed = false;
+                for c in &mut self.connections {
+                    if c.group.trim() == group {
+                        c.group.clear();
+                        changed = true;
+                    }
+                }
+                self.settings.connection_view.group_meta.remove(&group);
+                self.settings.connection_view.collapsed_groups.remove(&group);
+                self.settings.save();
+                if changed {
+                    self.save_connections();
+                    self.toast(false, format!("Group “{group}” removed"));
+                }
+            }
+            SidebarAction::ConnectGroup(group) => {
+                let ids: Vec<String> = self
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        let g = c.group.trim();
+                        if group == "Ungrouped" {
+                            g.is_empty()
+                        } else {
+                            g == group
+                        }
+                    })
+                    .map(|c| c.id.clone())
+                    .collect();
+                for conn_id in ids {
+                    let key = SessionKey {
+                        conn_id,
+                        database: String::new(),
+                    };
+                    if !self.sessions.contains_key(&key) {
+                        self.connect(key);
                     }
                 }
             }
-            SidebarAction::OpenStructure(key, table) => {
-                if let Some(id) = self.open_table(&key, table)
-                    && let Some(t) = self.table_mut(id)
-                {
-                    t.view = TableView::Structure;
+            SidebarAction::DisconnectGroup(group) => {
+                let ids: Vec<String> = self
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        let g = c.group.trim();
+                        if group == "Ungrouped" {
+                            g.is_empty()
+                        } else {
+                            g == group
+                        }
+                    })
+                    .map(|c| c.id.clone())
+                    .collect();
+                for conn_id in ids {
+                    self.disconnect(&conn_id);
                 }
+            }
+            SidebarAction::MoveConnection(id, delta) => {
+                // Ensure sort_order is initialized sequentially before swapping.
+                for (idx, c) in self.connections.iter_mut().enumerate() {
+                    c.sort_order = idx as i32;
+                }
+                if let Some(pos) = self.connections.iter().position(|c| c.id == id) {
+                    let target = (pos as isize + delta as isize)
+                        .clamp(0, self.connections.len().saturating_sub(1) as isize)
+                        as usize;
+                    if target != pos {
+                        self.connections.swap(pos, target);
+                        for (idx, c) in self.connections.iter_mut().enumerate() {
+                            c.sort_order = idx as i32;
+                        }
+                        self.save_connections();
+                    }
+                }
+            }
+            SidebarAction::ConnectAll => {
+                let ids: Vec<String> = self.connections.iter().map(|c| c.id.clone()).collect();
+                for conn_id in ids {
+                    let key = SessionKey {
+                        conn_id,
+                        database: String::new(),
+                    };
+                    if !self.sessions.contains_key(&key) {
+                        self.connect(key);
+                    }
+                }
+            }
+            SidebarAction::DisconnectAll => {
+                let ids: Vec<String> = self.connections.iter().map(|c| c.id.clone()).collect();
+                for conn_id in ids {
+                    self.disconnect(&conn_id);
+                }
+            }
+            SidebarAction::ExportConnections => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("rustdb-connections.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    let safe: Vec<ConnectionConfig> = self
+                        .connections
+                        .iter()
+                        .map(|c| ConnectionConfig {
+                            password: String::new(),
+                            ..c.clone()
+                        })
+                        .collect();
+                    match serde_json::to_string_pretty(&safe)
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => self.toast(
+                            false,
+                            format!("Exported {} connections (without passwords)", safe.len()),
+                        ),
+                        Err(e) => self.toast(true, format!("Export failed: {e}")),
+                    }
+                }
+            }
+            SidebarAction::ImportConnections => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| {
+                            serde_json::from_str::<Vec<ConnectionConfig>>(&raw)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(imported) => {
+                            let count = imported.len();
+                            for mut c in imported {
+                                c.id = new_connection_id();
+                                c.sort_order = self.connections.len() as i32;
+                                self.connections.push(c);
+                            }
+                            self.save_connections();
+                            self.toast(false, format!("Imported {count} connections"));
+                        }
+                        Err(e) => self.toast(true, format!("Import failed: {e}")),
+                    }
+                }
+            }
+            SidebarAction::SettingsChanged => {
+                self.settings.save();
+            }
+            SidebarAction::NewQuery(key) => self.open_query(&key, None, String::new()),
+            SidebarAction::NewQueryDesigner(key) => self.open_query_designer(&key, None),
+            SidebarAction::DesignTable(key, table) => {
+                self.open_query_designer(&key, Some(table));
+            }
+            SidebarAction::AddToQueryDesigner(key, table) => {
+                let target_id = self
+                    .active_tab
+                    .and_then(|aid| {
+                        self.tabs.iter().find_map(|t| match t {
+                            WorkspaceTab::QueryDesigner(d)
+                                if d.id == aid && d.target.key == key =>
+                            {
+                                Some(d.id)
+                            }
+                            _ => None,
+                        })
+                    })
+                    .or_else(|| {
+                        self.tabs.iter().find_map(|t| match t {
+                            WorkspaceTab::QueryDesigner(d) if d.target.key == key => Some(d.id),
+                            _ => None,
+                        })
+                    });
+                if let Some(id) = target_id {
+                    if let Some(d) = self.query_designer_mut(id) {
+                        let n = d.designer.tables.len() as f32;
+                        let x = 32.0 + (n % 3.0) * 260.0;
+                        let y = 32.0 + (n / 3.0).floor() * 200.0;
+                        d.designer.add_table(table, x, y);
+                    }
+                    self.activate(id);
+                } else {
+                    self.open_query_designer(&key, Some(table));
+                }
+            }
+            SidebarAction::OpenTable(key, table) => {
+                self.open_table_view(&key, table, TableView::Data, None);
+            }
+            SidebarAction::OpenColumn(key, table, column) => {
+                self.open_table_view(&key, table, TableView::Data, Some(column));
+            }
+            SidebarAction::OpenStructure(key, table) => {
+                self.open_table_view(&key, table, TableView::Structure, None);
             }
             SidebarAction::OpenDdl(key, table) => {
-                if let Some(id) = self.open_table(&key, table)
-                    && let Some(t) = self.table_mut(id)
-                {
-                    t.view = TableView::Ddl;
-                }
+                self.open_table_view(&key, table, TableView::Ddl, None);
             }
             SidebarAction::OpenRoutine(key, routine) => {
-                self.open_query(&key, Some(routine.name), routine.definition);
+                self.open_routine_or_connect(&key, routine);
             }
         }
     }
@@ -734,6 +1177,40 @@ impl RustDbApp {
                 }
             }
             TableAction::Toast { error, text } => self.toast(error, text),
+        }
+    }
+
+    fn query_designer_action(&mut self, id: u64, action: QueryDesignerAction) {
+        match action {
+            QueryDesignerAction::Run(sql) => {
+                self.run_designer_query(id, sql);
+            }
+            QueryDesignerAction::Cancel => {
+                if let Some(d) = self.query_designer_mut(id) {
+                    let driver = d.target.driver.clone();
+                    self.cancel(driver);
+                }
+            }
+            QueryDesignerAction::OpenSql(sql) => {
+                if let Some(d) = self.query_designer_mut(id) {
+                    let key = d.target.key.clone();
+                    self.open_query(&key, None, sql);
+                }
+            }
+            QueryDesignerAction::SaveSql(sql) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("SQL", &["sql"])
+                    .set_file_name("query.sql")
+                    .save_file()
+                {
+                    if let Err(e) = std::fs::write(&path, sql) {
+                        self.toast(true, format!("Save failed: {e}"));
+                    } else {
+                        self.toast(false, format!("Saved to {}", path.display()));
+                    }
+                }
+            }
+            QueryDesignerAction::ShowInspector => self.inspector.open = true,
         }
     }
 
@@ -924,14 +1401,91 @@ impl RustDbApp {
         self.reload(id, false);
     }
 
-    fn save_connections(&mut self) {
+    pub(crate) fn group_names(&self) -> Vec<String> {
+        let mut groups: Vec<String> = self
+            .connections
+            .iter()
+            .map(|c| c.group.trim())
+            .filter(|g| !g.is_empty())
+            .map(ToString::to_string)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        groups.sort_by_key(|g| g.to_ascii_lowercase());
+        groups
+    }
+
+    pub(crate) fn save_connections(&mut self) {
         if let Err(e) = config::save_connections(&self.connections) {
             self.toast(true, e);
         }
+        let list = self.connections.clone();
+        self.rt.spawn_blocking(move || {
+            for c in &list {
+                crate::catalog::save_connection_meta(c);
+            }
+        });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.connection_dialog(ctx);
+        if let Some(dialog) = &mut self.group_dialog
+            && let Some(confirmed) = dialogs::group_dialog(ctx, dialog)
+        {
+            let dialog = self.group_dialog.take().unwrap();
+            if confirmed {
+                let new_name = dialog.name.trim().to_string();
+                if !new_name.is_empty() {
+                    let meta = crate::settings::ConnectionGroupMeta {
+                        color: dialog.color,
+                        pinned: dialog.pinned,
+                        notes: dialog.notes.trim().to_string(),
+                    };
+                    match dialog.target {
+                        GroupDialogTarget::NewGroup => {
+                            self.settings
+                                .connection_view
+                                .group_meta
+                                .insert(new_name.clone(), meta);
+                            self.settings.save();
+                            let mut form = ConnectionForm::new_connection()
+                                .with_groups(self.group_names());
+                            form.config.group = new_name;
+                            form.config.color = dialog.color;
+                            self.form = Some(form);
+                        }
+                        GroupDialogTarget::AssignConnection(id) => {
+                            self.settings
+                                .connection_view
+                                .group_meta
+                                .insert(new_name.clone(), meta);
+                            self.settings.save();
+                            if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+                                c.group = new_name;
+                                self.save_connections();
+                            }
+                        }
+                        GroupDialogTarget::RenameGroup(old) => {
+                            for c in &mut self.connections {
+                                if c.group.trim() == old {
+                                    c.group = new_name.clone();
+                                }
+                            }
+                            self.settings.connection_view.group_meta.remove(&old);
+                            self.settings
+                                .connection_view
+                                .group_meta
+                                .insert(new_name.clone(), meta);
+                            if self.settings.connection_view.collapsed_groups.remove(&old) {
+                                self.settings.connection_view.collapsed_groups.insert(new_name);
+                            }
+                            self.settings.save();
+                            self.save_connections();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(review) = &self.review {
             match dialogs::review(
                 ctx,
@@ -948,7 +1502,13 @@ impl RustDbApp {
         }
         self.confirm_dialog(ctx);
         if let Some(state) = &mut self.quick_open {
-            match quick_open::show(ctx, state, &self.connections, &self.sessions) {
+            match quick_open::show(
+                ctx,
+                state,
+                &self.connections,
+                &self.sessions,
+                &self.catalog,
+            ) {
                 Some(Pick::Close) => self.quick_open = None,
                 Some(Pick::Open(action)) => {
                     self.quick_open = None;
@@ -1073,6 +1633,8 @@ impl RustDbApp {
             Some(Confirm::DeleteConnection { id, .. }) if yes => {
                 self.disconnect(&id);
                 self.connections.retain(|c| c.id != id);
+                self.catalog.remove_connection(&id);
+                self.rt.spawn_blocking(move || crate::catalog::delete_connection(&id));
                 self.save_connections();
             }
             Some(Confirm::Quit) if yes => {
@@ -1109,6 +1671,127 @@ impl RustDbApp {
                 }
             });
     }
+
+    fn handle_explorer_file_drop(
+        &mut self,
+        ctx: &egui::Context,
+        explorer_rect: egui::Rect,
+        p: Palette,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let over_explorer = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_none_or(|pos| explorer_rect.contains(pos));
+        if !over_explorer {
+            return;
+        }
+
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("explorer-drop-overlay"),
+            ));
+            let box_rect = explorer_rect.shrink(4.0);
+            painter.rect_filled(box_rect, Radius::MD, p.accent.gamma_multiply(0.14));
+            painter.rect_stroke(
+                box_rect,
+                Radius::MD,
+                Stroke::new(2.0, p.accent),
+                StrokeKind::Inside,
+            );
+            let label = painter.layout_no_wrap(
+                "Drop SQLite file to add DB".to_string(),
+                egui::FontId::proportional(TextSize::MD),
+                p.text,
+            );
+            let pill_rect =
+                egui::Rect::from_center_size(box_rect.center(), label.size() + vec2(20.0, 12.0));
+            painter.rect_filled(pill_rect, Radius::MD, p.panel_bg.gamma_multiply(0.95));
+            painter.rect_stroke(
+                pill_rect,
+                Radius::MD,
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+            painter.galley(pill_rect.center() - label.size() * 0.5, label, p.text);
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            self.add_sqlite_from_path(file.path());
+        }
+    }
+
+    fn add_sqlite_from_path(&mut self, path: &Path) {
+        if !is_sqlite_file(path) {
+            let label = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+            self.toast(true, format!("Not a SQLite database: {label}"));
+            return;
+        }
+
+        if let Some(existing) = self
+            .connections
+            .iter()
+            .find(|c| c.kind == DbKind::Sqlite && paths_match(Path::new(&c.file_path), path))
+        {
+            let id = existing.id.clone();
+            let name = existing.name.clone();
+            self.connect(SessionKey {
+                conn_id: id,
+                database: String::new(),
+            });
+            self.toast(false, format!("Connected to {name}"));
+            return;
+        }
+
+        let name = path
+            .file_stem()
+            .map_or_else(|| "SQLite".to_string(), |s| s.to_string_lossy().into_owned());
+        let config = ConnectionConfig::new_sqlite(name.clone(), path.to_string_lossy().into_owned());
+        let id = config.id.clone();
+        self.connections.push(config);
+        self.save_connections();
+        self.connect(SessionKey {
+            conn_id: id,
+            database: String::new(),
+        });
+        self.toast(false, format!("Added SQLite database: {name}"));
+    }
+}
+
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const SQLITE_EXTENSIONS: &[&str] = &["sqlite", "sqlite3", "db", "db3", "s3db", "sl3"];
+
+fn is_sqlite_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() == 0 {
+        return path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| SQLITE_EXTENSIONS.iter().any(|x| ext.eq_ignore_ascii_case(x)));
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == SQLITE_HEADER
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
 /// Filter expression matching exactly `value`.
@@ -1125,4 +1808,62 @@ fn equals_filter(value: &CellValue) -> String {
     };
     debug_assert!(parse_filter(&filter).is_ok());
     filter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustdb_drop_test_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_valid_and_invalid_sqlite_files() {
+        let dir = temp_dir("detect");
+
+        let valid = dir.join("app.sqlite");
+        std::fs::write(&valid, b"SQLite format 3\0rest-of-page").unwrap();
+        assert!(is_sqlite_file(&valid));
+
+        let valid_no_ext = dir.join("custom_name");
+        std::fs::write(&valid_no_ext, b"SQLite format 3\0more").unwrap();
+        assert!(is_sqlite_file(&valid_no_ext));
+
+        let empty_sqlite = dir.join("empty.db");
+        std::fs::write(&empty_sqlite, b"").unwrap();
+        assert!(is_sqlite_file(&empty_sqlite));
+
+        let fake_db = dir.join("not_sqlite.db");
+        std::fs::write(&fake_db, b"just plain text content").unwrap();
+        assert!(!is_sqlite_file(&fake_db));
+
+        let empty_txt = dir.join("empty.txt");
+        std::fs::write(&empty_txt, b"").unwrap();
+        assert!(!is_sqlite_file(&empty_txt));
+
+        assert!(!is_sqlite_file(&dir));
+        assert!(!is_sqlite_file(&dir.join("missing.sqlite")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_equivalent_paths() {
+        let dir = temp_dir("paths");
+        let file = dir.join("data.sqlite");
+        std::fs::write(&file, b"SQLite format 3\0").unwrap();
+        let dot_path = dir.join(".").join("data.sqlite");
+        assert!(paths_match(&file, &dot_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

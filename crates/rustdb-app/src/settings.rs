@@ -4,8 +4,121 @@ use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode, apply_palettes};
 use crate::vscode_theme::{load_theme_by_id, themes_dir};
 use crate::widgets::Pointer as _;
 use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, RichText, Stroke, vec2};
+use rustdb_core::model::DbKind;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionGroupBy {
+    #[default]
+    Group,
+    Engine,
+    Status,
+    Color,
+    Tag,
+    None,
+}
+
+impl ConnectionGroupBy {
+    pub const ALL: [ConnectionGroupBy; 6] = [
+        ConnectionGroupBy::Group,
+        ConnectionGroupBy::Engine,
+        ConnectionGroupBy::Status,
+        ConnectionGroupBy::Color,
+        ConnectionGroupBy::Tag,
+        ConnectionGroupBy::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionGroupBy::Group => "Group (folders)",
+            ConnectionGroupBy::Engine => "Engine",
+            ConnectionGroupBy::Status => "Status",
+            ConnectionGroupBy::Color => "Colour",
+            ConnectionGroupBy::Tag => "Tag",
+            ConnectionGroupBy::None => "None (flat)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionSortBy {
+    #[default]
+    Manual,
+    Name,
+    LastConnected,
+    MostUsed,
+    Engine,
+    Status,
+    Color,
+    Host,
+    Group,
+}
+
+impl ConnectionSortBy {
+    pub const ALL: [ConnectionSortBy; 9] = [
+        ConnectionSortBy::Manual,
+        ConnectionSortBy::Name,
+        ConnectionSortBy::LastConnected,
+        ConnectionSortBy::MostUsed,
+        ConnectionSortBy::Engine,
+        ConnectionSortBy::Status,
+        ConnectionSortBy::Color,
+        ConnectionSortBy::Host,
+        ConnectionSortBy::Group,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionSortBy::Manual => "Manual order",
+            ConnectionSortBy::Name => "Name",
+            ConnectionSortBy::LastConnected => "Last connected",
+            ConnectionSortBy::MostUsed => "Most used",
+            ConnectionSortBy::Engine => "Engine",
+            ConnectionSortBy::Status => "Status",
+            ConnectionSortBy::Color => "Colour",
+            ConnectionSortBy::Host => "Host / Path",
+            ConnectionSortBy::Group => "Group",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionGroupMeta {
+    pub color: u8,
+    pub pinned: bool,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionViewSettings {
+    pub group_by: ConnectionGroupBy,
+    pub sort_by: ConnectionSortBy,
+    pub sort_desc: bool,
+    pub pin_favorites: bool,
+    pub connected_only: bool,
+    pub engine_filter: Option<DbKind>,
+    pub collapsed_groups: HashSet<String>,
+    pub group_meta: HashMap<String, ConnectionGroupMeta>,
+}
+
+impl Default for ConnectionViewSettings {
+    fn default() -> Self {
+        Self {
+            group_by: ConnectionGroupBy::Group,
+            sort_by: ConnectionSortBy::Manual,
+            sort_desc: false,
+            pin_favorites: true,
+            connected_only: false,
+            engine_filter: None,
+            collapsed_groups: HashSet::new(),
+            group_meta: HashMap::new(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +127,9 @@ pub struct AppSettings {
     pub light_theme_id: String,
     pub dark_theme_id: String,
     pub ui_scale: f32,
+    pub show_only_tabs_from_selected_db: bool,
+    pub show_server_name_in_tab_group: bool,
+    pub connection_view: ConnectionViewSettings,
 }
 
 impl Default for AppSettings {
@@ -23,6 +139,9 @@ impl Default for AppSettings {
             light_theme_id: "builtin:light".to_string(),
             dark_theme_id: "builtin:dark".to_string(),
             ui_scale: 1.0,
+            show_only_tabs_from_selected_db: false,
+            show_server_name_in_tab_group: false,
+            connection_view: ConnectionViewSettings::default(),
         }
     }
 }
@@ -70,7 +189,18 @@ impl AppSettings {
     }
 
     pub fn set_ui_scale(&mut self, scale: f32) {
-        self.ui_scale = scale.clamp(0.80, 1.50);
+        let clamped = (scale.clamp(0.80, 1.50) * 200.0).round() / 200.0;
+        self.ui_scale = clamped;
+        self.save();
+    }
+
+    pub fn set_show_only_tabs_from_selected_db(&mut self, value: bool) {
+        self.show_only_tabs_from_selected_db = value;
+        self.save();
+    }
+
+    pub fn set_show_server_name_in_tab_group(&mut self, value: bool) {
+        self.show_server_name_in_tab_group = value;
         self.save();
     }
 }
@@ -131,7 +261,7 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(520.0, 320.0))
+        .fixed_size(vec2(520.0, 400.0))
         .show(ctx, |ui| {
             section_card(ui, &p, "APPEARANCE", |ui| {
                 ui.horizontal(|ui| {
@@ -187,6 +317,40 @@ pub fn render_settings_modal(
                         }
                     });
                 });
+            });
+
+            ui.add_space(Space::MD);
+            section_card(ui, &p, "TABS & DATABASE", |ui| {
+                let mut only_selected = settings.show_only_tabs_from_selected_db;
+                if ui
+                    .checkbox(
+                        &mut only_selected,
+                        "Show only tabs from selected database",
+                    )
+                    .pointer()
+                    .on_hover_text(
+                        "When enabled, switching databases hides tabs from other databases instead of grouping all tabs by database.",
+                    )
+                    .changed()
+                {
+                    settings.set_show_only_tabs_from_selected_db(only_selected);
+                }
+
+                ui.add_space(Space::XS);
+                let mut show_server = settings.show_server_name_in_tab_group;
+                if ui
+                    .add_enabled(
+                        !settings.show_only_tabs_from_selected_db,
+                        egui::Checkbox::new(
+                            &mut show_server,
+                            "Show server name alongside database name in title of the tab group",
+                        ),
+                    )
+                    .pointer()
+                    .changed()
+                {
+                    settings.set_show_server_name_in_tab_group(show_server);
+                }
             });
 
             ui.add_space(Space::MD);

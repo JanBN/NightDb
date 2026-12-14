@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod catalog;
 mod config;
 mod dialogs;
 mod editor;
@@ -10,6 +11,7 @@ mod inspector;
 mod markdown;
 mod open_vsx;
 mod quick_open;
+mod query_designer_view;
 mod query_view;
 mod settings;
 mod shell;
@@ -35,13 +37,14 @@ use rustdb_core::changes::RowChange;
 use rustdb_core::model::{ConnectionConfig, DbKind};
 use rustdb_drivers::sample::ensure_sample_sqlite;
 
+use crate::catalog::CatalogCache;
 use crate::config::History;
-use crate::dialogs::ConnectionForm;
+use crate::dialogs::{ConnectionForm, GroupDialog};
 use crate::inspector::Inspector;
 use crate::quick_open::QuickOpen;
 use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
 use crate::sidebar::SidebarState;
-use crate::state::{AppEvent, Session, SessionKey, SqlLogEntry, WorkspaceTab};
+use crate::state::{AppEvent, PendingAction, Session, SessionKey, SqlLogEntry, WorkspaceTab};
 use crate::tabs::TabManager;
 use crate::theme_store::ThemeBrowserState;
 
@@ -70,6 +73,8 @@ pub struct RustDbApp {
     pub rx: Receiver<AppEvent>,
     pub connections: Vec<ConnectionConfig>,
     pub sessions: HashMap<SessionKey, Session>,
+    pub catalog: CatalogCache,
+    pub pending_opens: Vec<(SessionKey, PendingAction)>,
     pub tabs: Vec<WorkspaceTab>,
     pub active_tab: Option<u64>,
     pub next_tab_id: u64,
@@ -88,6 +93,7 @@ pub struct RustDbApp {
     pub settings_modal: SettingsModal,
     pub theme_browser: ThemeBrowserState,
     pub form: Option<ConnectionForm>,
+    pub group_dialog: Option<GroupDialog>,
     pub review: Option<Review>,
     pub confirm: Option<Confirm>,
     pub quick_open: Option<QuickOpen>,
@@ -127,6 +133,12 @@ impl RustDbApp {
             list
         });
 
+        let catalog = catalog::load_catalog();
+        for c in &connections {
+            let cfg = c.clone();
+            rt.spawn_blocking(move || catalog::save_connection_meta(&cfg));
+        }
+
         let mut app = Self {
             ctx: ctx.clone(),
             rt,
@@ -134,6 +146,8 @@ impl RustDbApp {
             rx,
             connections,
             sessions: HashMap::new(),
+            catalog,
+            pending_opens: Vec::new(),
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 0,
@@ -151,6 +165,7 @@ impl RustDbApp {
             settings_modal: SettingsModal::default(),
             theme_browser: ThemeBrowserState::new(),
             form: None,
+            group_dialog: None,
             review: None,
             confirm: None,
             quick_open: None,

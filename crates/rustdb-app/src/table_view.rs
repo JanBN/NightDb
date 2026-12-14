@@ -6,7 +6,7 @@ use rustdb_core::model::{CellValue, ColumnInfo, TableInfo};
 use crate::editor::code_view;
 use crate::fonts::semibold;
 use crate::grid::{Grid, GridEvent, GridModel, GridOptions, GridState, group, parse_input};
-use crate::state::{DetailLink, Loading, MAX_DETAIL_KEYS, TableTab, TableView};
+use crate::state::{ChangeDelta, DetailLink, Loading, MAX_DETAIL_KEYS, TableTab, TableView};
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon};
 
@@ -174,6 +174,7 @@ fn pane(
         .show(ui, |ui| match tab.view {
             TableView::Data => data(ui, tab, detail, actions),
             TableView::Form => form(ui, tab, actions, detail),
+            TableView::Json => json_view(ui, tab),
             TableView::Structure => structure(ui, tab),
             TableView::Ddl => ddl(ui, tab, actions),
         });
@@ -188,6 +189,7 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
         let views = [
             (TableView::Data, "Data"),
             (TableView::Form, "Form"),
+            (TableView::Json, "JSON"),
             (TableView::Structure, "Structure"),
             (TableView::Ddl, "SQL"),
         ];
@@ -232,6 +234,32 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
                 }
                 if widgets::icon_text_button(ui, Icon::Discard, "Revert", false, None).clicked() {
                     tab.discard_changes();
+                }
+            });
+        }
+        if tab.can_undo() || tab.can_redo() {
+            ui.add_enabled_ui(!tab.committing && tab.can_undo(), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Undo").size(TextSize::SM))
+                            .min_size(vec2(0.0, 24.0)),
+                    )
+                    .on_hover_text("Undo (Ctrl+Z)")
+                    .clicked()
+                {
+                    tab.undo();
+                }
+            });
+            ui.add_enabled_ui(!tab.committing && tab.can_redo(), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Redo").size(TextSize::SM))
+                            .min_size(vec2(0.0, 24.0)),
+                    )
+                    .on_hover_text("Redo (Ctrl+Y / Ctrl+Shift+Z)")
+                    .clicked()
+                {
+                    tab.redo();
                 }
             });
         }
@@ -377,6 +405,14 @@ pub(crate) fn apply_filters(tab: &mut TableTab, detail: bool, actions: &mut Vec<
     }
 }
 
+fn record_deltas(tab: &mut TableTab, mut deltas: Vec<ChangeDelta>) {
+    match deltas.len() {
+        0 => {}
+        1 => tab.record_undo(deltas.pop().expect("len == 1")),
+        _ => tab.record_undo(ChangeDelta::Batch(deltas)),
+    }
+}
+
 pub fn add_row(tab: &mut TableTab, template: Option<usize>) {
     let row: Vec<Option<CellValue>> = tab
         .columns
@@ -389,7 +425,11 @@ pub fn add_row(tab: &mut TableTab, template: Option<usize>) {
                 .map(|r| tab.value(r, col).clone())
         })
         .collect();
-    tab.inserted.insert(0, row);
+    tab.inserted.insert(0, row.clone());
+    tab.record_undo(ChangeDelta::InsertRow {
+        row: 0,
+        values: row,
+    });
     tab.view = TableView::Data;
     tab.grid.reset_view();
     tab.grid.select(0, 0);
@@ -398,20 +438,35 @@ pub fn add_row(tab: &mut TableTab, template: Option<usize>) {
 /// Stage deletion of display rows; new rows are simply dropped.
 pub fn delete_rows(tab: &mut TableTab, mut rows: Vec<usize>) {
     rows.sort_unstable();
+    rows.dedup();
     let new = tab.inserted.len();
     let existing: Vec<usize> = rows.iter().filter(|&&r| r >= new).map(|&r| r - new).collect();
+    let mut deltas = Vec::new();
     // Deleting an already marked selection unmarks it.
     if !existing.is_empty() && existing.iter().all(|r| tab.deleted.contains(r)) {
         for r in &existing {
-            tab.deleted.remove(r);
+            if tab.deleted.remove(r) {
+                deltas.push(ChangeDelta::ToggleDeleted {
+                    row: *r,
+                    was_deleted: true,
+                });
+            }
         }
     } else {
-        tab.deleted
-            .extend(existing.into_iter().filter(|&r| r < tab.rows.len()));
+        for r in existing {
+            if r < tab.rows.len() && tab.deleted.insert(r) {
+                deltas.push(ChangeDelta::ToggleDeleted {
+                    row: r,
+                    was_deleted: false,
+                });
+            }
+        }
     }
     for r in rows.into_iter().rev().filter(|&r| r < new) {
-        tab.inserted.remove(r);
+        let values = tab.inserted.remove(r);
+        deltas.push(ChangeDelta::DeleteInserted { row: r, values });
     }
+    record_deltas(tab, deltas);
 }
 
 pub fn delete_selected(tab: &mut TableTab) {
@@ -451,6 +506,8 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
             fk_columns: &fks,
             kind: Some(kind),
             table_name: &name,
+            can_undo: tab.can_undo(),
+            can_redo: tab.can_redo(),
         },
     }
     .show(ui);
@@ -490,25 +547,100 @@ fn data(ui: &mut Ui, tab: &mut TableTab, detail: bool, actions: &mut Vec<TableAc
             GridEvent::FilterSubmit => apply_filters(tab, detail, actions),
             GridEvent::Edit { row, col, value } => {
                 if editable {
-                    tab.set_value(row, col, value);
+                    if let Some(delta) = tab.set_value_recorded(row, col, value) {
+                        tab.record_undo(delta);
+                    }
                 }
             }
             GridEvent::DeleteRows { rows } => delete_rows(tab, rows),
             GridEvent::DuplicateRow { row } => add_row(tab, Some(row)),
             GridEvent::RevertCells { cells } => {
                 let new = tab.inserted.len();
+                let mut deltas = Vec::new();
                 for (row, col) in cells {
                     if let Some(r) = row.checked_sub(new) {
-                        tab.edits.remove(&(r, col));
-                        tab.deleted.remove(&r);
+                        if let Some(prev) = tab.edits.remove(&(r, col)) {
+                            deltas.push(ChangeDelta::EditExisting {
+                                row: r,
+                                col,
+                                prev: Some(prev),
+                                next: None,
+                            });
+                        }
+                        if tab.deleted.remove(&r) {
+                            deltas.push(ChangeDelta::ToggleDeleted {
+                                row: r,
+                                was_deleted: true,
+                            });
+                        }
                     }
                 }
+                record_deltas(tab, deltas);
             }
             GridEvent::FollowReference { row, col } => follow(tab, row, col, actions),
             GridEvent::OpenInspector => actions.push(TableAction::ShowInspector),
             GridEvent::SelectionChanged => {
                 if tab.detail.is_some() {
                     actions.push(TableAction::SyncDetail);
+                }
+            }
+            GridEvent::InsertRow => {
+                if editable {
+                    add_row(tab, None);
+                }
+            }
+            GridEvent::InsertRowsWithValues { rows } => {
+                if editable {
+                    let mut deltas = Vec::new();
+                    for pairs in rows {
+                        let mut values = vec![None; tab.columns.len()];
+                        for (col, val) in pairs {
+                            if let Some(slot) = values.get_mut(col) {
+                                *slot = Some(val);
+                            }
+                        }
+                        let row_idx = tab.inserted.len();
+                        tab.inserted.push(values.clone());
+                        deltas.push(ChangeDelta::InsertRow {
+                            row: row_idx,
+                            values,
+                        });
+                    }
+                    record_deltas(tab, deltas);
+                }
+            }
+            GridEvent::Undo => {
+                if editable {
+                    tab.undo();
+                }
+            }
+            GridEvent::Redo => {
+                if editable {
+                    tab.redo();
+                }
+            }
+            GridEvent::Autofill {
+                source: (sr0, sc0, sr1, sc1),
+                target: (tr0, tc0, tr1, tc1),
+            } => {
+                if editable {
+                    let src_h = sr1 - sr0 + 1;
+                    let src_w = sc1 - sc0 + 1;
+                    let mut deltas = Vec::new();
+                    for r in tr0..=tr1 {
+                        for c in tc0..=tc1 {
+                            if (sr0..=sr1).contains(&r) && (sc0..=sc1).contains(&c) {
+                                continue;
+                            }
+                            let src_r = sr0 + (r - tr0) % src_h;
+                            let src_c = sc0 + (c - tc0) % src_w;
+                            let val = tab.value(src_r, src_c).clone();
+                            if let Some(delta) = tab.set_value_recorded(r, c, val) {
+                                deltas.push(delta);
+                            }
+                        }
+                    }
+                    record_deltas(tab, deltas);
                 }
             }
         }
@@ -654,8 +786,68 @@ fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>, detail:
                 });
         });
     if let Some((col, value)) = edit {
-        tab.set_value(row, col, value);
+        if let Some(delta) = tab.set_value_recorded(row, col, value) {
+            tab.record_undo(delta);
+        }
     }
+}
+
+fn json_view(ui: &mut Ui, tab: &mut TableTab) {
+    let p = Palette::of(ui);
+    let row_count = tab.row_count();
+    if row_count == 0 {
+        ui.centered_and_justified(|ui| {
+            ui.label(RichText::new("No rows").color(p.text_dim));
+        });
+        return;
+    }
+    let cols: Vec<usize> = (0..tab.columns.len()).collect();
+    let materialized: Vec<Vec<CellValue>> = (0..row_count)
+        .map(|r| cols.iter().map(|&c| tab.value(r, c).clone()).collect())
+        .collect();
+    let json = export(
+        ExportFormat::Json,
+        tab.target.kind,
+        &tab.table.name,
+        &tab.columns,
+        &cols,
+        materialized.iter().map(Vec::as_slice),
+    );
+    Frame::new()
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if widgets::icon_text_button(ui, Icon::Copy, "Copy JSON", false, None).clicked() {
+                    ui.ctx().copy_text(json.clone());
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} row{}",
+                        group(row_count as u64),
+                        if row_count == 1 { "" } else { "s" }
+                    ))
+                    .size(TextSize::SM)
+                    .color(p.text_dim),
+                );
+            });
+        });
+    widgets::hline(ui);
+    Frame::new()
+        .inner_margin(Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&json)
+                                .font(egui::FontId::monospace(TextSize::SM))
+                                .color(p.text),
+                        )
+                        .selectable(true),
+                    );
+                });
+        });
 }
 
 /// In-memory table shown with the same grid as data.

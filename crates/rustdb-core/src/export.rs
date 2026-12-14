@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::changes::sql_literal;
-use crate::driver::quote_ident;
+use crate::driver::{quote_ident, quote_table};
 use crate::model::{CellValue, ColumnInfo, DbKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,16 +9,22 @@ pub enum ExportFormat {
     Csv,
     Tsv,
     Json,
+    JsonLines,
+    Yaml,
     SqlInsert,
+    SqlUpdate,
     Markdown,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 5] = [
+    pub const ALL: [ExportFormat; 8] = [
         ExportFormat::Csv,
         ExportFormat::Tsv,
         ExportFormat::Json,
+        ExportFormat::JsonLines,
+        ExportFormat::Yaml,
         ExportFormat::SqlInsert,
+        ExportFormat::SqlUpdate,
         ExportFormat::Markdown,
     ];
 
@@ -27,7 +33,10 @@ impl ExportFormat {
             ExportFormat::Csv => "CSV",
             ExportFormat::Tsv => "Tab separated (Excel)",
             ExportFormat::Json => "JSON",
+            ExportFormat::JsonLines => "JSON Lines",
+            ExportFormat::Yaml => "YAML",
             ExportFormat::SqlInsert => "SQL INSERT",
+            ExportFormat::SqlUpdate => "SQL UPDATE",
             ExportFormat::Markdown => "Markdown table",
         }
     }
@@ -37,7 +46,10 @@ impl ExportFormat {
             ExportFormat::Csv => "csv",
             ExportFormat::Tsv => "tsv",
             ExportFormat::Json => "json",
+            ExportFormat::JsonLines => "jsonl",
+            ExportFormat::Yaml => "yaml",
             ExportFormat::SqlInsert => "sql",
+            ExportFormat::SqlUpdate => "sql",
             ExportFormat::Markdown => "md",
         }
     }
@@ -99,15 +111,30 @@ pub fn export<'a>(
         ExportFormat::Json => {
             let objects: Vec<serde_json::Value> = rows
                 .into_iter()
-                .map(|row| {
-                    let mut map = serde_json::Map::new();
-                    for (name, cell) in names.iter().zip(cells(row)) {
-                        map.insert((*name).to_string(), json_value(cell));
-                    }
-                    serde_json::Value::Object(map)
-                })
+                .map(|row| row_json_object(&names, &cells(row)))
                 .collect();
             out = serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_string());
+        }
+        ExportFormat::JsonLines => {
+            for row in rows {
+                let obj = row_json_object(&names, &cells(row));
+                let line = serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string());
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        ExportFormat::Yaml => {
+            for row in rows {
+                let row_cells = cells(row);
+                if names.is_empty() {
+                    out.push_str("- {}\n");
+                    continue;
+                }
+                for (idx, (name, cell)) in names.iter().zip(row_cells).enumerate() {
+                    let prefix = if idx == 0 { "- " } else { "  " };
+                    let _ = writeln!(out, "{prefix}{}: {}", yaml_key(name), yaml_scalar(cell));
+                }
+            }
         }
         ExportFormat::SqlInsert => {
             let cols = names
@@ -115,7 +142,7 @@ pub fn export<'a>(
                 .map(|n| quote_ident(kind, n))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let table = quote_ident(kind, table);
+            let table = quote_table(kind, None, table);
             for row in rows {
                 let vals = cells(row)
                     .into_iter()
@@ -124,6 +151,14 @@ pub fn export<'a>(
                     .join(", ");
                 let _ = writeln!(out, "INSERT INTO {table} ({cols}) VALUES ({vals});");
             }
+        }
+        ExportFormat::SqlUpdate => {
+            let pk_cols: Vec<usize> = col_indices
+                .iter()
+                .copied()
+                .filter(|&i| columns.get(i).is_some_and(|c| c.is_primary_key))
+                .collect();
+            return export_updates(kind, table, columns, col_indices, &pk_cols, rows);
         }
         ExportFormat::Markdown => {
             let md = |s: &str| s.replace('|', "\\|").replace(['\n', '\r'], " ");
@@ -144,6 +179,194 @@ pub fn export<'a>(
         }
     }
     out
+}
+
+/// Render `UPDATE <table> SET ... WHERE ...;` statements for the given rows.
+///
+/// `key_cols` specifies the column indices (into `columns`) to use in the `WHERE` clause.
+/// When `key_cols` is empty, falls back to column 0 (if present in `col_indices`) or the first
+/// exported column, and if that cell is `NULL`, falls back to all non-null columns in the row.
+pub fn export_updates<'a>(
+    kind: DbKind,
+    table: &str,
+    columns: &[ColumnInfo],
+    col_indices: &[usize],
+    key_cols: &[usize],
+    rows: impl IntoIterator<Item = &'a [CellValue]>,
+) -> String {
+    let valid_cols: Vec<usize> = col_indices
+        .iter()
+        .copied()
+        .filter(|&i| columns.get(i).is_some())
+        .collect();
+    if valid_cols.is_empty() {
+        return String::new();
+    }
+
+    let null = CellValue::Null;
+    let target = quote_table(kind, None, table);
+    let mut out = String::new();
+
+    for row in rows {
+        let row_keys: Vec<usize> = if !key_cols.is_empty() {
+            key_cols
+                .iter()
+                .copied()
+                .filter(|&i| columns.get(i).is_some())
+                .collect()
+        } else {
+            let preferred = if valid_cols.contains(&0) {
+                Some(0)
+            } else {
+                valid_cols.first().copied()
+            };
+            match preferred {
+                Some(k) if !row.get(k).unwrap_or(&null).is_null() => vec![k],
+                _ => {
+                    let non_null: Vec<usize> = valid_cols
+                        .iter()
+                        .copied()
+                        .filter(|&i| !row.get(i).unwrap_or(&null).is_null())
+                        .collect();
+                    if !non_null.is_empty() {
+                        non_null
+                    } else {
+                        preferred.into_iter().collect()
+                    }
+                }
+            }
+        };
+
+        if row_keys.is_empty() {
+            continue;
+        }
+
+        let set_cols: Vec<usize> = {
+            let non_key: Vec<usize> = valid_cols
+                .iter()
+                .copied()
+                .filter(|i| !row_keys.contains(i))
+                .collect();
+            if non_key.is_empty() {
+                valid_cols.clone()
+            } else {
+                non_key
+            }
+        };
+
+        let assignments = set_cols
+            .iter()
+            .map(|&i| {
+                let name = quote_ident(kind, &columns[i].name);
+                let val = sql_literal(kind, row.get(i).unwrap_or(&null));
+                format!("{name} = {val}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let condition = row_keys
+            .iter()
+            .map(|&i| {
+                let name = quote_ident(kind, &columns[i].name);
+                let val = row.get(i).unwrap_or(&null);
+                if val.is_null() {
+                    format!("{name} IS NULL")
+                } else {
+                    format!("{name} = {}", sql_literal(kind, val))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+
+        let _ = writeln!(out, "UPDATE {target} SET {assignments} WHERE {condition};");
+    }
+
+    out
+}
+
+fn row_json_object(names: &[&str], cells: &[&CellValue]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (name, cell) in names.iter().zip(cells.iter()) {
+        map.insert((*name).to_string(), json_value(cell));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn yaml_key(name: &str) -> String {
+    if is_plain_yaml_safe(name) {
+        name.to_string()
+    } else {
+        serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
+    }
+}
+
+fn yaml_scalar(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null => "null".to_string(),
+        CellValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        CellValue::Int(i) => i.to_string(),
+        CellValue::Float(f) => {
+            if f.is_nan() {
+                ".nan".to_string()
+            } else if f.is_infinite() {
+                if *f > 0.0 { ".inf" } else { "-.inf" }.to_string()
+            } else {
+                f.to_string()
+            }
+        }
+        CellValue::Text(s) => {
+            if is_plain_yaml_safe(s) {
+                s.clone()
+            } else {
+                serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+            }
+        }
+        CellValue::Bytes(b) => format!("\"<{} bytes>\"", b.len()),
+    }
+}
+
+fn is_plain_yaml_safe(s: &str) -> bool {
+    if s.is_empty() || s.trim() != s {
+        return false;
+    }
+    let first = s.chars().next().unwrap_or_default();
+    if matches!(
+        first,
+        '-' | '?'
+            | ':'
+            | ','
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '#'
+            | '&'
+            | '*'
+            | '!'
+            | '|'
+            | '>'
+            | '\''
+            | '"'
+            | '%'
+            | '@'
+            | '`'
+    ) {
+        return false;
+    }
+    if s.contains(": ") || s.contains(" #") || s.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | ".nan" | ".inf" | "-.inf"
+    ) {
+        return false;
+    }
+    if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
+        return false;
+    }
+    true
 }
 
 fn json_value(cell: &CellValue) -> serde_json::Value {
@@ -184,5 +407,165 @@ mod tests {
             [row.as_slice()],
         );
         assert_eq!(sql, "INSERT INTO [t] ([a b], [f]) VALUES (N'x', 0);\n");
+    }
+
+    #[test]
+    fn export_format_metadata_includes_new_formats() {
+        assert_eq!(ExportFormat::ALL.len(), 8);
+        assert_eq!(ExportFormat::SqlUpdate.label(), "SQL UPDATE");
+        assert_eq!(ExportFormat::SqlUpdate.extension(), "sql");
+        assert_eq!(ExportFormat::JsonLines.label(), "JSON Lines");
+        assert_eq!(ExportFormat::JsonLines.extension(), "jsonl");
+        assert_eq!(ExportFormat::Yaml.label(), "YAML");
+        assert_eq!(ExportFormat::Yaml.extension(), "yaml");
+    }
+
+    #[test]
+    fn sql_update_uses_primary_key_and_dialects() {
+        let mut id_col = ColumnInfo::named("id", "INTEGER");
+        id_col.is_primary_key = true;
+        let columns = [
+            id_col,
+            ColumnInfo::named("name", "TEXT"),
+            ColumnInfo::named("active", "BOOLEAN"),
+        ];
+        let row1 = vec![
+            CellValue::Int(1),
+            CellValue::Text("O'Brien".into()),
+            CellValue::Bool(true),
+        ];
+        let row2 = vec![
+            CellValue::Int(2),
+            CellValue::Null,
+            CellValue::Bool(false),
+        ];
+
+        let sql = export(
+            ExportFormat::SqlUpdate,
+            DbKind::Sqlite,
+            "users",
+            &columns,
+            &[0, 1, 2],
+            [row1.as_slice(), row2.as_slice()],
+        );
+        assert_eq!(
+            sql,
+            "UPDATE \"users\" SET \"name\" = 'O''Brien', \"active\" = 1 WHERE \"id\" = 1;\n\
+             UPDATE \"users\" SET \"name\" = NULL, \"active\" = 0 WHERE \"id\" = 2;\n"
+        );
+    }
+
+    #[test]
+    fn export_updates_falls_back_when_key_cols_empty() {
+        let columns = [
+            ColumnInfo::named("id", "INT"),
+            ColumnInfo::named("name", "TEXT"),
+            ColumnInfo::named("note", "TEXT"),
+        ];
+        // Column 0 is present and non-null -> uses column 0.
+        let row1 = vec![
+            CellValue::Int(10),
+            CellValue::Text("Alice".into()),
+            CellValue::Null,
+        ];
+        // Column 0 is NULL -> falls back to all non-null columns (`name`).
+        let row2 = vec![
+            CellValue::Null,
+            CellValue::Text("Bob".into()),
+            CellValue::Null,
+        ];
+
+        let sql = export_updates(
+            DbKind::Mysql,
+            "people",
+            &columns,
+            &[0, 1, 2],
+            &[],
+            [row1.as_slice(), row2.as_slice()],
+        );
+        assert_eq!(
+            sql,
+            "UPDATE `people` SET `name` = 'Alice', `note` = NULL WHERE `id` = 10;\n\
+             UPDATE `people` SET `id` = NULL, `note` = NULL WHERE `name` = 'Bob';\n"
+        );
+
+        // Explicit composite key_cols
+        let composite = export_updates(
+            DbKind::Postgres,
+            "people",
+            &columns,
+            &[0, 1, 2],
+            &[0, 1],
+            [row1.as_slice()],
+        );
+        assert_eq!(
+            composite,
+            "UPDATE \"people\" SET \"note\" = NULL WHERE \"id\" = 10 AND \"name\" = 'Alice';\n"
+        );
+    }
+
+    #[test]
+    fn json_lines_outputs_one_compact_object_per_line() {
+        let columns = [
+            ColumnInfo::named("id", "INT"),
+            ColumnInfo::named("name", "TEXT"),
+            ColumnInfo::named("ok", "BOOL"),
+        ];
+        let row1 = vec![CellValue::Int(1), CellValue::Text("Alice".into()), CellValue::Bool(true)];
+        let row2 = vec![CellValue::Int(2), CellValue::Null, CellValue::Bool(false)];
+
+        let out = export(
+            ExportFormat::JsonLines,
+            DbKind::Sqlite,
+            "users",
+            &columns,
+            &[0, 1, 2],
+            [row1.as_slice(), row2.as_slice()],
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let v1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v1, serde_json::json!({"id": 1, "name": "Alice", "ok": true}));
+        assert_eq!(v2, serde_json::json!({"id": 2, "name": null, "ok": false}));
+    }
+
+    #[test]
+    fn yaml_outputs_list_of_row_objects_with_safe_quoting() {
+        let columns = [
+            ColumnInfo::named("id", "INT"),
+            ColumnInfo::named("name", "TEXT"),
+            ColumnInfo::named("tag", "TEXT"),
+            ColumnInfo::named("empty", "TEXT"),
+            ColumnInfo::named("flag", "BOOL"),
+        ];
+        let row1 = vec![
+            CellValue::Int(1),
+            CellValue::Text("Alice".into()),
+            CellValue::Text("true".into()),
+            CellValue::Null,
+            CellValue::Bool(false),
+        ];
+        let row2 = vec![
+            CellValue::Int(2),
+            CellValue::Text("a: b".into()),
+            CellValue::Text("123".into()),
+            CellValue::Text("".into()),
+            CellValue::Bool(true),
+        ];
+
+        let out = export(
+            ExportFormat::Yaml,
+            DbKind::Sqlite,
+            "users",
+            &columns,
+            &[0, 1, 2, 3, 4],
+            [row1.as_slice(), row2.as_slice()],
+        );
+        assert_eq!(
+            out,
+            "- id: 1\n  name: Alice\n  tag: \"true\"\n  empty: null\n  flag: false\n\
+             - id: 2\n  name: \"a: b\"\n  tag: \"123\"\n  empty: \"\"\n  flag: true\n"
+        );
     }
 }

@@ -10,6 +10,10 @@ use crate::widgets::{self, Icon};
 pub struct ConnectionForm {
     pub config: ConnectionConfig,
     port: String,
+    tags_input: String,
+    uri_input: String,
+    show_uri_import: bool,
+    pub existing_groups: Vec<String>,
     is_new: bool,
     pub testing: bool,
     pub test_result: Option<Result<String, String>>,
@@ -24,6 +28,10 @@ impl ConnectionForm {
                 ..Default::default()
             },
             port: String::new(),
+            tags_input: String::new(),
+            uri_input: String::new(),
+            show_uri_import: false,
+            existing_groups: Vec::new(),
             is_new: true,
             testing: false,
             test_result: None,
@@ -37,6 +45,10 @@ impl ConnectionForm {
             } else {
                 config.port.to_string()
             },
+            tags_input: config.tags_csv(),
+            uri_input: String::new(),
+            show_uri_import: false,
+            existing_groups: Vec::new(),
             config,
             is_new: false,
             testing: false,
@@ -44,9 +56,17 @@ impl ConnectionForm {
         }
     }
 
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.existing_groups = groups;
+        self
+    }
+
     /// The configuration with derived fields filled in, or what is missing.
     fn finished(&self) -> Result<ConnectionConfig, String> {
         let mut c = self.config.clone();
+        c.group = c.group.trim().to_string();
+        c.notes = c.notes.trim().to_string();
+        c.set_tags_csv(&self.tags_input);
         if c.kind == DbKind::Sqlite {
             if c.file_path.trim().is_empty() {
                 return Err("Choose a database file".into());
@@ -104,15 +124,58 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
     let mut result = FormResult::Open;
     let modal = egui::Modal::new(egui::Id::unique("connection-form")).show(ctx, |ui| {
         let p = Palette::of(ui);
-        ui.set_width(440.0);
-        ui.label(
-            RichText::new(if form.is_new {
-                "New connection"
-            } else {
-                "Edit connection"
-            })
-            .font(semibold(TextSize::LG)),
-        );
+        ui.set_width(470.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if form.is_new {
+                    "New connection"
+                } else {
+                    "Edit connection"
+                })
+                .font(semibold(TextSize::LG)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(if form.show_uri_import {
+                        "Hide URI"
+                    } else {
+                        "Paste URI…"
+                    })
+                    .clicked()
+                {
+                    form.show_uri_import = !form.show_uri_import;
+                }
+            });
+        });
+        if form.show_uri_import {
+            ui.add_space(Space::XS);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.uri_input)
+                        .hint_text("postgres://user:pass@host:5432/db?sslmode=require")
+                        .desired_width(370.0),
+                );
+                if ui.button("Parse").clicked() {
+                    match ConnectionConfig::from_uri(&form.uri_input) {
+                        Ok(mut parsed) => {
+                            parsed.id = form.config.id.clone();
+                            parsed.group = form.config.group.clone();
+                            parsed.color = form.config.color;
+                            parsed.pinned = form.config.pinned;
+                            form.port = if parsed.port == 0 {
+                                String::new()
+                            } else {
+                                parsed.port.to_string()
+                            };
+                            form.config = parsed;
+                            form.show_uri_import = false;
+                            form.test_result = Some(Ok("URI parsed".into()));
+                        }
+                        Err(e) => form.test_result = Some(Err(e)),
+                    }
+                }
+            });
+        }
         ui.add_space(Space::SM);
         let engines = [
             (DbKind::Sqlite, "SQLite"),
@@ -179,8 +242,42 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                     ui.end_row();
                 }
                 ui.label(RichText::new("Safety").color(p.text_dim));
-                ui.checkbox(&mut c.read_only, "Read-only (no editing in grids)");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.read_only, "Read-only");
+                    ui.add_space(Space::SM);
+                    ui.checkbox(&mut c.pinned, "Pin to top");
+                });
                 ui.end_row();
+                ui.label(RichText::new("Group").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut c.group)
+                            .hint_text("e.g. Production, Local (optional)")
+                            .desired_width(if form.existing_groups.is_empty() {
+                                300.0
+                            } else {
+                                210.0
+                            }),
+                    );
+                    if !form.existing_groups.is_empty() {
+                        egui::ComboBox::from_id_salt("conn-group-picker")
+                            .selected_text("Pick…")
+                            .width(82.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(c.group.is_empty(), "(None)").clicked() {
+                                    c.group.clear();
+                                }
+                                for g in &form.existing_groups {
+                                    if ui.selectable_label(c.group == *g, g).clicked() {
+                                        c.group = g.clone();
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.end_row();
+                field(ui, "Tags", &mut form.tags_input, "prod, analytics (comma-separated)", false);
+                field(ui, "Notes", &mut c.notes, "Optional description", false);
                 ui.label(RichText::new("Colour").color(p.text_dim));
                 ui.horizontal(|ui| {
                     for (i, color) in TabColor::ALL.iter().enumerate() {
@@ -340,6 +437,105 @@ pub fn confirm(ctx: &egui::Context, title: &str, text: &str, action: &str) -> Op
         ui.add_space(Space::MD);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::filled_button(ui, None, action, p.danger_fill).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+pub enum GroupDialogTarget {
+    /// Create a new empty group (or open New Connection in it).
+    NewGroup,
+    /// Assign a specific connection to the entered group.
+    AssignConnection(String),
+    /// Rename an existing group.
+    RenameGroup(String),
+}
+
+pub struct GroupDialog {
+    pub title: String,
+    pub name: String,
+    pub color: u8,
+    pub pinned: bool,
+    pub notes: String,
+    pub target: GroupDialogTarget,
+}
+
+/// Modal to create or edit a connection group. `Some(true)` = confirmed, `Some(false)` = cancelled.
+pub fn group_dialog(ctx: &egui::Context, dialog: &mut GroupDialog) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("group-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(390.0);
+        ui.label(RichText::new(&dialog.title).font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+        egui::Grid::new("group-dialog-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Name").color(p.text_dim));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.name)
+                        .hint_text("e.g. Production, Analytics, Local")
+                        .desired_width(270.0),
+                );
+                if dialog.name.is_empty() {
+                    edit.request_focus();
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Colour").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    for (i, color) in TabColor::ALL.iter().enumerate() {
+                        let (rect, response) = ui
+                            .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        let fill = color.rgb().unwrap_or(p.control);
+                        ui.painter().circle_filled(rect.center(), 7.0, fill);
+                        if dialog.color as usize == i {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                9.5,
+                                egui::Stroke::new(1.5, p.accent),
+                            );
+                        }
+                        if response.on_hover_text(color.label()).clicked() {
+                            dialog.color = i as u8;
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("Priority").color(p.text_dim));
+                ui.checkbox(&mut dialog.pinned, "Pin group to top");
+                ui.end_row();
+
+                ui.label(RichText::new("Notes").color(p.text_dim));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.notes)
+                        .hint_text("Optional description")
+                        .desired_width(270.0),
+                );
+                ui.end_row();
+            });
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_save = !dialog.name.trim().is_empty();
+            if ui
+                .add_enabled_ui(can_save, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Check), "Save")
+                })
+                .inner
+                .clicked()
+                || (enter && can_save)
+            {
                 answer = Some(true);
             }
             if ui.button("Cancel").clicked() {

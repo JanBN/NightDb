@@ -319,6 +319,85 @@ fn initials(
     false
 }
 
+/// VS Code Ctrl+P style fuzzy subsequence match with word-boundary and contiguous-run scoring.
+fn fuzzy_subsequence(original: &[char], folded: &[char], needle: &[char]) -> Option<Match> {
+    let m = needle.len();
+    let n = folded.len();
+    if m == 0 || m > n || n > 512 {
+        return None;
+    }
+    const NEG_INF: i32 = i32::MIN / 4;
+    let mut prev = vec![NEG_INF; n];
+    let mut back = vec![vec![usize::MAX; n]; m];
+
+    for i in 0..n {
+        if folded[i] == needle[0] {
+            let bonus = if i == 0 {
+                16
+            } else if word_start(original, i) {
+                12
+            } else {
+                -(i as i32).min(12)
+            };
+            prev[i] = bonus;
+        }
+    }
+
+    for k in 1..m {
+        let mut curr = vec![NEG_INF; n];
+        let mut best_gap: Option<(i32, usize)> = None;
+        for i in k..n {
+            if i >= 2 && prev[i - 2] > NEG_INF {
+                let cand = prev[i - 2] + (i - 2) as i32 + 1;
+                if best_gap.is_none_or(|(s, _)| cand > s) {
+                    best_gap = Some((cand, i - 2));
+                }
+            }
+            if folded[i] != needle[k] {
+                continue;
+            }
+            let boundary = if word_start(original, i) { 10 } else { 0 };
+            let mut best_score = NEG_INF;
+            let mut best_prev = usize::MAX;
+            if prev[i - 1] > NEG_INF {
+                best_score = prev[i - 1] + 14 + boundary;
+                best_prev = i - 1;
+            }
+            if let Some((gap_base, j)) = best_gap {
+                let score = gap_base - (i as i32) + boundary;
+                if score > best_score {
+                    best_score = score;
+                    best_prev = j;
+                }
+            }
+            curr[i] = best_score;
+            back[k][i] = best_prev;
+        }
+        prev = curr;
+    }
+
+    let (end_idx, raw_score) = prev
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| s > NEG_INF)
+        .max_by_key(|&(_, &s)| s)?;
+
+    let mut marks = vec![0usize; m];
+    let mut cur = end_idx;
+    for k in (0..m).rev() {
+        marks[k] = cur;
+        cur = back[k][cur];
+    }
+
+    let length = n.min(99) as i32;
+    // Keep general fuzzy matches below word-initials (250 - length) and substring (400 - length).
+    let normalized = (150 + (*raw_score).clamp(-100, 90) - length).max(1);
+    Some(Match {
+        score: normalized,
+        marks,
+    })
+}
+
 fn match_text(text: &str, term: &Term) -> Option<Match> {
     let original: Vec<char> = text.chars().collect();
     let folded = fold(text);
@@ -362,14 +441,54 @@ fn match_text(text: &str, term: &Term) -> Option<Match> {
                 return None;
             }
             let mut marks = Vec::with_capacity(n);
-            initials(&original, &folded, needle, 0, &mut marks, &mut Default::default()).then(|| {
-                Match {
-                    score: 200 - length,
+            if initials(&original, &folded, needle, 0, &mut marks, &mut Default::default()) {
+                return Some(Match {
+                    score: 250 - length,
                     marks,
-                }
-            })
+                });
+            }
+            fuzzy_subsequence(&original, &folded, needle)
         }
     }
+}
+
+/// Match a single string against a query using VS Code Ctrl+P style fuzzy matching
+/// (supports space = AND, comma = OR, `-term` = exclude, `^`/`$`/`=` anchors, quotes).
+/// Returns `(score, matched_char_indices)` on match.
+pub fn fuzzy_match_query(text: &str, query: &str) -> Option<(i32, Vec<usize>)> {
+    let parsed = SearchQuery::parse(query);
+    if parsed.is_empty() {
+        return None;
+    }
+    let mut best: Option<(i32, Vec<usize>)> = None;
+    for group in &parsed.groups {
+        let mut total = 0i32;
+        let mut marks = Vec::new();
+        let mut ok = true;
+        for term in &group.terms {
+            let m = match_text(text, term);
+            if term.negated {
+                if m.is_some() {
+                    ok = false;
+                    break;
+                }
+            } else if let Some(m) = m {
+                total += m.score;
+                marks.extend(m.marks);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            marks.sort_unstable();
+            marks.dedup();
+            if best.as_ref().is_none_or(|(s, _)| total > *s) {
+                best = Some((total, marks));
+            }
+        }
+    }
+    best
 }
 
 /// What one term found in one table.
@@ -688,10 +807,26 @@ mod tests {
     }
 
     #[test]
-    fn word_initials_match_but_scattered_letters_do_not() {
+    fn fuzzy_subsequence_matches_and_ranks_below_word_initials() {
         assert_eq!(names("custrev"), ["customer_revenue"]);
-        assert_eq!(names("oi"), ["OrderItems"]);
-        assert!(names("cmr").is_empty());
+        assert_eq!(names("oi")[0], "OrderItems");
+        // Scattered subsequence matches like VS Code Ctrl+P
+        assert!(names("cmr").contains(&"customers".to_string()));
+        assert!(names("cmr").contains(&"customer_revenue".to_string()));
+        assert!(names("xyz").is_empty());
+    }
+
+    #[test]
+    fn fuzzy_match_query_handles_database_and_connection_names() {
+        let (s1, m1) = fuzzy_match_query("PD3_K2_Dustbins_import", "pd3imp").unwrap();
+        assert_eq!(m1, [0, 1, 2, 16, 17, 18]);
+        let (s2, _) = fuzzy_match_query("PD3_K2_Dustbins_import", "pd3_k2").unwrap();
+        assert!(s2 > s1);
+        assert!(fuzzy_match_query("PD3_Dustbins_CollectionGeneration", "dsbn").is_some());
+        let (_, ex_marks) = fuzzy_match_query("KOSIT-PROFIT-IMPORT-EXPORT", "ex").unwrap();
+        assert_eq!(ex_marks, [20, 21]);
+        assert!(fuzzy_match_query("PD3_K2_Dustbins_import", "pd3 -import").is_none());
+        assert!(fuzzy_match_query("PD3_K2_Dustbins_import", "l11, k2").is_some());
     }
 
     #[test]

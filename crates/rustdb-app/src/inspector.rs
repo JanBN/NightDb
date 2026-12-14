@@ -48,6 +48,16 @@ fn selected(tab: &WorkspaceTab) -> Option<Selected> {
                 editable: false,
             })
         }
+        WorkspaceTab::QueryDesigner(d) => {
+            let set = d.results.get(d.active_result)?;
+            let (row, col) = set.grid.selected_cell()?;
+            (row < set.row_count()).then(|| Selected {
+                key: (d.id, row, col),
+                column: set.columns()[col].clone(),
+                value: set.cell(row, col).clone(),
+                editable: false,
+            })
+        }
     }
 }
 

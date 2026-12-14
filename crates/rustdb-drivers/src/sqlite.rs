@@ -647,6 +647,40 @@ pub fn create_database(path: &str) -> DbResult<()> {
     run_setup(path, "PRAGMA user_version = 0;")
 }
 
+/// Lightweight synchronous SQLite handle for local application metadata.
+pub struct SqliteStore {
+    conn: SqliteConn,
+}
+
+impl SqliteStore {
+    /// Opens or creates a SQLite database at `path` (supports `:memory:` in tests).
+    pub fn open(path: &str) -> DbResult<Self> {
+        let conn = SqliteConn::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)?;
+        Ok(Self { conn })
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> DbResult<()> {
+        self.conn.execute_batch(sql)
+    }
+
+    pub fn execute(&self, sql: &str, params: &[CellValue]) -> DbResult<()> {
+        let stmt = self.conn.prepare(sql)?;
+        for (i, val) in params.iter().enumerate() {
+            stmt.bind_cell((i + 1) as c_int, val)?;
+        }
+        stmt.collect(&self.conn, 0)?;
+        Ok(())
+    }
+
+    pub fn query(&self, sql: &str, params: &[CellValue]) -> DbResult<Vec<Vec<CellValue>>> {
+        let stmt = self.conn.prepare(sql)?;
+        for (i, val) in params.iter().enumerate() {
+            stmt.bind_cell((i + 1) as c_int, val)?;
+        }
+        Ok(stmt.collect(&self.conn, usize::MAX)?.0)
+    }
+}
+
 pub struct SqliteDriver {
     file_path: String,
     conn: Arc<Mutex<Option<SqliteConn>>>,

@@ -56,6 +56,20 @@ pub struct ConnectionConfig {
     pub read_only: bool,
     /// Accent color index shown next to the connection (0 = none).
     pub color: u8,
+    /// Optional group/folder name (empty = ungrouped).
+    pub group: String,
+    /// Pin to top / mark as favorite.
+    pub pinned: bool,
+    /// Free-form tags for categorization and filtering.
+    pub tags: Vec<String>,
+    /// Optional notes / description shown in tooltips.
+    pub notes: String,
+    /// Unix timestamp (seconds) of the last connection attempt.
+    pub last_connected_at: Option<i64>,
+    /// Number of times this connection has been opened.
+    pub connect_count: u32,
+    /// Manual ordering index.
+    pub sort_order: i32,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -84,6 +98,160 @@ impl ConnectionConfig {
             DbKind::Mssql if self.username.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}@{}:{}", self.username, self.host, self.port),
         }
+    }
+
+    /// Connection URI without password (safe to copy to clipboard).
+    pub fn connection_uri(&self) -> String {
+        match self.kind {
+            DbKind::Sqlite => format!("sqlite://{}", self.file_path),
+            DbKind::Postgres | DbKind::Mysql | DbKind::Mssql => {
+                let scheme = match self.kind {
+                    DbKind::Postgres => "postgres",
+                    DbKind::Mysql => "mysql",
+                    DbKind::Mssql => "mssql",
+                    DbKind::Sqlite => unreachable!(),
+                };
+                let port = if self.port == 0 {
+                    self.kind.default_port()
+                } else {
+                    self.port
+                };
+                let auth = if self.username.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}@", self.username)
+                };
+                let db = if self.database.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", self.database)
+                };
+                format!("{scheme}://{auth}{}:{port}{db}", self.host)
+            }
+        }
+    }
+
+    /// Parse a standard database URI (`postgres://`, `mysql://`, `mssql://`, `sqlite://`).
+    pub fn from_uri(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (scheme, rest) = trimmed
+            .split_once("://")
+            .ok_or_else(|| "URI must start with scheme:// (e.g. postgres://, mysql://, sqlite://)".to_string())?;
+        let kind = match scheme.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => DbKind::Postgres,
+            "mysql" | "mariadb" => DbKind::Mysql,
+            "mssql" | "sqlserver" => DbKind::Mssql,
+            "sqlite" | "sqlite3" | "file" => DbKind::Sqlite,
+            other => return Err(format!("Unsupported URI scheme: {other}")),
+        };
+        if kind == DbKind::Sqlite {
+            let path = rest.strip_prefix('/').filter(|p| {
+                // Keep leading slash on Unix paths, strip extra slash before Windows drive like /C:/...
+                p.as_bytes().get(1) == Some(&b':')
+            }).unwrap_or(rest);
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map_or("SQLite".into(), |s| s.to_string_lossy().into_owned());
+            return Ok(Self::new_sqlite(name, path));
+        }
+
+        let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, db_part) = authority_and_path
+            .split_once('/')
+            .unwrap_or((authority_and_path, ""));
+        let (auth, host_port) = match authority.rsplit_once('@') {
+            Some((a, h)) => (Some(a), h),
+            None => (None, authority),
+        };
+        let (username, password) = match auth {
+            Some(a) => match a.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (a.to_string(), String::new()),
+            },
+            None => (String::new(), String::new()),
+        };
+        let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+            // IPv6 [::1]:5432
+            if let Some((h, p)) = bracketed.split_once("]:") {
+                let port = p.parse::<u16>().map_err(|_| "Invalid port in URI".to_string())?;
+                (h.to_string(), port)
+            } else {
+                (bracketed.trim_end_matches(']').to_string(), kind.default_port())
+            }
+        } else if let Some((h, p)) = host_port.rsplit_once(':') {
+            let port = p.parse::<u16>().map_err(|_| "Invalid port in URI".to_string())?;
+            (h.to_string(), port)
+        } else {
+            (host_port.to_string(), kind.default_port())
+        };
+        if host.is_empty() {
+            return Err("Host is missing in URI".to_string());
+        }
+        let ssl = query.split('&').any(|kv| {
+            let kv = kv.to_ascii_lowercase();
+            kv == "ssl=true"
+                || kv == "sslmode=require"
+                || kv == "sslmode=verify-full"
+                || kv == "sslmode=verify-ca"
+                || kv == "encrypt=true"
+        });
+        let database = db_part.to_string();
+        let name = if database.is_empty() {
+            host.clone()
+        } else {
+            format!("{database} @ {host}")
+        };
+        Ok(Self {
+            id: new_connection_id(),
+            name,
+            kind,
+            host,
+            port,
+            database,
+            username,
+            password,
+            ssl,
+            ..Default::default()
+        })
+    }
+
+    pub fn tags_csv(&self) -> String {
+        self.tags.join(", ")
+    }
+
+    pub fn set_tags_csv(&mut self, csv: &str) {
+        self.tags = csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+    }
+
+    /// True when the query matches any connection metadata (case-insensitive).
+    pub fn matches_filter(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        for term in q.split_whitespace() {
+            let hit = self.name.to_ascii_lowercase().contains(term)
+                || self.group.to_ascii_lowercase().contains(term)
+                || self.host.to_ascii_lowercase().contains(term)
+                || self.database.to_ascii_lowercase().contains(term)
+                || self.file_path.to_ascii_lowercase().contains(term)
+                || self.notes.to_ascii_lowercase().contains(term)
+                || self.kind.label().to_ascii_lowercase().contains(term)
+                || self.kind.short_label().to_ascii_lowercase().contains(term)
+                || self
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(term));
+            if !hit {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -376,4 +544,36 @@ pub struct QueryResult {
     pub executed_sql: Option<String>,
     /// More rows existed than the caller asked for.
     pub truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_connection_uris_and_formats_safe_uri() {
+        let pg = ConnectionConfig::from_uri("postgres://alice:s3cret@db.example.com:5433/app?sslmode=require").unwrap();
+        assert_eq!(pg.kind, DbKind::Postgres);
+        assert_eq!(pg.username, "alice");
+        assert_eq!(pg.password, "s3cret");
+        assert_eq!(pg.host, "db.example.com");
+        assert_eq!(pg.port, 5433);
+        assert_eq!(pg.database, "app");
+        assert!(pg.ssl);
+        assert_eq!(pg.connection_uri(), "postgres://alice@db.example.com:5433/app");
+
+        let sq = ConnectionConfig::from_uri("sqlite:///C:/data/test.db").unwrap();
+        assert_eq!(sq.kind, DbKind::Sqlite);
+        assert_eq!(sq.file_path, "C:/data/test.db");
+    }
+
+    #[test]
+    fn matches_filter_checks_name_group_tags_and_engine() {
+        let mut c = ConnectionConfig::new_sqlite("Analytics DB", "/tmp/a.db");
+        c.group = "Production".into();
+        c.set_tags_csv("bi, read-replica");
+        assert!(c.matches_filter("prod analytics"));
+        assert!(c.matches_filter("replica sqlite"));
+        assert!(!c.matches_filter("staging"));
+    }
 }

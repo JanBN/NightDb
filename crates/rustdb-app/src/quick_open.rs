@@ -6,6 +6,7 @@ use egui::{FontId, Key, Modifiers, RichText, Sense, pos2, vec2};
 use rustdb_core::model::ConnectionConfig;
 use rustdb_core::search::{ObjectKind, ObjectRef, SearchQuery, SearchScope, search_schema};
 
+use crate::catalog::CatalogCache;
 use crate::sidebar::{SYNTAX, SidebarAction, Sources, marked, search_sources};
 use crate::state::{Session, SessionKey};
 use crate::theme::{Palette, Radius, Space, TextSize};
@@ -172,8 +173,9 @@ pub fn show(
     state: &mut QuickOpen,
     connections: &[ConnectionConfig],
     sessions: &HashMap<SessionKey, Session>,
+    catalog: &CatalogCache,
 ) -> Option<Pick> {
-    state.refresh(search_sources(connections, sessions).0);
+    state.refresh(search_sources(connections, sessions, catalog).0);
     let count = state.cache.as_ref().map_or(0, |c| c.entries.len());
     let (up, down, enter) = ctx.input_mut(|i| {
         (
@@ -260,6 +262,9 @@ pub fn show(
                     }
                     if let Some(column) = column {
                         context = format!("{}  ·  {context}", column.data_type.to_lowercase());
+                    }
+                    if !sessions.contains_key(key) {
+                        context = format!("{context}  ·  cached");
                     }
                     let context = ui.painter().layout_no_wrap(
                         context,

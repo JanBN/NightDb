@@ -620,7 +620,17 @@ impl MssqlDriver {
     async fn open(&self) -> DbResult<Conn> {
         let connect = async {
             let mut conn = match self.handshake(&self.host, self.port).await {
-                Ok(result) => result?,
+                Ok(Ok(conn)) => conn,
+                Ok(Err(err)) => {
+                    match local_pipe_path(&self.host, self.instance.as_deref(), self.port, self.ssl)
+                    {
+                        Some(pipe) => match self.handshake(&pipe, self.port).await {
+                            Ok(Ok(conn)) => conn,
+                            _ => return Err(err),
+                        },
+                        None => return Err(err),
+                    }
+                }
                 Err((host, port)) => self
                     .handshake(&host, port)
                     .await
@@ -779,6 +789,29 @@ fn open_pipe(path: &str) -> DbResult<Box<dyn Transport>> {
 #[cfg(not(windows))]
 fn open_pipe(_path: &str) -> DbResult<Box<dyn Transport>> {
     Err(connection_error("Named pipes are only available on Windows"))
+}
+
+/// Named pipe path for a local SQL Server instance when TCP/SQL Browser is disabled.
+#[cfg(windows)]
+fn local_pipe_path(host: &str, instance: Option<&str>, port: u16, ssl: bool) -> Option<String> {
+    if ssl || port != DEFAULT_PORT {
+        return None;
+    }
+    let is_local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if !is_local {
+        return None;
+    }
+    match instance {
+        Some(name) if !name.is_empty() && !name.eq_ignore_ascii_case("MSSQLSERVER") => {
+            Some(format!(r"\\.\pipe\MSSQL${name}\sql\query"))
+        }
+        _ => Some(r"\\.\pipe\sql\query".to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+fn local_pipe_path(_host: &str, _instance: Option<&str>, _port: u16, _ssl: bool) -> Option<String> {
+    None
 }
 
 #[async_trait]
@@ -1278,5 +1311,29 @@ mod tests {
         assert_eq!(driver.host, "localhost");
         assert_eq!(driver.instance.as_deref(), Some("SQLEXPRESS"));
         assert_eq!(driver.port, DEFAULT_PORT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builds_local_pipe_fallback_only_for_local_unencrypted_default_port() {
+        assert_eq!(
+            local_pipe_path("localhost", Some("SQLEXPRESS"), DEFAULT_PORT, false).as_deref(),
+            Some(r"\\.\pipe\MSSQL$SQLEXPRESS\sql\query")
+        );
+        assert_eq!(
+            local_pipe_path("127.0.0.1", None, DEFAULT_PORT, false).as_deref(),
+            Some(r"\\.\pipe\sql\query")
+        );
+        assert_eq!(
+            local_pipe_path("localhost", Some("MSSQLSERVER"), DEFAULT_PORT, false).as_deref(),
+            Some(r"\\.\pipe\sql\query")
+        );
+        assert_eq!(local_pipe_path("db.example.com", Some("SQLEXPRESS"), DEFAULT_PORT, false), None);
+        assert_eq!(local_pipe_path("localhost", Some("SQLEXPRESS"), 1434, false), None);
+        assert_eq!(local_pipe_path("localhost", Some("SQLEXPRESS"), DEFAULT_PORT, true), None);
+        assert_eq!(
+            local_pipe_path(r"\\.\pipe\MSSQL$SQLEXPRESS\sql\query", None, DEFAULT_PORT, false),
+            None
+        );
     }
 }

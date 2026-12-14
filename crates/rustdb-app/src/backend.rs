@@ -43,6 +43,13 @@ impl RustDbApp {
             }
         };
         let list_databases = key.database.is_empty();
+        if list_databases
+            && let Some(c) = self.connections.iter_mut().find(|c| c.id == key.conn_id)
+        {
+            c.last_connected_at = Some(chrono::Utc::now().timestamp());
+            c.connect_count = c.connect_count.saturating_add(1);
+            self.save_connections();
+        }
         let previous = self.sessions.remove(&key);
         let (schema, databases) =
             previous.map_or_else(Default::default, |s| (s.schema, s.databases));
@@ -147,10 +154,53 @@ impl RustDbApp {
     pub fn activate(&mut self, id: u64) {
         self.active_tab = Some(id);
         self.tab_manager.scroll_to_active_tab = true;
+        if let Some(key) = self
+            .tabs
+            .iter()
+            .find(|t| t.id() == id)
+            .map(|t| t.target().key.clone())
+        {
+            self.sidebar.selected_source = Some(key);
+        }
+    }
+
+    pub fn open_table_view(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        view: TableView,
+        focus_column: Option<String>,
+    ) {
+        if self.target(key).is_none() {
+            self.pending_opens.push((
+                key.clone(),
+                PendingAction::OpenTable {
+                    table,
+                    view,
+                    focus_column,
+                },
+            ));
+            self.connect(key.clone());
+            return;
+        }
+        if let Some(id) = self.open_table(key, table)
+            && let Some(t) = self.table_mut(id)
+        {
+            t.view = view;
+            if let Some(col_name) = focus_column
+                && let Some(col) = t.columns.iter().position(|c| c.name == col_name)
+            {
+                t.grid.focus_column(col);
+            }
+        }
     }
 
     pub fn open_query(&mut self, key: &SessionKey, title: Option<String>, sql: String) {
         let Some(target) = self.target(key) else {
+            if title.is_none() && sql.is_empty() {
+                self.pending_opens.push((key.clone(), PendingAction::NewQuery));
+                self.connect(key.clone());
+            }
             return;
         };
         let id = self.next_id();
@@ -162,6 +212,110 @@ impl RustDbApp {
             id, target, title, sql,
         ))));
         self.activate(id);
+    }
+
+    pub fn open_query_designer(&mut self, key: &SessionKey, initial_table: Option<TableInfo>) {
+        let Some(target) = self.target(key) else {
+            let action = match initial_table {
+                Some(tbl) => PendingAction::DesignTable(tbl),
+                None => PendingAction::NewQueryDesigner,
+            };
+            self.pending_opens.push((key.clone(), action));
+            self.connect(key.clone());
+            return;
+        };
+        let id = self.next_id();
+        self.query_count += 1;
+        let title = format!("Design #{}", self.query_count);
+        let mut tab = QueryDesignerTab::new(id, target, title);
+        if let Some(tbl) = initial_table {
+            tab.designer.add_table(tbl, 40.0, 40.0);
+        }
+        self.tabs
+            .push(WorkspaceTab::QueryDesigner(Box::new(tab)));
+        self.activate(id);
+    }
+
+    pub fn open_routine_or_connect(
+        &mut self,
+        key: &SessionKey,
+        routine: rustdb_core::model::RoutineInfo,
+    ) {
+        if self.target(key).is_none() {
+            self.pending_opens
+                .push((key.clone(), PendingAction::OpenRoutine(routine)));
+            self.connect(key.clone());
+            return;
+        }
+        self.open_query(key, Some(routine.name), routine.definition);
+    }
+
+    /// Crawl all databases of a connection in the background and save their schemas to `catalog.db`.
+    pub fn index_catalog(&mut self, conn_id: &str) {
+        let Some(base_config) = self.config(conn_id).cloned() else {
+            return;
+        };
+        let conn_name = base_config.name.clone();
+        let cid = base_config.id.clone();
+        self.toast(false, format!("Indexing databases for {conn_name}..."));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let driver = match create_driver(&base_config) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Notice(true, e.to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let databases = match driver.list_databases().await {
+                Ok(dbs) if !dbs.is_empty() => {
+                    let _ = tx.send(AppEvent::CatalogDatabasesIndexed {
+                        conn_id: cid.clone(),
+                        databases: dbs.clone(),
+                    });
+                    ctx.request_repaint();
+                    dbs
+                }
+                Ok(_) => vec![String::new()],
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Notice(
+                        true,
+                        format!("Could not list databases for {conn_name}: {e}"),
+                    ));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let mut indexed = 0usize;
+            for db in databases {
+                let mut cfg = base_config.clone();
+                if !db.is_empty() {
+                    cfg.database = db.clone();
+                }
+                let Ok(db_driver) = create_driver(&cfg) else {
+                    continue;
+                };
+                if let Ok(schema) = db_driver.list_schema().await {
+                    indexed += 1;
+                    let _ = tx.send(AppEvent::CatalogIndexed {
+                        key: SessionKey {
+                            conn_id: cid.clone(),
+                            database: db,
+                        },
+                        schema,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            let _ = tx.send(AppEvent::Notice(
+                false,
+                format!("Indexed {indexed} database(s) for {conn_name}"),
+            ));
+            ctx.request_repaint();
+        });
     }
 
     /// The session a new query should use: the active tab's, else any connected one.
@@ -204,6 +358,16 @@ impl RustDbApp {
             .chain(self.tab_manager.closed_tabs.iter_mut())
             .find_map(|t| match t {
                 WorkspaceTab::Query(q) if q.id == id => Some(&mut **q),
+                _ => None,
+            })
+    }
+
+    pub fn query_designer_mut(&mut self, id: u64) -> Option<&mut QueryDesignerTab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+            .find_map(|t| match t {
+                WorkspaceTab::QueryDesigner(d) if d.id == id => Some(&mut **d),
                 _ => None,
             })
     }
@@ -431,6 +595,37 @@ impl RustDbApp {
         });
     }
 
+    pub fn run_designer_query(&mut self, id: u64, sql: String) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some(tab) = self.query_designer_mut(id) else {
+            return;
+        };
+        tab.running = Some(Instant::now());
+        tab.generation += 1;
+        tab.messages.clear();
+        tab.sub_tab = DesignerSubTab::Results;
+        let (driver, generation, conn_id) = (
+            tab.target.driver.clone(),
+            tab.generation,
+            tab.target.key.conn_id.clone(),
+        );
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        self.history.push(&connection, &sql);
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, MAX_QUERY_ROWS)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::Script {
+                tab: id,
+                generation,
+                result,
+            }
+        });
+    }
+
     pub fn log(&mut self, sql: &str, elapsed_ms: u128, status: String, is_error: bool) {
         self.sql_log.push(SqlLogEntry {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -458,9 +653,26 @@ impl RustDbApp {
                 } => self.session_ready(key, driver, schema, databases),
                 AppEvent::SessionFailed { key, error } => {
                     self.log(&format!("Connect {}", key.database), 0, error.clone(), true);
+                    self.pending_opens.retain(|(k, _)| k != &key);
                     if let Some(s) = self.sessions.get_mut(&key) {
                         s.status = SessionStatus::Failed(error);
                     }
+                }
+                AppEvent::CatalogDatabasesIndexed { conn_id, databases } => {
+                    self.catalog.databases.insert(conn_id.clone(), databases.clone());
+                    self.rt.spawn_blocking(move || {
+                        crate::catalog::save_databases(&conn_id, &databases);
+                    });
+                }
+                AppEvent::CatalogIndexed { key, schema } => {
+                    let schema_arc = std::sync::Arc::new(schema.clone());
+                    self.catalog.schemas.insert(key.clone(), schema_arc);
+                    self.catalog
+                        .synced_at
+                        .insert(key.clone(), chrono::Utc::now().timestamp());
+                    self.rt.spawn_blocking(move || {
+                        crate::catalog::save_schema(&key, &schema);
+                    });
                 }
                 AppEvent::Page {
                     tab,
@@ -541,14 +753,35 @@ impl RustDbApp {
         schema: rustdb_core::model::DatabaseSchema,
         databases: Vec<String>,
     ) {
-        let schema = std::sync::Arc::new(schema);
+        let schema_raw = schema;
+        let schema = std::sync::Arc::new(schema_raw.clone());
         let Some(session) = self.sessions.get_mut(&key) else {
             return;
         };
         session.status = SessionStatus::Ready;
         session.schema = schema.clone();
-        session.databases = databases;
+        session.databases = databases.clone();
         session.driver = driver.clone();
+
+        // Persist discovered databases & schema to the local metadata catalog.
+        if !databases.is_empty() {
+            self.catalog
+                .databases
+                .insert(key.conn_id.clone(), databases.clone());
+            let cid = key.conn_id.clone();
+            self.rt.spawn_blocking(move || {
+                crate::catalog::save_databases(&cid, &databases);
+            });
+        }
+        self.catalog.schemas.insert(key.clone(), schema.clone());
+        self.catalog
+            .synced_at
+            .insert(key.clone(), chrono::Utc::now().timestamp());
+        let cat_key = key.clone();
+        self.rt.spawn_blocking(move || {
+            crate::catalog::save_schema(&cat_key, &schema_raw);
+        });
+
         // Bring open tabs up to date with the re-read schema.
         let mut changed = Vec::new();
         for tab in &mut self.tabs {
@@ -573,11 +806,39 @@ impl RustDbApp {
                     }
                 }
                 WorkspaceTab::Query(q) if q.target.key == key => q.target.driver = driver.clone(),
+                WorkspaceTab::QueryDesigner(d) if d.target.key == key => {
+                    d.target.driver = driver.clone();
+                }
                 _ => {}
             }
         }
         for id in changed {
             self.reload(id, true);
+        }
+
+        // Fulfill any offline-initiated opens waiting for this session.
+        let mut remaining = Vec::with_capacity(self.pending_opens.len());
+        let mut ready_actions = Vec::new();
+        for (pending_key, action) in self.pending_opens.drain(..) {
+            if pending_key == key {
+                ready_actions.push(action);
+            } else {
+                remaining.push((pending_key, action));
+            }
+        }
+        self.pending_opens = remaining;
+        for action in ready_actions {
+            match action {
+                PendingAction::OpenTable {
+                    table,
+                    view,
+                    focus_column,
+                } => self.open_table_view(&key, table, view, focus_column),
+                PendingAction::OpenRoutine(routine) => self.open_routine_or_connect(&key, routine),
+                PendingAction::NewQuery => self.open_query(&key, None, String::new()),
+                PendingAction::NewQueryDesigner => self.open_query_designer(&key, None),
+                PendingAction::DesignTable(tbl) => self.open_query_designer(&key, Some(tbl)),
+            }
         }
     }
 
@@ -644,6 +905,52 @@ impl RustDbApp {
     }
 
     fn script_done(&mut self, id: u64, generation: u64, result: Result<Vec<QueryResult>, String>) {
+        if let Some(tab) = self.query_designer_mut(id) {
+            if tab.generation != generation {
+                return;
+            }
+            let elapsed = tab
+                .running
+                .take()
+                .map_or(0, |t| t.elapsed().as_millis());
+            let sql_fallback = tab.generated_sql();
+            let mut log = Vec::new();
+            tab.results.clear();
+            match result {
+                Ok(results) => {
+                    for (i, r) in results.into_iter().enumerate() {
+                        let sql = r.executed_sql.clone().unwrap_or_default();
+                        let status = match r.affected_rows {
+                            Some(n) => format!("{n} rows affected"),
+                            None => format!("{} rows", r.rows.len()),
+                        };
+                        tab.messages.push((
+                            false,
+                            format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
+                        ));
+                        log.push((sql, r.elapsed_ms, status, false));
+                        if !r.columns.is_empty() {
+                            tab.results.push(ResultSet::new(r));
+                        }
+                    }
+                    tab.messages.push((false, format!("Finished in {elapsed} ms")));
+                    tab.active_result = if tab.results.is_empty() {
+                        tab.results.len()
+                    } else {
+                        0
+                    };
+                }
+                Err(e) => {
+                    tab.messages.push((true, e.clone()));
+                    tab.active_result = 0;
+                    log.push((sql_fallback, elapsed, e, true));
+                }
+            }
+            for (sql, ms, status, error) in log {
+                self.log(&sql, ms, status, error);
+            }
+            return;
+        }
         let Some(tab) = self.query_mut(id) else {
             return;
         };

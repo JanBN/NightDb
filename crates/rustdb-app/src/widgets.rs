@@ -45,6 +45,11 @@ pub enum Icon {
     Function,
     Trigger,
     Info,
+    StarFilled,
+    Sort,
+    More,
+    ExpandAll,
+    CollapseAll,
 }
 
 /// Paint a crisp 16x16 vector icon centered in `rect`.
@@ -284,6 +289,37 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(-0.2, 0.0), (5.0, 0.0)]);
             line(&[(3.0, 0.0), (3.0, 2.4)]);
             line(&[(4.8, 0.0), (4.8, 2.0)]);
+        }
+        Icon::StarFilled => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let r = if i % 2 == 0 { 5.4 } else { 2.4 };
+                let a = (-90.0 + i as f32 * 36.0).to_radians();
+                pts.push(at(r * a.cos(), r * a.sin()));
+            }
+            painter.add(Shape::convex_polygon(pts.clone(), color, Stroke::NONE));
+            painter.add(Shape::closed_line(pts, thin));
+        }
+        Icon::Sort => {
+            line(&[(-2.8, 4.0), (-2.8, -4.0)]);
+            line(&[(-4.8, -2.0), (-2.8, -4.2), (-0.8, -2.0)]);
+            line(&[(2.8, -4.0), (2.8, 4.0)]);
+            line(&[(0.8, 2.0), (2.8, 4.2), (4.8, 2.0)]);
+        }
+        Icon::More => {
+            painter.circle_filled(at(-3.8, 0.0), 1.2, color);
+            painter.circle_filled(at(0.0, 0.0), 1.2, color);
+            painter.circle_filled(at(3.8, 0.0), 1.2, color);
+        }
+        Icon::ExpandAll => {
+            // Double chevrons pointing out (up and down)
+            line(&[(-3.5, -1.5), (0.0, -4.8), (3.5, -1.5)]);
+            line(&[(-3.5, 1.5), (0.0, 4.8), (3.5, 1.5)]);
+        }
+        Icon::CollapseAll => {
+            // Double chevrons pointing inward
+            line(&[(-3.5, -4.5), (0.0, -1.2), (3.5, -4.5)]);
+            line(&[(-3.5, 4.5), (0.0, 1.2), (3.5, 4.5)]);
         }
     }
 }

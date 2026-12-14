@@ -91,16 +91,70 @@ pub enum AppEvent {
         result: Result<String, String>,
     },
     Tested(Result<String, String>),
+    /// Background catalog indexing discovered databases for a connection.
+    CatalogDatabasesIndexed {
+        conn_id: String,
+        databases: Vec<String>,
+    },
+    /// Background catalog indexing fetched schema for one database.
+    CatalogIndexed {
+        key: SessionKey,
+        schema: DatabaseSchema,
+    },
     /// Outcome of a background task, shown as a toast (`true` = error).
     Notice(bool, String),
+}
+
+/// Action deferred until an offline connection/database finishes connecting.
+pub enum PendingAction {
+    OpenTable {
+        table: TableInfo,
+        view: TableView,
+        focus_column: Option<String>,
+    },
+    OpenRoutine(rustdb_core::model::RoutineInfo),
+    NewQuery,
+    NewQueryDesigner,
+    DesignTable(TableInfo),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TableView {
     Data,
     Form,
+    Json,
     Structure,
     Ddl,
+}
+
+/// Reversible staged edit delta for undo/redo on a [`TableTab`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChangeDelta {
+    EditExisting {
+        row: usize,
+        col: usize,
+        prev: Option<CellValue>,
+        next: Option<CellValue>,
+    },
+    EditInserted {
+        row: usize,
+        col: usize,
+        prev: Option<CellValue>,
+        next: Option<CellValue>,
+    },
+    InsertRow {
+        row: usize,
+        values: Vec<Option<CellValue>>,
+    },
+    DeleteInserted {
+        row: usize,
+        values: Vec<Option<CellValue>>,
+    },
+    ToggleDeleted {
+        row: usize,
+        was_deleted: bool,
+    },
+    Batch(Vec<ChangeDelta>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +206,8 @@ pub struct TableTab {
     pub deleted: BTreeSet<usize>,
     /// New rows, shown above the loaded ones; `None` leaves the column to its default.
     pub inserted: Vec<Vec<Option<CellValue>>>,
+    pub undo_stack: Vec<ChangeDelta>,
+    pub redo_stack: Vec<ChangeDelta>,
     pub committing: bool,
 
     pub ddl: Option<Result<String, String>>,
@@ -196,6 +252,8 @@ impl TableTab {
             edits: BTreeMap::new(),
             deleted: BTreeSet::new(),
             inserted: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             committing: false,
             ddl: None,
             structure_grids: Default::default(),
@@ -231,7 +289,118 @@ impl TableTab {
         self.edits.clear();
         self.deleted.clear();
         self.inserted.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.grid.stop_editing();
+    }
+
+    pub fn record_undo(&mut self, delta: ChangeDelta) {
+        self.undo_stack.push(delta);
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(delta) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.revert_delta(&delta);
+        self.redo_stack.push(delta);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(delta) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.apply_delta(&delta);
+        self.undo_stack.push(delta);
+        true
+    }
+
+    fn revert_delta(&mut self, delta: &ChangeDelta) {
+        match delta {
+            ChangeDelta::EditExisting { row, col, prev, .. } => match prev {
+                Some(v) => {
+                    self.edits.insert((*row, *col), v.clone());
+                }
+                None => {
+                    self.edits.remove(&(*row, *col));
+                }
+            },
+            ChangeDelta::EditInserted { row, col, prev, .. } => {
+                if let Some(cell) = self.inserted.get_mut(*row).and_then(|r| r.get_mut(*col)) {
+                    *cell = prev.clone();
+                }
+            }
+            ChangeDelta::InsertRow { row, .. } => {
+                if *row < self.inserted.len() {
+                    self.inserted.remove(*row);
+                }
+            }
+            ChangeDelta::DeleteInserted { row, values } => {
+                let idx = (*row).min(self.inserted.len());
+                self.inserted.insert(idx, values.clone());
+            }
+            ChangeDelta::ToggleDeleted { row, was_deleted } => {
+                if *was_deleted {
+                    self.deleted.insert(*row);
+                } else {
+                    self.deleted.remove(row);
+                }
+            }
+            ChangeDelta::Batch(deltas) => {
+                for d in deltas.iter().rev() {
+                    self.revert_delta(d);
+                }
+            }
+        }
+    }
+
+    fn apply_delta(&mut self, delta: &ChangeDelta) {
+        match delta {
+            ChangeDelta::EditExisting { row, col, next, .. } => match next {
+                Some(v) => {
+                    self.edits.insert((*row, *col), v.clone());
+                }
+                None => {
+                    self.edits.remove(&(*row, *col));
+                }
+            },
+            ChangeDelta::EditInserted { row, col, next, .. } => {
+                if let Some(cell) = self.inserted.get_mut(*row).and_then(|r| r.get_mut(*col)) {
+                    *cell = next.clone();
+                }
+            }
+            ChangeDelta::InsertRow { row, values } => {
+                let idx = (*row).min(self.inserted.len());
+                self.inserted.insert(idx, values.clone());
+            }
+            ChangeDelta::DeleteInserted { row, .. } => {
+                if *row < self.inserted.len() {
+                    self.inserted.remove(*row);
+                }
+            }
+            ChangeDelta::ToggleDeleted { row, was_deleted } => {
+                if *was_deleted {
+                    self.deleted.remove(row);
+                } else {
+                    self.deleted.insert(*row);
+                }
+            }
+            ChangeDelta::Batch(deltas) => {
+                for d in deltas {
+                    self.apply_delta(d);
+                }
+            }
+        }
     }
 
     pub fn query(&self, offset: u64) -> TableQuery {
@@ -310,21 +479,48 @@ impl TableTab {
     }
 
     pub fn set_value(&mut self, row: usize, col: usize, value: CellValue) {
+        self.set_value_recorded(row, col, value);
+    }
+
+    /// Sets a display cell value and returns a [`ChangeDelta`] if the staged state changed.
+    pub fn set_value_recorded(&mut self, row: usize, col: usize, value: CellValue) -> Option<ChangeDelta> {
         match row.checked_sub(self.inserted.len()) {
             None => {
-                if let Some(cell) = self.inserted[row].get_mut(col) {
-                    *cell = Some(value);
+                let cell = self.inserted.get_mut(row).and_then(|r| r.get_mut(col))?;
+                let prev = cell.clone();
+                let next = Some(value);
+                if prev == next {
+                    return None;
                 }
+                *cell = next.clone();
+                Some(ChangeDelta::EditInserted {
+                    row,
+                    col,
+                    prev,
+                    next,
+                })
             }
             Some(r) => {
-                let Some(original) = self.rows.get(r).and_then(|x| x.get(col)) else {
-                    return;
-                };
-                if *original == value {
-                    self.edits.remove(&(r, col));
-                } else {
-                    self.edits.insert((r, col), value);
+                let original = self.rows.get(r).and_then(|x| x.get(col))?;
+                let prev = self.edits.get(&(r, col)).cloned();
+                let next = if *original == value { None } else { Some(value) };
+                if prev == next {
+                    return None;
                 }
+                match &next {
+                    Some(v) => {
+                        self.edits.insert((r, col), v.clone());
+                    }
+                    None => {
+                        self.edits.remove(&(r, col));
+                    }
+                }
+                Some(ChangeDelta::EditExisting {
+                    row: r,
+                    col,
+                    prev,
+                    next,
+                })
             }
         }
     }
@@ -472,9 +668,82 @@ impl QueryTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DesignerSubTab {
+    #[default]
+    Columns,
+    Sql,
+    Results,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignerDragColumn {
+    pub designer_id: String,
+    pub column_name: String,
+}
+
+pub struct QueryDesignerTab {
+    pub id: u64,
+    pub target: Target,
+    pub title: String,
+    pub pinned: bool,
+    pub color: TabColor,
+    pub designer: rustdb_core::query_designer::QueryDesignerState,
+    pub sub_tab: DesignerSubTab,
+    pub column_filter: String,
+    pub canvas_pan: egui::Vec2,
+    pub zoom: f32,
+    pub split_ratio: f32,
+    pub show_add_table_popup: bool,
+    pub add_table_search: String,
+    pub editing_alias_table: Option<String>,
+    pub alias_draft: String,
+    pub editing_reference: Option<String>,
+    pub drag_column: Option<DesignerDragColumn>,
+    pub results: Vec<ResultSet>,
+    pub active_result: usize,
+    pub messages: Vec<(bool, String)>,
+    pub running: Option<Instant>,
+    pub generation: u64,
+}
+
+impl QueryDesignerTab {
+    pub fn new(id: u64, target: Target, title: String) -> Self {
+        Self {
+            id,
+            target,
+            title,
+            pinned: false,
+            color: TabColor::None,
+            designer: rustdb_core::query_designer::QueryDesignerState::default(),
+            sub_tab: DesignerSubTab::Columns,
+            column_filter: String::new(),
+            canvas_pan: egui::Vec2::ZERO,
+            zoom: 1.0,
+            split_ratio: 0.54,
+            show_add_table_popup: false,
+            add_table_search: String::new(),
+            editing_alias_table: None,
+            alias_draft: String::new(),
+            editing_reference: None,
+            drag_column: None,
+            results: Vec::new(),
+            active_result: 0,
+            messages: Vec::new(),
+            running: None,
+            generation: 0,
+        }
+    }
+
+    pub fn generated_sql(&self) -> String {
+        rustdb_core::query_designer::generate_sql(&self.designer, self.target.kind)
+    }
+}
+
 pub enum WorkspaceTab {
     Table(Box<TableTab>),
     Query(Box<QueryTab>),
+    QueryDesigner(Box<QueryDesignerTab>),
 }
 
 impl WorkspaceTab {
@@ -482,6 +751,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.id,
             WorkspaceTab::Query(q) => q.id,
+            WorkspaceTab::QueryDesigner(d) => d.id,
         }
     }
 
@@ -489,6 +759,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.table.name.clone(),
             WorkspaceTab::Query(q) => q.title.clone(),
+            WorkspaceTab::QueryDesigner(d) => d.title.clone(),
         }
     }
 
@@ -496,6 +767,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => &t.target,
             WorkspaceTab::Query(q) => &q.target,
+            WorkspaceTab::QueryDesigner(d) => &d.target,
         }
     }
 
@@ -503,6 +775,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.pinned,
             WorkspaceTab::Query(q) => q.pinned,
+            WorkspaceTab::QueryDesigner(d) => d.pinned,
         }
     }
 
@@ -510,6 +783,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.pinned = pinned,
             WorkspaceTab::Query(q) => q.pinned = pinned,
+            WorkspaceTab::QueryDesigner(d) => d.pinned = pinned,
         }
     }
 
@@ -517,6 +791,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.color,
             WorkspaceTab::Query(q) => q.color,
+            WorkspaceTab::QueryDesigner(d) => d.color,
         }
     }
 
@@ -524,6 +799,7 @@ impl WorkspaceTab {
         match self {
             WorkspaceTab::Table(t) => t.color = color,
             WorkspaceTab::Query(q) => q.color = color,
+            WorkspaceTab::QueryDesigner(d) => d.color = color,
         }
     }
 
@@ -532,7 +808,223 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => {
                 t.change_count() + t.detail.as_ref().map_or(0, |d| d.change_count())
             }
-            WorkspaceTab::Query(_) => 0,
+            WorkspaceTab::Query(_) | WorkspaceTab::QueryDesigner(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustdb_drivers::sqlite::SqliteDriver;
+
+    fn sample_tab() -> TableTab {
+        let mut id_col = ColumnInfo::named("id", "INTEGER");
+        id_col.is_primary_key = true;
+        let name_col = ColumnInfo::named("name", "TEXT");
+        let table = TableInfo {
+            schema: None,
+            name: "users".into(),
+            is_view: false,
+            columns: vec![id_col, name_col],
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        let target = Target {
+            key: SessionKey {
+                conn_id: "c1".into(),
+                database: String::new(),
+            },
+            driver: Arc::new(SqliteDriver::new(":memory:")),
+            kind: DbKind::Sqlite,
+            read_only: false,
+        };
+        let mut tab = TableTab::new(1, target, table);
+        tab.rows = vec![
+            vec![CellValue::Int(1), CellValue::Text("Alice".into())],
+            vec![CellValue::Int(2), CellValue::Text("Bob".into())],
+        ];
+        tab
+    }
+
+    #[test]
+    fn undo_redo_existing_cell_edit() {
+        let mut tab = sample_tab();
+        assert!(!tab.can_undo());
+        assert!(!tab.can_redo());
+        assert!(!tab.undo());
+        assert!(!tab.redo());
+
+        // No-op edit returns None.
+        assert!(tab.set_value_recorded(0, 1, CellValue::Text("Alice".into())).is_none());
+
+        let d1 = tab
+            .set_value_recorded(0, 1, CellValue::Text("Alicia".into()))
+            .expect("first edit delta");
+        tab.record_undo(d1);
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alicia".into()));
+        assert!(tab.can_undo());
+        assert!(!tab.can_redo());
+
+        let d2 = tab
+            .set_value_recorded(0, 1, CellValue::Text("Alice".into()))
+            .expect("revert-to-original delta");
+        tab.record_undo(d2);
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alice".into()));
+        assert!(!tab.has_changes());
+
+        assert!(tab.undo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alicia".into()));
+        assert!(tab.can_redo());
+
+        assert!(tab.undo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alice".into()));
+        assert!(!tab.can_undo());
+
+        assert!(tab.redo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alicia".into()));
+
+        // New edit clears redo stack.
+        let d3 = tab
+            .set_value_recorded(0, 1, CellValue::Text("Eve".into()))
+            .expect("new edit");
+        tab.record_undo(d3);
+        assert!(!tab.can_redo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Eve".into()));
+    }
+
+    #[test]
+    fn undo_redo_inserted_row_and_delete_inserted() {
+        let mut tab = sample_tab();
+        let new_row = vec![None, Some(CellValue::Text("Charlie".into()))];
+        tab.inserted.insert(0, new_row.clone());
+        tab.record_undo(ChangeDelta::InsertRow {
+            row: 0,
+            values: new_row,
+        });
+        assert_eq!(tab.inserted.len(), 1);
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Charlie".into()));
+
+        let edit_inserted = tab
+            .set_value_recorded(0, 1, CellValue::Text("Chuck".into()))
+            .expect("edit inserted");
+        tab.record_undo(edit_inserted);
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Chuck".into()));
+
+        let removed = tab.inserted.remove(0);
+        tab.record_undo(ChangeDelta::DeleteInserted {
+            row: 0,
+            values: removed,
+        });
+        assert!(tab.inserted.is_empty());
+
+        // Undo delete -> restored with "Chuck"
+        assert!(tab.undo());
+        assert_eq!(tab.inserted.len(), 1);
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Chuck".into()));
+
+        // Undo edit -> "Charlie"
+        assert!(tab.undo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Charlie".into()));
+
+        // Undo insert -> empty
+        assert!(tab.undo());
+        assert!(tab.inserted.is_empty());
+
+        // Redo all 3
+        assert!(tab.redo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Charlie".into()));
+        assert!(tab.redo());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Chuck".into()));
+        assert!(tab.redo());
+        assert!(tab.inserted.is_empty());
+    }
+
+    #[test]
+    fn undo_redo_toggle_deleted_row() {
+        let mut tab = sample_tab();
+        tab.deleted.insert(1);
+        tab.record_undo(ChangeDelta::ToggleDeleted {
+            row: 1,
+            was_deleted: false,
+        });
+        assert!(tab.deleted.contains(&1));
+
+        assert!(tab.undo());
+        assert!(!tab.deleted.contains(&1));
+
+        assert!(tab.redo());
+        assert!(tab.deleted.contains(&1));
+
+        // Now undelete row 1
+        tab.deleted.remove(&1);
+        tab.record_undo(ChangeDelta::ToggleDeleted {
+            row: 1,
+            was_deleted: true,
+        });
+        assert!(!tab.deleted.contains(&1));
+
+        assert!(tab.undo());
+        assert!(tab.deleted.contains(&1));
+        assert!(tab.redo());
+        assert!(!tab.deleted.contains(&1));
+    }
+
+    #[test]
+    fn undo_redo_batch() {
+        let mut tab = sample_tab();
+        let row_vals = vec![None, Some(CellValue::Text("New".into()))];
+        tab.inserted.insert(0, row_vals.clone());
+        let d_insert = ChangeDelta::InsertRow {
+            row: 0,
+            values: row_vals,
+        };
+        // Display row 1 is now existing row 0 ("Alice")
+        let d_edit = tab
+            .set_value_recorded(1, 1, CellValue::Text("Alice2".into()))
+            .expect("edit existing");
+        tab.deleted.insert(1);
+        let d_del = ChangeDelta::ToggleDeleted {
+            row: 1,
+            was_deleted: false,
+        };
+        tab.record_undo(ChangeDelta::Batch(vec![d_insert, d_edit, d_del]));
+
+        assert_eq!(tab.inserted.len(), 1);
+        assert_eq!(tab.value(1, 1), &CellValue::Text("Alice2".into()));
+        assert!(tab.deleted.contains(&1));
+
+        assert!(tab.undo());
+        assert!(tab.inserted.is_empty());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alice".into()));
+        assert!(!tab.deleted.contains(&1));
+        assert!(!tab.has_changes());
+
+        assert!(tab.redo());
+        assert_eq!(tab.inserted.len(), 1);
+        assert_eq!(tab.value(1, 1), &CellValue::Text("Alice2".into()));
+        assert!(tab.deleted.contains(&1));
+    }
+
+    #[test]
+    fn discard_changes_clears_undo_and_redo() {
+        let mut tab = sample_tab();
+        let d1 = tab
+            .set_value_recorded(0, 1, CellValue::Text("X".into()))
+            .unwrap();
+        tab.record_undo(d1);
+        let d2 = tab
+            .set_value_recorded(0, 1, CellValue::Text("Y".into()))
+            .unwrap();
+        tab.record_undo(d2);
+        assert!(tab.undo());
+        assert!(tab.can_undo());
+        assert!(tab.can_redo());
+
+        tab.discard_changes();
+        assert!(!tab.can_undo());
+        assert!(!tab.can_redo());
+        assert!(!tab.has_changes());
+        assert_eq!(tab.value(0, 1), &CellValue::Text("Alice".into()));
     }
 }
