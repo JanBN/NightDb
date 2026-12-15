@@ -16,6 +16,8 @@ pub enum CommandAction {
     NewConnection,
     NewQueryDesigner,
     ToggleExplorer,
+    ToggleObjectsSideBySide,
+    ToggleObjectsPanel,
     ToggleTablePanel,
     ToggleBothSidebars,
     ToggleSqlLog,
@@ -87,8 +89,20 @@ const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         action: CommandAction::ToggleExplorer,
-        label: "View: Toggle Explorer Sidebar",
+        label: "View: Toggle Explorer / Connections Sidebar",
         shortcut: "Ctrl+1",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::ToggleObjectsSideBySide,
+        label: "View: Pin Tables/Objects to Side Panel 2",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::ToggleObjectsPanel,
+        label: "View: Toggle Tables/Objects Side Panel",
+        shortcut: "Ctrl+3",
         requires_active_table: false,
     },
     CommandDef {

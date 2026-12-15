@@ -51,6 +51,8 @@ pub enum Icon {
     More,
     ExpandAll,
     CollapseAll,
+    DockSide,
+    DockBelow,
 }
 
 /// Paint a crisp 16x16 vector icon centered in `rect`.
@@ -327,6 +329,22 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             // Double chevrons pointing inward
             line(&[(-3.5, -4.5), (0.0, -1.2), (3.5, -4.5)]);
             line(&[(-3.5, 4.5), (0.0, 1.2), (3.5, 4.5)]);
+        }
+        Icon::DockSide => {
+            // Side-by-side split panel icon (right column highlighted)
+            let box_rect = Rect::from_center_size(c, vec2(12.0, 10.5));
+            painter.rect_stroke(box_rect, 1.5, s, egui::StrokeKind::Inside);
+            painter.line_segment([at(0.0, -5.0), at(0.0, 5.0)], thin);
+            let right_half = Rect::from_min_max(at(1.2, -3.8), at(4.8, 3.8));
+            painter.rect_filled(right_half, 0.8, color.gamma_multiply(0.45));
+        }
+        Icon::DockBelow => {
+            // Stacked top/bottom panel icon (bottom row highlighted)
+            let box_rect = Rect::from_center_size(c, vec2(12.0, 10.5));
+            painter.rect_stroke(box_rect, 1.5, s, egui::StrokeKind::Inside);
+            painter.line_segment([at(-5.8, 0.0), at(5.8, 0.0)], thin);
+            let bottom_half = Rect::from_min_max(at(-4.5, 1.2), at(4.5, 3.8));
+            painter.rect_filled(bottom_half, 0.8, color.gamma_multiply(0.45));
         }
     }
 }

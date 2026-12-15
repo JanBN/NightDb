@@ -87,6 +87,10 @@ pub enum SidebarAction {
     ClearMongoCollections(SessionKey, Vec<String>),
     DropMongoCollections(SessionKey, Vec<String>),
     DropMongoDatabase(SessionKey),
+    ToggleObjectsSideBySide,
+    HideConnectionsPanel,
+    HideObjectsPanel,
+    ShowConnectionsPanel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1693,6 +1697,7 @@ pub fn show(
                     view,
                     active,
                     open_tables,
+                    false,
                     actions,
                 );
             });
@@ -1747,6 +1752,8 @@ pub fn show(
             selected_source.as_ref(),
             active,
             open_tables,
+            false,
+            true,
             actions,
         );
     });
@@ -1755,6 +1762,93 @@ pub fn show(
         state.sidebar_focused = ui
             .input(|i| i.pointer.interact_pos().is_some_and(|pos| sidebar_rect.contains(pos)));
     }
+    handle_keyboard(ui, state, connections, sessions, catalog, selected_source.as_ref(), actions);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_connections_panel(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    connections: &[ConnectionConfig],
+    sessions: &HashMap<SessionKey, Session>,
+    catalog: &CatalogCache,
+    view: &mut ConnectionViewSettings,
+    active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
+    actions: &mut Vec<SidebarAction>,
+) -> Rect {
+    let rect = ui.available_rect_before_wrap();
+    ui.push_id("connections-pane-side", |ui| {
+        show_connections_pane(
+            ui,
+            state,
+            connections,
+            sessions,
+            catalog,
+            view,
+            active,
+            open_tables,
+            true,
+            actions,
+        );
+    });
+    rect
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_objects_panel(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    connections: &[ConnectionConfig],
+    sessions: &HashMap<SessionKey, Session>,
+    catalog: &CatalogCache,
+    view: &mut ConnectionViewSettings,
+    active: Option<&(SessionKey, String)>,
+    open_tables: &HashSet<(SessionKey, String)>,
+    connections_visible: bool,
+    actions: &mut Vec<SidebarAction>,
+) -> Rect {
+    let rect = ui.available_rect_before_wrap();
+    let selected_source = resolve_selected_source(state, connections, sessions);
+    ui.push_id("objects-pane-side", |ui| {
+        show_objects_pane(
+            ui,
+            state,
+            connections,
+            sessions,
+            catalog,
+            view,
+            selected_source.as_ref(),
+            active,
+            open_tables,
+            true,
+            connections_visible,
+            actions,
+        );
+    });
+    rect
+}
+
+pub fn update_focus_for_rects(ui: &Ui, state: &mut SidebarState, rects: &[Rect]) {
+    if ui.input(|i| i.pointer.any_pressed()) {
+        state.sidebar_focused = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .is_some_and(|pos| rects.iter().any(|r| r.contains(pos)))
+        });
+    }
+}
+
+pub fn handle_keyboard(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    connections: &[ConnectionConfig],
+    sessions: &HashMap<SessionKey, Session>,
+    catalog: &CatalogCache,
+    selected_source: Option<&SessionKey>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let selected_source = selected_source.cloned().or_else(|| resolve_selected_source(state, connections, sessions));
     if state.sidebar_focused && !ui.ctx().egui_wants_keyboard_input() {
         let is_mongo_conn = |conn_id: &str| {
             connections
@@ -1898,6 +1992,7 @@ fn section_header(
     id_salt: &str,
     title: &str,
     open: bool,
+    collapsible: bool,
     add_actions: impl FnOnce(&mut Ui),
 ) -> bool {
     let p = Palette::of(ui);
@@ -1911,7 +2006,7 @@ fn section_header(
             let title_rect = ui.available_rect_before_wrap();
             if title_rect.width() > 4.0 {
                 let id = ui.make_persistent_id(id_salt);
-                let hovered = ui.rect_contains_pointer(title_rect);
+                let hovered = collapsible && ui.rect_contains_pointer(title_rect);
                 if hovered {
                     ui.painter().rect_filled(title_rect, Radius::SM, p.hover);
                 }
@@ -1921,19 +2016,23 @@ fn section_header(
                         .max_rect(title_rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
-                        let (chev_rect, _) =
-                            ui.allocate_exact_size(vec2(14.0, HEADER_H), Sense::hover());
-                        let icon = if open {
-                            Icon::ChevronDown
+                        if collapsible {
+                            let (chev_rect, _) =
+                                ui.allocate_exact_size(vec2(14.0, HEADER_H), Sense::hover());
+                            let icon = if open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            };
+                            widgets::paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(chev_rect.center(), vec2(12.0, 12.0)),
+                                icon,
+                                text_color,
+                            );
                         } else {
-                            Icon::ChevronRight
-                        };
-                        widgets::paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(chev_rect.center(), vec2(12.0, 12.0)),
-                            icon,
-                            text_color,
-                        );
+                            ui.add_space(4.0);
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(title)
@@ -1945,9 +2044,11 @@ fn section_header(
                         );
                     },
                 );
-                let resp = ui.interact(title_rect, id, Sense::click()).pointer();
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
-                toggled = resp.clicked();
+                if collapsible {
+                    let resp = ui.interact(title_rect, id, Sense::click()).pointer();
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+                    toggled = resp.clicked();
+                }
             }
         },
     );
@@ -1964,6 +2065,7 @@ fn show_connections_pane(
     view: &mut ConnectionViewSettings,
     active: Option<&(SessionKey, String)>,
     open_tables: &HashSet<(SessionKey, String)>,
+    docked_side: bool,
     actions: &mut Vec<SidebarAction>,
 ) {
     let p = Palette::of(ui);
@@ -1971,8 +2073,12 @@ fn show_connections_pane(
         ui,
         "connections-header",
         "CONNECTIONS",
-        state.connections_open,
+        state.connections_open || docked_side,
+        !docked_side,
         |ui| {
+            if docked_side && widgets::icon_button(ui, Icon::Close, "Hide Connections panel").clicked() {
+                actions.push(SidebarAction::HideConnectionsPanel);
+            }
             if widgets::icon_button(ui, Icon::Plus, "New connection").clicked() {
                 actions.push(SidebarAction::NewConnection);
             }
@@ -2208,7 +2314,7 @@ fn show_connections_pane(
         state.connections_open = !state.connections_open;
     }
 
-    if !state.connections_open {
+    if !docked_side && !state.connections_open {
         return;
     }
 
@@ -2313,6 +2419,8 @@ fn show_objects_pane(
     selected_source: Option<&SessionKey>,
     active: Option<&(SessionKey, String)>,
     open_tables: &HashSet<(SessionKey, String)>,
+    docked_side: bool,
+    connections_visible: bool,
     actions: &mut Vec<SidebarAction>,
 ) {
     let p = Palette::of(ui);
@@ -2320,8 +2428,19 @@ fn show_objects_pane(
         ui,
         "objects-header",
         "TABLES, VIEWS, FUNCTIONS",
-        state.objects_open,
+        state.objects_open || docked_side,
+        !docked_side,
         |ui| {
+            if docked_side {
+                if widgets::icon_button(ui, Icon::Close, "Hide Tables/Objects panel").clicked() {
+                    actions.push(SidebarAction::HideObjectsPanel);
+                }
+                if widgets::icon_button(ui, Icon::DockBelow, "Dock below Connections").clicked() {
+                    actions.push(SidebarAction::ToggleObjectsSideBySide);
+                }
+            } else if widgets::icon_button(ui, Icon::DockSide, "Pin to side panel 2").clicked() {
+                actions.push(SidebarAction::ToggleObjectsSideBySide);
+            }
             if let Some(key) = selected_source {
                 if widgets::icon_button(ui, Icon::Refresh, "Refresh objects").clicked() {
                     actions.push(SidebarAction::Refresh(key.clone()));
@@ -2344,7 +2463,7 @@ fn show_objects_pane(
         state.objects_open = !state.objects_open;
     }
 
-    if !state.objects_open {
+    if !docked_side && !state.objects_open {
         return;
     }
 
@@ -2352,7 +2471,7 @@ fn show_objects_pane(
         let label = source_label(key, connections);
         if !label.is_empty() {
             let conn = connections.iter().find(|c| c.id == key.conn_id);
-            ui.horizontal(|ui| {
+            let row_resp = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if let Some(c) = conn {
                     let eff_col =
@@ -2373,6 +2492,26 @@ fn show_objects_pane(
                 }
                 ui.label(RichText::new(label).size(TextSize::XS).color(p.accent));
             });
+            if docked_side && !connections_visible {
+                let click_resp = ui
+                    .interact(
+                        row_resp.response.rect,
+                        ui.make_persistent_id("objects-source-pill"),
+                        Sense::click(),
+                    )
+                    .pointer()
+                    .on_hover_text("Click to show Connections panel");
+                if click_resp.hovered() {
+                    ui.painter().rect_filled(
+                        row_resp.response.rect.expand2(vec2(4.0, 1.0)),
+                        Radius::SM,
+                        p.hover,
+                    );
+                }
+                if click_resp.clicked() {
+                    actions.push(SidebarAction::ShowConnectionsPanel);
+                }
+            }
         }
     }
 

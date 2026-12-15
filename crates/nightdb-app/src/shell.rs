@@ -109,6 +109,96 @@ impl NightDbApp {
                 .size_range(220.0..=440.0)
                 .frame(bar(p, 10, 10))
                 .show(ui, |ui| self.themes_sidebar_ui(ui));
+        } else if self.sidebar_objects_side {
+            if self.show_sidebar || self.show_objects_sidebar {
+                let mut actions = Vec::new();
+                let mut panel_rects = Vec::new();
+                let mut drop_rect = None;
+                let active = self.active_tab.and_then(|id| {
+                    self.tabs.iter().find_map(|t| match t {
+                        WorkspaceTab::Table(t) if t.id == id => {
+                            Some((t.target.key.clone(), t.table.display_name()))
+                        }
+                        _ => None,
+                    })
+                });
+                let open_tables: HashSet<(SessionKey, String)> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| match t {
+                        WorkspaceTab::Table(t) => {
+                            Some((t.target.key.clone(), t.table.display_name()))
+                        }
+                        WorkspaceTab::Query(q) if q.target.kind == DbKind::Mongo => {
+                            Some((q.target.key.clone(), q.title.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                if self.show_sidebar {
+                    let conn_panel = egui::Panel::left("explorer-connections")
+                        .default_size(240.0)
+                        .size_range(180.0..=480.0)
+                        .resizable(true)
+                        .frame(bar(p, 8, 8))
+                        .show(ui, |ui| {
+                            let r = sidebar::show_connections_panel(
+                                ui,
+                                &mut self.sidebar,
+                                &self.connections,
+                                &self.sessions,
+                                &self.catalog,
+                                &mut self.settings.connection_view,
+                                active.as_ref(),
+                                &open_tables,
+                                &mut actions,
+                            );
+                            panel_rects.push(r);
+                        });
+                    drop_rect = Some(conn_panel.response.rect);
+                }
+
+                if self.show_objects_sidebar {
+                    egui::Panel::left("explorer-objects")
+                        .default_size(250.0)
+                        .size_range(180.0..=520.0)
+                        .resizable(true)
+                        .frame(bar(p, 8, 8))
+                        .show(ui, |ui| {
+                            let r = sidebar::show_objects_panel(
+                                ui,
+                                &mut self.sidebar,
+                                &self.connections,
+                                &self.sessions,
+                                &self.catalog,
+                                &mut self.settings.connection_view,
+                                active.as_ref(),
+                                &open_tables,
+                                self.show_sidebar,
+                                &mut actions,
+                            );
+                            panel_rects.push(r);
+                        });
+                }
+
+                sidebar::update_focus_for_rects(ui, &mut self.sidebar, &panel_rects);
+                sidebar::handle_keyboard(
+                    ui,
+                    &mut self.sidebar,
+                    &self.connections,
+                    &self.sessions,
+                    &self.catalog,
+                    None,
+                    &mut actions,
+                );
+                for action in actions {
+                    self.sidebar_action(action);
+                }
+                if let Some(rect) = drop_rect {
+                    self.handle_explorer_file_drop(&ctx, rect, p);
+                }
+            }
         } else if self.show_sidebar {
             let mut actions = Vec::new();
             let explorer = egui::Panel::left("explorer")
@@ -284,12 +374,35 @@ impl NightDbApp {
             CommandAction::ToggleExplorer => {
                 self.show_sidebar = !self.show_sidebar;
             }
+            CommandAction::ToggleObjectsSideBySide => {
+                self.sidebar_objects_side = !self.sidebar_objects_side;
+                if self.sidebar_objects_side {
+                    self.show_objects_sidebar = true;
+                } else {
+                    self.show_sidebar = true;
+                    self.sidebar.objects_open = true;
+                }
+            }
+            CommandAction::ToggleObjectsPanel => {
+                if !self.sidebar_objects_side {
+                    self.sidebar_objects_side = true;
+                    self.show_objects_sidebar = true;
+                } else {
+                    self.show_objects_sidebar = !self.show_objects_sidebar;
+                }
+            }
             CommandAction::ToggleTablePanel => {
                 self.show_table_panel = !self.show_table_panel;
             }
             CommandAction::ToggleBothSidebars => {
-                let show = !(self.show_sidebar && self.show_table_panel);
+                let all_shown = self.show_sidebar
+                    && self.show_table_panel
+                    && (!self.sidebar_objects_side || self.show_objects_sidebar);
+                let show = !all_shown;
                 self.show_sidebar = show;
+                if self.sidebar_objects_side {
+                    self.show_objects_sidebar = show;
+                }
                 self.show_table_panel = show;
             }
             CommandAction::ToggleSqlLog => {
@@ -299,7 +412,11 @@ impl NightDbApp {
                 self.inspector.open = !self.inspector.open;
             }
             CommandAction::FocusExplorerSearch => {
-                self.show_sidebar = true;
+                if self.sidebar_objects_side {
+                    self.show_objects_sidebar = true;
+                } else {
+                    self.show_sidebar = true;
+                }
                 self.sidebar.focus_search = true;
             }
             CommandAction::ZoomIn => {
@@ -389,13 +506,31 @@ impl NightDbApp {
         if pressed(Modifiers::COMMAND, Key::Num2) {
             self.show_table_panel = !self.show_table_panel;
         }
+        if pressed(Modifiers::COMMAND, Key::Num3) {
+            if !self.sidebar_objects_side {
+                self.sidebar_objects_side = true;
+                self.show_objects_sidebar = true;
+            } else {
+                self.show_objects_sidebar = !self.show_objects_sidebar;
+            }
+        }
         if pressed(Modifiers::COMMAND, Key::B) {
-            let show = !(self.show_sidebar && self.show_table_panel);
+            let all_shown = self.show_sidebar
+                && self.show_table_panel
+                && (!self.sidebar_objects_side || self.show_objects_sidebar);
+            let show = !all_shown;
             self.show_sidebar = show;
+            if self.sidebar_objects_side {
+                self.show_objects_sidebar = show;
+            }
             self.show_table_panel = show;
         }
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
-            self.show_sidebar = true;
+            if self.sidebar_objects_side {
+                self.show_objects_sidebar = true;
+            } else {
+                self.show_sidebar = true;
+            }
             self.sidebar.focus_search = true;
         }
         if pressed(Modifiers::COMMAND, Key::T) {
@@ -618,12 +753,33 @@ impl NightDbApp {
             };
 
             let explorer = self.show_sidebar && !themes;
-            if item(ui, Icon::Database, explorer, "Explorer (Ctrl+1)") {
+            let explorer_tip = if self.sidebar_objects_side {
+                "Connections (Ctrl+1)"
+            } else {
+                "Explorer (Ctrl+1)"
+            };
+            if item(ui, Icon::Database, explorer, explorer_tip) {
                 if themes {
                     self.close_themes_browser(&ui.ctx().clone());
                     self.show_sidebar = true;
                 } else {
                     self.show_sidebar = !self.show_sidebar;
+                }
+            }
+            if self.sidebar_objects_side {
+                let objects = self.show_objects_sidebar && !themes;
+                if item(
+                    ui,
+                    Icon::Table,
+                    objects,
+                    "Tables, Views & Collections (Ctrl+3)",
+                ) {
+                    if themes {
+                        self.close_themes_browser(&ui.ctx().clone());
+                        self.show_objects_sidebar = true;
+                    } else {
+                        self.show_objects_sidebar = !self.show_objects_sidebar;
+                    }
                 }
             }
             let panel = self.show_table_panel && !themes;
@@ -1820,6 +1976,24 @@ impl NightDbApp {
                         );
                     }
                 }
+            }
+            SidebarAction::ToggleObjectsSideBySide => {
+                self.sidebar_objects_side = !self.sidebar_objects_side;
+                if self.sidebar_objects_side {
+                    self.show_objects_sidebar = true;
+                } else {
+                    self.show_sidebar = true;
+                    self.sidebar.objects_open = true;
+                }
+            }
+            SidebarAction::HideConnectionsPanel => {
+                self.show_sidebar = false;
+            }
+            SidebarAction::HideObjectsPanel => {
+                self.show_objects_sidebar = false;
+            }
+            SidebarAction::ShowConnectionsPanel => {
+                self.show_sidebar = true;
             }
         }
     }

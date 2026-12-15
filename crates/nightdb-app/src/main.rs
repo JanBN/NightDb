@@ -113,6 +113,10 @@ pub struct NightDbApp {
     pub history: History,
     pub sql_log: Vec<SqlLogEntry>,
     pub show_sidebar: bool,
+    /// Whether the Tables/Objects pane is pinned as a separate side panel 2 next to Connections.
+    pub sidebar_objects_side: bool,
+    /// Whether the separate Objects side panel 2 is visible when `sidebar_objects_side` is true.
+    pub show_objects_sidebar: bool,
     /// The columns / filters / references sidebar of table tabs.
     pub show_table_panel: bool,
     pub table_panel_width: f32,
@@ -201,6 +205,8 @@ impl NightDbApp {
             history: History::load(),
             sql_log: Vec::new(),
             show_sidebar: true,
+            sidebar_objects_side: false,
+            show_objects_sidebar: true,
             show_table_panel: true,
             table_panel_width: 250.0,
             show_sql_log: false,

@@ -32,6 +32,8 @@ pub struct WorkspaceSnapshot {
     pub active_tab: Option<usize>,
     pub query_count: u32,
     pub show_sidebar: bool,
+    pub sidebar_objects_side: bool,
+    pub show_objects_sidebar: bool,
     pub show_table_panel: bool,
     pub show_sql_log: bool,
     pub inspector_open: bool,
@@ -54,6 +56,8 @@ impl Default for WorkspaceSnapshot {
             active_tab: None,
             query_count: 0,
             show_sidebar: true,
+            sidebar_objects_side: false,
+            show_objects_sidebar: true,
             show_table_panel: true,
             show_sql_log: false,
             inspector_open: false,
@@ -246,6 +250,8 @@ impl NightDbApp {
             active_tab,
             query_count: self.query_count,
             show_sidebar: self.show_sidebar,
+            sidebar_objects_side: self.sidebar_objects_side,
+            show_objects_sidebar: self.show_objects_sidebar,
             show_table_panel: self.show_table_panel,
             show_sql_log: self.show_sql_log,
             inspector_open: self.inspector.open,
@@ -276,6 +282,8 @@ impl NightDbApp {
 
     pub fn restore_workspace(&mut self, snapshot: WorkspaceSnapshot) {
         self.show_sidebar = snapshot.show_sidebar;
+        self.sidebar_objects_side = snapshot.sidebar_objects_side;
+        self.show_objects_sidebar = snapshot.show_objects_sidebar;
         self.show_table_panel = snapshot.show_table_panel;
         self.show_sql_log = snapshot.show_sql_log;
         self.inspector.open = snapshot.inspector_open;
@@ -579,6 +587,8 @@ mod tests {
             active_tab: Some(1),
             query_count: 3,
             show_sidebar: true,
+            sidebar_objects_side: true,
+            show_objects_sidebar: false,
             show_table_panel: false,
             show_sql_log: true,
             inspector_open: true,
@@ -600,6 +610,8 @@ mod tests {
         assert_eq!(parsed.window_size, Some([1280.0, 800.0]));
         assert_eq!(parsed.window_pos, Some([100.0, 50.0]));
         assert!(!parsed.show_table_panel);
+        assert!(parsed.sidebar_objects_side);
+        assert!(!parsed.show_objects_sidebar);
         assert!(parsed.show_sql_log);
         assert!(parsed.inspector_open);
     }
