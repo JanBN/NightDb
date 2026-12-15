@@ -2046,7 +2046,7 @@ fn show_connections_pane(
                     actions.push(SidebarAction::ExportConnections);
                     ui.close();
                 }
-                if ui.button("Import connections (JSON)…").clicked() {
+                if ui.button("Import connections…").clicked() {
                     actions.push(SidebarAction::ImportConnections);
                     ui.close();
                 }
@@ -2212,13 +2212,26 @@ fn show_connections_pane(
         return;
     }
 
-    search_field(
-        ui,
-        conn_search_id(),
-        &mut state.conn_search,
-        "Search connections, databases…",
-        None,
-    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let search_w = (ui.available_width() - 32.0).max(80.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(search_w, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                search_field(
+                    ui,
+                    conn_search_id(),
+                    &mut state.conn_search,
+                    "Search connections, databases…",
+                    None,
+                );
+            },
+        );
+        if widgets::icon_button(ui, Icon::Download, "Import connections…").clicked() {
+            actions.push(SidebarAction::ImportConnections);
+        }
+    });
     if state.conn_search != state.last_conn_search {
         state.last_conn_search = state.conn_search.clone();
         state.conn_search_collapsed.clear();
@@ -2255,6 +2268,10 @@ fn show_connections_pane(
 
     if connections.is_empty() {
         ui.label(RichText::new("No connections yet").color(p.text_dim));
+        ui.add_space(Space::XS);
+        if ui.button("Import connections…").pointer().clicked() {
+            actions.push(SidebarAction::ImportConnections);
+        }
         return;
     }
 

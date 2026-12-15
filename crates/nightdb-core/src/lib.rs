@@ -1,5 +1,6 @@
 pub mod changes;
 pub mod conn_crypto;
+pub mod conn_importers;
 pub mod conn_transfer;
 pub mod driver;
 pub mod er_diagram;

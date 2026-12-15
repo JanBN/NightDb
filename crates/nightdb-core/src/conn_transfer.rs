@@ -56,6 +56,44 @@ pub enum ImportFormat {
     RustDbEncrypted,
     RustDbPlainJson,
     MongoUriList,
+    SqlUriList,
+    DBeaverJson,
+    DataGripXml,
+    PgAdminJson,
+    MongoCompassJson,
+    BeekeeperJson,
+    TablePlusPlist,
+    VsCodeSettingsJson,
+    HeidiSqlTxt,
+    NavicatNcx,
+    MySqlWorkbenchXml,
+    SsmsRegSrvrXml,
+    EnvOrComposeFile,
+}
+
+impl ImportFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportFormat::DbGateZip => "DbGate ZIP (dbgateconfig.zip)",
+            ImportFormat::NoSqlBoosterJson => "NoSQLBooster JSON",
+            ImportFormat::RustDbEncrypted => "NightDB Encrypted Backup",
+            ImportFormat::RustDbPlainJson => "NightDB JSON",
+            ImportFormat::MongoUriList => "MongoDB URI List",
+            ImportFormat::SqlUriList => "Database URI List",
+            ImportFormat::DBeaverJson => "DBeaver (data-sources.json / .dbp)",
+            ImportFormat::DataGripXml => "JetBrains DataGrip (dataSources.xml)",
+            ImportFormat::PgAdminJson => "pgAdmin 4 (servers.json)",
+            ImportFormat::MongoCompassJson => "MongoDB Compass JSON",
+            ImportFormat::BeekeeperJson => "Beekeeper Studio JSON",
+            ImportFormat::TablePlusPlist => "TablePlus (Plist / JSON)",
+            ImportFormat::VsCodeSettingsJson => "Azure Data Studio / VS Code JSON",
+            ImportFormat::HeidiSqlTxt => "HeidiSQL Settings (.txt)",
+            ImportFormat::NavicatNcx => "Navicat (.ncx XML)",
+            ImportFormat::MySqlWorkbenchXml => "MySQL Workbench (connections.xml)",
+            ImportFormat::SsmsRegSrvrXml => "SSMS Registered Servers (.regsrvr)",
+            ImportFormat::EnvOrComposeFile => ".env / Docker Compose",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,54 +237,35 @@ pub fn import_connections_bytes(
     passphrase: Option<&str>,
 ) -> Result<ImportedBundle, TransferError> {
     if bytes.starts_with(b"PK\x03\x04") {
+        if let Some(bundle) = crate::conn_importers::try_import_zip_other(bytes)? {
+            return Ok(bundle);
+        }
         return import_dbgate_zip(bytes);
     }
 
     let text = std::str::from_utf8(bytes)
         .map_err(|_| TransferError::InvalidArchive("file is neither a ZIP nor UTF-8 text".into()))?;
-    let trimmed = text.trim();
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
 
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        let val: Value = serde_json::from_str(trimmed)?;
+        // Fallback to JSONC (comments + trailing commas, e.g. VS Code settings.json)
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(orig_err) => {
+                let stripped = crate::conn_importers::strip_jsonc(trimmed);
+                serde_json::from_str(&stripped).map_err(|_| orig_err)?
+            }
+        };
         return import_json_value(val, passphrase);
     }
 
-    // Fallback: scan lines for mongodb:// or mongodb+srv:// URIs.
-    let mut connections = Vec::new();
-    let mut pending_name: Option<String> = None;
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if let Some(comment) = l.strip_prefix("//") {
-            pending_name = Some(comment.trim().to_string());
-            continue;
-        }
-        let lower = l.to_ascii_lowercase();
-        if lower.starts_with("mongodb://") || lower.starts_with("mongodb+srv://") {
-            let mut conn = parse_mongo_uri_basic(l);
-            if let Some(name) = pending_name.take()
-                && !name.is_empty()
-            {
-                conn.name = name;
-            }
-            connections.push(conn);
-        } else {
-            pending_name = None;
-        }
+    if let Some(bundle) = crate::conn_importers::try_import_text_other(trimmed)? {
+        return Ok(bundle);
     }
 
-    if connections.is_empty() {
-        return Err(TransferError::InvalidArchive(
-            "unrecognized file format".into(),
-        ));
-    }
-
-    Ok(ImportedBundle {
-        source_format: ImportFormat::MongoUriList,
-        connections,
-        app_config: None,
-        history: None,
-        warnings: Vec::new(),
-    })
+    Err(TransferError::InvalidArchive(
+        "unrecognized file format".into(),
+    ))
 }
 
 /// Import connections from a file path on disk.
@@ -286,6 +305,11 @@ fn import_json_value(val: Value, passphrase: Option<&str>) -> Result<ImportedBun
             history: bundle.history,
             warnings: Vec::new(),
         });
+    }
+
+    // 2.5 Popular third-party JSON formats (DBeaver, pgAdmin, Compass, Beekeeper, TablePlus, VS Code)
+    if let Some(bundle) = crate::conn_importers::try_import_json_other(&val)? {
+        return Ok(bundle);
     }
 
     // 3. NoSQLBooster object export

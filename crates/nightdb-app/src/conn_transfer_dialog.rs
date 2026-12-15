@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, RichText};
 use nightdb_core::conn_transfer::{
-    ConflictStrategy, ExportFormat, ExportOptions, ImportFormat, ImportedBundle, TransferError,
+    ConflictStrategy, ExportFormat, ExportOptions, ImportedBundle, TransferError,
     connection_to_uri, import_connections_bytes,
 };
 use nightdb_core::model::{ConnectionConfig, DbKind};
@@ -61,6 +61,10 @@ pub struct ImportConnectionsModal {
     pub bundle: Option<ImportedBundle>,
     pub selected_indices: HashSet<usize>,
     pub conflict_strategy: ConflictStrategy,
+    pub search: String,
+    pub paste_text: String,
+    pub show_paste_box: bool,
+    pub show_warnings: bool,
     pub error: Option<String>,
 }
 
@@ -75,12 +79,35 @@ impl Default for ImportConnectionsModal {
             bundle: None,
             selected_indices: HashSet::new(),
             conflict_strategy: ConflictStrategy::Skip,
+            search: String::new(),
+            paste_text: String::new(),
+            show_paste_box: false,
+            show_warnings: false,
             error: None,
         }
     }
 }
 
 impl ImportConnectionsModal {
+    pub fn open_empty(&mut self) {
+        self.open = true;
+        self.reset_source();
+    }
+
+    pub fn reset_source(&mut self) {
+        self.source_path = None;
+        self.raw_bytes.clear();
+        self.passphrase.clear();
+        self.needs_passphrase = false;
+        self.bundle = None;
+        self.selected_indices.clear();
+        self.search.clear();
+        self.paste_text.clear();
+        self.show_paste_box = false;
+        self.show_warnings = false;
+        self.error = None;
+    }
+
     pub fn open_from_bytes(&mut self, path: Option<PathBuf>, bytes: Vec<u8>) {
         self.open = true;
         self.source_path = path;
@@ -89,8 +116,30 @@ impl ImportConnectionsModal {
         self.needs_passphrase = false;
         self.bundle = None;
         self.selected_indices.clear();
+        self.search.clear();
+        self.show_paste_box = false;
+        self.show_warnings = false;
         self.error = None;
         self.try_parse();
+    }
+
+    pub fn pick_file_and_load(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Supported Connection Exports",
+                &[
+                    "json", "zip", "dbp", "xml", "plist", "ncx", "txt", "regsrvr", "env", "yml",
+                    "yaml",
+                ],
+            )
+            .add_filter("All Files", &["*"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => self.open_from_bytes(Some(path), bytes),
+                Err(e) => self.error = Some(format!("Could not read file: {e}")),
+            }
+        }
     }
 
     pub fn try_parse(&mut self) {
@@ -274,7 +323,7 @@ fn table_cell(
             .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    cell_ui.set_clip_rect(inner);
+    cell_ui.set_clip_rect(cell_ui.clip_rect().intersect(inner));
     add_contents(&mut cell_ui);
 }
 
@@ -684,17 +733,35 @@ pub fn show_import_modal(
         return ImportModalAction::None;
     }
 
+    // Handle OS drag-and-drop onto the window while the modal is open
+    let is_dragging_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+    if let Some(file) = dropped_files.into_iter().next() {
+        let path = file.path().to_path_buf();
+        match file.bytes() {
+            Ok(bytes) => state.open_from_bytes(Some(path), bytes),
+            Err(_) => match std::fs::read(&path) {
+                Ok(bytes) => state.open_from_bytes(Some(path), bytes),
+                Err(e) => state.error = Some(format!("Could not read dropped file: {e}")),
+            },
+        }
+    }
+
     let mut action = ImportModalAction::None;
     let mut close = false;
 
     let modal = egui::Modal::new(egui::Id::unique("import-connections-modal")).show(ctx, |ui| {
         let p = Palette::of(ui);
-        ui.set_min_width(680.0);
-        ui.set_max_width(780.0);
+        ui.set_min_width(620.0);
+        ui.set_max_width(740.0);
 
+        // Header
         ui.horizontal(|ui| {
+            let (icon_rect, _) =
+                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            widgets::paint_icon(ui.painter(), icon_rect, widgets::Icon::Download, p.accent);
             ui.label(
-                RichText::new("Import Connection Sessions")
+                RichText::new("Import Connections")
                     .size(TextSize::LG)
                     .strong(),
             );
@@ -702,65 +769,292 @@ pub fn show_import_modal(
                 if ui.small_button("✕").pointer().clicked() {
                     close = true;
                 }
-            });
-        });
-        if let Some(path) = &state.source_path {
-            ui.label(
-                RichText::new(path.display().to_string())
-                    .size(TextSize::SM)
-                    .color(p.text_dim),
-            );
-        }
-        ui.add_space(Space::SM);
-
-        if state.needs_passphrase {
-            ui.label("This backup is encrypted with Argon2id + AES-256-GCM. Enter passphrase:");
-            ui.horizontal(|ui| {
-                let resp = widgets::clearable_text_edit(
-                    ui,
-                    &mut state.passphrase,
-                    Some(280.0),
-                    |te| te.password(true),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if widgets::primary_button(ui, None, "Unlock").clicked() || enter {
-                    state.try_parse();
+                if state.bundle.is_some() || state.needs_passphrase {
+                    if ui.button("Clear").pointer().clicked() {
+                        state.reset_source();
+                    }
+                    if ui.button("Change File…").pointer().clicked() {
+                        state.pick_file_and_load();
+                    }
                 }
             });
+        });
+
+        ui.add_space(Space::SM);
+
+        // Dropzone (when no bundle is loaded yet and not awaiting passphrase)
+        if state.bundle.is_none() && !state.needs_passphrase {
+            let drop_fill = if is_dragging_file {
+                p.accent.linear_multiply(0.14)
+            } else {
+                p.bg
+            };
+            let drop_stroke = if is_dragging_file {
+                egui::Stroke::new(2.0, p.accent)
+            } else {
+                egui::Stroke::new(1.0, p.border)
+            };
+
+            let drop_resp = egui::Frame::NONE
+                .fill(drop_fill)
+                .stroke(drop_stroke)
+                .corner_radius(Radius::LG)
+                .inner_margin(egui::Margin::symmetric(20, 18))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (drop_icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        widgets::paint_icon(
+                            ui.painter(),
+                            drop_icon_rect,
+                            widgets::Icon::Download,
+                            if is_dragging_file { p.accent } else { p.text_dim },
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if is_dragging_file {
+                                "Drop file to inspect connections"
+                            } else {
+                                "Drag & drop a connection export file here"
+                            })
+                            .size(TextSize::MD)
+                            .strong()
+                            .color(if is_dragging_file { p.accent } else { p.text }),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Auto-detects format, previews connections, and lets you choose what to import.")
+                                .size(TextSize::SM)
+                                .color(p.text_dim),
+                        );
+                        ui.add_space(12.0);
+                    });
+
+                    // Action buttons centered cleanly
+                    ui.horizontal(|ui| {
+                        let btns_w = 290.0;
+                        ui.add_space(((ui.available_width() - btns_w) / 2.0).max(0.0));
+                        if widgets::primary_button(ui, Some(widgets::Icon::Folder), "Browse File…")
+                            .clicked()
+                        {
+                            state.pick_file_and_load();
+                        }
+                        if ui
+                            .button(if state.show_paste_box {
+                                "Hide Paste Area"
+                            } else {
+                                "Paste Text / URI / XML…"
+                            })
+                            .pointer()
+                            .clicked()
+                        {
+                            state.show_paste_box = !state.show_paste_box;
+                        }
+                    });
+
+                    ui.add_space(14.0);
+
+                    // Supported tools in 3 clean, non-wrapping rows
+                    let rows: [&[&str]; 3] = [
+                        &["DBeaver", "DataGrip", "pgAdmin 4", "TablePlus", "Beekeeper Studio"],
+                        &["HeidiSQL", "Navicat (.ncx)", "MySQL Workbench", "SSMS (.regsrvr)", "VS Code / ADS"],
+                        &["MongoDB Compass", ".env / Docker Compose", "DbGate", "NoSQLBooster", "NightDB"],
+                    ];
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        if r_idx > 0 {
+                            ui.add_space(5.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for tool in *row {
+                                egui::Frame::NONE
+                                    .fill(p.raised)
+                                    .stroke(egui::Stroke::new(1.0, p.border))
+                                    .corner_radius(Radius::SM)
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(*tool)
+                                                    .size(TextSize::XS)
+                                                    .color(p.text_dim),
+                                            )
+                                            .extend(),
+                                        );
+                                    });
+                            }
+                        });
+                    }
+                });
+
+            if drop_resp.response.hovered() && !is_dragging_file {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+
+            if state.show_paste_box {
+                ui.add_space(Space::SM);
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(Radius::MD)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Paste JSON, DataGrip XML, .env, docker-compose.yml, or connection URIs:")
+                                .size(TextSize::XS)
+                                .color(p.text_dim),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.paste_text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(4)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(ui, None, "Parse Pasted Content").clicked()
+                                && !state.paste_text.trim().is_empty()
+                            {
+                                let bytes = state.paste_text.as_bytes().to_vec();
+                                state.open_from_bytes(None, bytes);
+                            }
+                        });
+                    });
+            }
+        }
+
+        // Passphrase prompt for NightDB encrypted backups
+        if state.needs_passphrase {
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(Radius::MD)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label("This backup is encrypted with Argon2id + AES-256-GCM. Enter passphrase:");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let resp = widgets::clearable_text_edit(
+                            ui,
+                            &mut state.passphrase,
+                            Some(280.0),
+                            |te| te.password(true),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if widgets::primary_button(ui, None, "Unlock").clicked() || enter {
+                            state.try_parse();
+                        }
+                    });
+                });
         }
 
         if let Some(err) = &state.error {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).color(p.deleted));
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(p.deleted.linear_multiply(0.12))
+                .stroke(egui::Stroke::new(1.0, p.deleted))
+                .corner_radius(Radius::MD)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).size(TextSize::SM).color(p.deleted));
+                });
         }
 
+        // Parsed bundle preview & per-connection selection
         if let Some(bundle) = &state.bundle {
-            let fmt_label = match bundle.source_format {
-                ImportFormat::DbGateZip => "DbGate ZIP (dbgateconfig.zip)",
-                ImportFormat::NoSqlBoosterJson => "NoSQLBooster JSON",
-                ImportFormat::RustDbEncrypted => "NightDB Encrypted Backup",
-                ImportFormat::RustDbPlainJson => "NightDB JSON",
-                ImportFormat::MongoUriList => "MongoDB URI List",
-            };
+            let fmt_label = bundle.source_format.label();
             let total = bundle.connections.len();
             let selected_count = state.selected_indices.len();
+
+            // Detected source banner
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(Radius::MD)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_status_pill(ui, fmt_label, p.accent);
+                        if let Some(path) = &state.source_path {
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file");
+                            ui.label(
+                                RichText::new(fname)
+                                    .size(TextSize::SM)
+                                    .color(p.text)
+                                    .strong(),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{selected_count} of {total} selected"))
+                                    .size(TextSize::SM)
+                                    .color(p.text_dim),
+                            );
+                        });
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            // Search + quick select bar
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Detected: {fmt_label} — {total} connections"))
-                        .size(TextSize::SM)
-                        .color(p.accent),
-                );
+                widgets::clearable_text_edit(ui, &mut state.search, Some(220.0), |te| {
+                    te.hint_text("Filter connections…")
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{selected_count} of {total} selected"))
-                            .size(TextSize::SM)
-                            .color(p.text_dim),
-                    );
+                    if ui.small_button("New Only").pointer().clicked() {
+                        state.selected_indices = bundle
+                            .connections
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| {
+                                !existing
+                                    .iter()
+                                    .any(|e| e.id == c.id || (!c.name.is_empty() && e.name == c.name))
+                            })
+                            .map(|(idx, _)| idx)
+                            .collect();
+                    }
+                    if ui.small_button("None").pointer().clicked() {
+                        state.selected_indices.clear();
+                    }
+                    if ui.small_button("All").pointer().clicked() {
+                        state.selected_indices = (0..total).collect();
+                    }
                 });
             });
+
             ui.add_space(6.0);
 
-            let all_sel = total > 0 && selected_count == total;
+            let q = state.search.trim().to_ascii_lowercase();
+            let filtered_indices: Vec<usize> = bundle
+                .connections
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    c.name.to_ascii_lowercase().contains(&q)
+                        || c.host.to_ascii_lowercase().contains(&q)
+                        || c.database.to_ascii_lowercase().contains(&q)
+                        || c.kind.short_label().to_ascii_lowercase().contains(&q)
+                        || c.group.to_ascii_lowercase().contains(&q)
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            let all_filtered_sel = !filtered_indices.is_empty()
+                && filtered_indices
+                    .iter()
+                    .all(|idx| state.selected_indices.contains(idx));
 
             egui::Frame::NONE
                 .fill(p.bg)
@@ -769,7 +1063,7 @@ pub fn show_import_modal(
                 .inner_margin(0.0)
                 .show(ui, |ui| {
                     let table_w = ui.available_width();
-                    let col_type_w = 92.0;
+                    let col_type_w = 90.0;
                     let col_status_w = 84.0;
                     let scrollbar_reserve = 12.0;
                     let rem = (table_w - COL_CHECK_W - col_type_w - col_status_w - scrollbar_reserve)
@@ -790,12 +1084,16 @@ pub fn show_import_modal(
                     );
                     hdr_ui.spacing_mut().item_spacing.x = 0.0;
 
-                    let mut checked = all_sel;
+                    let mut checked = all_filtered_sel;
                     if table_checkbox_cell(&mut hdr_ui, COL_CHECK_W, TABLE_HDR_H, &mut checked) {
                         if checked {
-                            state.selected_indices = (0..total).collect();
+                            for idx in &filtered_indices {
+                                state.selected_indices.insert(*idx);
+                            }
                         } else {
-                            state.selected_indices.clear();
+                            for idx in &filtered_indices {
+                                state.selected_indices.remove(idx);
+                            }
                         }
                     }
                     table_header_label(&mut hdr_ui, col_name_w, "Name", p);
@@ -809,7 +1107,8 @@ pub fn show_import_modal(
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let row_w = ui.available_width();
-                            for (idx, c) in bundle.connections.iter().enumerate() {
+                            for (vis_idx, &idx) in filtered_indices.iter().enumerate() {
+                                let c = &bundle.connections[idx];
                                 let mut is_sel = state.selected_indices.contains(&idx);
                                 let exists = existing
                                     .iter()
@@ -820,7 +1119,7 @@ pub fn show_import_modal(
                                     egui::Sense::click(),
                                 );
                                 let hovered = row_resp.hovered();
-                                paint_table_row_bg(ui, row_rect, idx, hovered, p);
+                                paint_table_row_bg(ui, row_rect, vis_idx, hovered, p);
                                 if hovered {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
@@ -851,14 +1150,23 @@ pub fn show_import_modal(
                                 }
 
                                 table_cell(&mut row_ui, col_name_w, TABLE_ROW_H, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&c.name)
-                                                .size(TextSize::SM)
-                                                .color(p.text),
-                                        )
-                                        .truncate(),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&c.name)
+                                                    .size(TextSize::SM)
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if c.ssh.enabled {
+                                            draw_status_pill(ui, "SSH", p.text_dim);
+                                        }
+                                        if c.ssl {
+                                            draw_status_pill(ui, "TLS", p.text_dim);
+                                        }
+                                    });
                                 });
                                 table_cell(&mut row_ui, col_type_w, TABLE_ROW_H, |ui| {
                                     draw_type_cell(ui, c.kind, p);
@@ -886,12 +1194,44 @@ pub fn show_import_modal(
                 });
 
             if !bundle.warnings.is_empty() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("{} warning(s) while reading", bundle.warnings.len()))
-                        .size(TextSize::SM)
-                        .color(p.modified),
-                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let toggle_lbl = if state.show_warnings {
+                        format!("▼ {} warning(s)", bundle.warnings.len())
+                    } else {
+                        format!("▶ {} warning(s) while reading", bundle.warnings.len())
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_lbl)
+                                    .size(TextSize::SM)
+                                    .color(p.modified),
+                            )
+                            .frame(false),
+                        )
+                        .pointer()
+                        .clicked()
+                    {
+                        state.show_warnings = !state.show_warnings;
+                    }
+                });
+                if state.show_warnings {
+                    egui::Frame::NONE
+                        .fill(p.modified.linear_multiply(0.08))
+                        .stroke(egui::Stroke::new(1.0, p.modified.linear_multiply(0.4)))
+                        .corner_radius(Radius::SM)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            for w in &bundle.warnings {
+                                ui.label(
+                                    RichText::new(format!("• {w}"))
+                                        .size(TextSize::XS)
+                                        .color(p.text_dim),
+                                );
+                            }
+                        });
+                }
             }
 
             ui.add_space(Space::SM);

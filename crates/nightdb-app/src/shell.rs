@@ -1060,7 +1060,43 @@ impl NightDbApp {
                 RichText::new("Native database client for SQLite, PostgreSQL, MySQL, SQL Server and MongoDB")
                     .color(p.text_dim),
             );
-            ui.add_space(Space::LG);
+            ui.add_space(Space::MD);
+            let btn_font = egui::FontId::proportional(TextSize::SM);
+            let w1 = 16.0
+                + 15.0
+                + ui.painter()
+                    .layout_no_wrap("New connection…".into(), btn_font.clone(), p.text)
+                    .size()
+                    .x;
+            let w2 = 16.0
+                + 15.0
+                + ui.painter()
+                    .layout_no_wrap("Import connections…".into(), btn_font, p.text)
+                    .size()
+                    .x;
+            let row_w = w1 + ui.spacing().item_spacing.x + w2;
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                if widgets::icon_text_button(ui, Icon::Plus, "New connection…", false, None)
+                    .clicked()
+                {
+                    self.form = Some(ConnectionForm::new_connection());
+                }
+                if widgets::icon_text_button(
+                    ui,
+                    Icon::Download,
+                    "Import connections…",
+                    false,
+                    None,
+                )
+                .clicked()
+                {
+                    self.import_modal.open_empty();
+                }
+            });
+            if !self.connections.is_empty() {
+                ui.add_space(Space::MD);
+            }
             for config in self.connections.iter().take(8) {
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(360.0, 40.0), Sense::click());
@@ -1092,10 +1128,6 @@ impl NightDbApp {
                     connect = Some(config.id.clone());
                 }
                 ui.add_space(Space::XS);
-            }
-            ui.add_space(Space::SM);
-            if ui.button("New connection…").clicked() {
-                self.form = Some(ConnectionForm::new_connection());
             }
         });
         if let Some(conn_id) = connect {
@@ -1552,15 +1584,7 @@ impl NightDbApp {
                 self.export_modal.open_for(&self.connections);
             }
             SidebarAction::ImportConnections => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Connection Exports", &["zip", "json", "txt"])
-                    .pick_file()
-                {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => self.import_modal.open_from_bytes(Some(path), bytes),
-                        Err(e) => self.toast(true, format!("Could not read file: {e}")),
-                    }
-                }
+                self.import_modal.open_empty();
             }
             SidebarAction::SettingsChanged => {
                 self.settings.save();
@@ -2623,6 +2647,11 @@ impl NightDbApp {
                     return;
                 }
                 (config, true)
+            }
+            FormResult::ImportConnections => {
+                self.form = None;
+                self.import_modal.open_empty();
+                return;
             }
             FormResult::Save { config, connect } => (config, connect),
         };

@@ -145,6 +145,8 @@ pub enum FormResult {
     Test(ConnectionConfig),
     /// Create an empty SQLite file, then save and connect.
     CreateFile(ConnectionConfig),
+    /// Close the form and open the Import Connections modal.
+    ImportConnections,
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) {
@@ -177,6 +179,50 @@ fn password_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, show
     ui.end_row();
 }
 
+fn import_connections_button(ui: &mut Ui) -> egui::Response {
+    let p = Palette::of(ui);
+    let galley = ui.painter().layout_no_wrap(
+        "Import connections…".to_owned(),
+        semibold(TextSize::SM),
+        p.text,
+    );
+    let pad_x = 12.0;
+    let icon_size = 14.0;
+    let icon_gap = 6.0;
+    let w = pad_x * 2.0 + icon_size + icon_gap + galley.size().x;
+    let h = 28.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        p.accent.gamma_multiply(0.18)
+    } else {
+        p.accent.gamma_multiply(0.10)
+    };
+    let border = if hovered {
+        p.accent.gamma_multiply(0.75)
+    } else {
+        p.accent.gamma_multiply(0.45)
+    };
+    ui.painter().rect(
+        rect,
+        crate::theme::Radius::MD,
+        fill,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + pad_x + icon_size / 2.0, rect.center().y),
+        egui::vec2(icon_size, icon_size),
+    );
+    widgets::paint_icon(ui.painter(), icon_rect, Icon::Download, p.accent);
+    let text_pos = egui::pos2(
+        rect.left() + pad_x + icon_size + icon_gap,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(text_pos, galley, p.text);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormResult {
     let mut result = FormResult::Open;
     let modal = egui::Modal::new(egui::Id::unique("connection-form")).show(ctx, |ui| {
@@ -192,6 +238,9 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                 .font(semibold(TextSize::LG)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if form.is_new && import_connections_button(ui).clicked() {
+                    result = FormResult::ImportConnections;
+                }
                 if ui
                     .small_button(if form.show_uri_import {
                         "Hide URI"
@@ -236,62 +285,6 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                 }
             });
         }
-        ui.add_space(Space::SM);
-        let engines = [
-            (DbKind::Sqlite, "SQLite"),
-            (DbKind::Postgres, "PostgreSQL"),
-            (DbKind::Mysql, "MySQL / MariaDB"),
-            (DbKind::Mssql, "SQL Server"),
-            (DbKind::Mongo, "MongoDB"),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            for (kind, label) in engines {
-                let active = form.config.kind == kind;
-                let font = if active {
-                    crate::fonts::semibold(TextSize::SM)
-                } else {
-                    egui::FontId::proportional(TextSize::SM)
-                };
-                let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
-                let size = egui::vec2(galley.size().x + 34.0, 26.0);
-                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                let fill = if active {
-                    p.selected
-                } else if resp.hovered() {
-                    p.hover
-                } else {
-                    p.control
-                };
-                let border = if active {
-                    p.accent.gamma_multiply(0.65)
-                } else {
-                    p.border
-                };
-                ui.painter().rect(
-                    rect,
-                    crate::theme::Radius::SM,
-                    fill,
-                    egui::Stroke::new(1.0, border),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 14.0, rect.center().y),
-                    egui::vec2(13.0, 13.0),
-                );
-                widgets::paint_engine_icon(ui.painter(), icon_rect, kind);
-                ui.painter().galley(
-                    egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y / 2.0),
-                    galley,
-                    if active { p.text } else { p.text_dim },
-                );
-                if resp.clicked() {
-                    form.config.kind = kind;
-                    form.port.clear();
-                    form.test_result = None;
-                }
-            }
-        });
         ui.add_space(Space::MD);
         let c = &mut form.config;
         let mut create = false;
@@ -303,6 +296,46 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
             .num_columns(2)
             .spacing([Space::MD, Space::SM])
             .show(ui, |ui| {
+                let engines = [
+                    (DbKind::Sqlite, "SQLite"),
+                    (DbKind::Postgres, "PostgreSQL"),
+                    (DbKind::Mysql, "MySQL / MariaDB"),
+                    (DbKind::Mssql, "SQL Server"),
+                    (DbKind::Mongo, "MongoDB"),
+                ];
+                let current_label = engines
+                    .iter()
+                    .find(|(k, _)| *k == c.kind)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("SQLite");
+                ui.label(RichText::new("Type").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    widgets::paint_engine_icon(ui.painter(), icon_rect, c.kind);
+                    let mut selected_kind = c.kind;
+                    egui::ComboBox::from_id_salt("conn-engine-picker")
+                        .width(276.0)
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (kind, label) in engines {
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    widgets::paint_engine_icon(ui.painter(), ir, kind);
+                                    ui.selectable_value(&mut selected_kind, kind, label);
+                                });
+                            }
+                        });
+                    if selected_kind != c.kind {
+                        c.kind = selected_kind;
+                        form.port.clear();
+                        form.test_result = None;
+                    }
+                });
+                ui.end_row();
                 field(ui, "Name", &mut c.name, "Optional", false);
                 if c.kind == DbKind::Sqlite {
                     field(ui, "File", &mut c.file_path, r"C:\data\app.sqlite", false);
