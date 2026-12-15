@@ -1,0 +1,26 @@
+[package]
+name = "nightdb-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["default-formats"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd = "0.18"
+nightdb-core = { path = "../nightdb-core" }
+nightdb-drivers = { path = "../nightdb-drivers" }
+serde.workspace = true
+serde_json.workspace = true
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "default-themes"] }
+tokio.workspace = true
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+zip.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu"] }

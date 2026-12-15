@@ -1,0 +1,815 @@
+//! Modal dialogs: connection editor, change review and confirmations.
+use egui::{RichText, Ui};
+use nightdb_core::model::{ConnectionConfig, DbKind, SshAuthMethod, new_connection_id};
+
+use crate::editor::code_view;
+use crate::fonts::semibold;
+use crate::theme::{Palette, Space, TabColor, TextSize};
+use crate::widgets::{self, Icon};
+
+pub struct ConnectionForm {
+    pub config: ConnectionConfig,
+    port: String,
+    ssh_port: String,
+    tags_input: String,
+    uri_input: String,
+    show_uri_import: bool,
+    show_password: bool,
+    show_ssh_password: bool,
+    show_ssh_passphrase: bool,
+    pub existing_groups: Vec<String>,
+    is_new: bool,
+    pub testing: bool,
+    pub test_result: Option<Result<String, String>>,
+}
+
+impl ConnectionForm {
+    pub fn new_connection() -> Self {
+        Self {
+            config: ConnectionConfig {
+                id: new_connection_id(),
+                host: "localhost".into(),
+                ..Default::default()
+            },
+            port: String::new(),
+            ssh_port: String::new(),
+            tags_input: String::new(),
+            uri_input: String::new(),
+            show_uri_import: false,
+            show_password: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
+            existing_groups: Vec::new(),
+            is_new: true,
+            testing: false,
+            test_result: None,
+        }
+    }
+
+    pub fn edit(config: ConnectionConfig) -> Self {
+        Self {
+            port: if config.port == 0 {
+                String::new()
+            } else {
+                config.port.to_string()
+            },
+            ssh_port: if config.ssh.port == 0 {
+                String::new()
+            } else {
+                config.ssh.port.to_string()
+            },
+            tags_input: config.tags_csv(),
+            uri_input: String::new(),
+            show_uri_import: false,
+            show_password: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
+            existing_groups: Vec::new(),
+            config,
+            is_new: false,
+            testing: false,
+            test_result: None,
+        }
+    }
+
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.existing_groups = groups;
+        self
+    }
+
+    /// The configuration with derived fields filled in, or what is missing.
+    fn finished(&self) -> Result<ConnectionConfig, String> {
+        let mut c = self.config.clone();
+        c.group = c.group.trim().to_string();
+        c.notes = c.notes.trim().to_string();
+        c.set_tags_csv(&self.tags_input);
+        if c.kind == DbKind::Sqlite {
+            if c.file_path.trim().is_empty() {
+                return Err("Choose a database file".into());
+            }
+        } else {
+            if c.host.trim().is_empty() {
+                return Err("Enter the server host".into());
+            }
+            c.port = if self.port.trim().is_empty() {
+                c.kind.default_port()
+            } else {
+                self.port
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Port must be a number between 1 and 65535".to_string())?
+            };
+            if c.ssh.enabled {
+                if c.ssh.host.trim().is_empty() {
+                    return Err("Enter the SSH host".into());
+                }
+                if c.ssh.username.trim().is_empty() {
+                    return Err("Enter the SSH username".into());
+                }
+                c.ssh.port = if self.ssh_port.trim().is_empty() {
+                    22
+                } else {
+                    self.ssh_port
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| "SSH port must be a number between 1 and 65535".to_string())?
+                };
+                if c.ssh.auth_method == SshAuthMethod::PrivateKey
+                    && c.ssh.private_key_path.trim().is_empty()
+                {
+                    return Err("Choose an SSH private key file".into());
+                }
+            }
+        }
+        if c.name.trim().is_empty() {
+            c.name = if c.kind == DbKind::Sqlite {
+                std::path::Path::new(&c.file_path)
+                    .file_stem()
+                    .map_or("SQLite".into(), |s| s.to_string_lossy().into_owned())
+            } else if c.database.is_empty() {
+                c.host.clone()
+            } else {
+                format!("{} @ {}", c.database, c.host)
+            };
+        }
+        Ok(c)
+    }
+}
+
+pub enum FormResult {
+    Open,
+    Cancel,
+    Save { config: ConnectionConfig, connect: bool },
+    Test(ConnectionConfig),
+    /// Create an empty SQLite file, then save and connect.
+    CreateFile(ConnectionConfig),
+}
+
+fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) {
+    let p = Palette::of(ui);
+    ui.label(RichText::new(label).color(p.text_dim));
+    widgets::clearable_text_edit(ui, value, Some(300.0), |te| {
+        te.hint_text(hint).password(password)
+    });
+    ui.end_row();
+}
+
+fn password_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, show: &mut bool) {
+    let p = Palette::of(ui);
+    ui.label(RichText::new(label).color(p.text_dim));
+    ui.horizontal(|ui| {
+        let btn_w = 24.0;
+        let gap = ui.spacing().item_spacing.x;
+        widgets::clearable_text_edit(ui, value, Some(300.0 - btn_w - gap), |te| {
+            te.hint_text(hint).password(!*show)
+        });
+        let (icon, tip) = if *show {
+            (Icon::ViewOff, "Hide password")
+        } else {
+            (Icon::View, "Show password")
+        };
+        if widgets::icon_button(ui, icon, tip).clicked() {
+            *show = !*show;
+        }
+    });
+    ui.end_row();
+}
+
+pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormResult {
+    let mut result = FormResult::Open;
+    let modal = egui::Modal::new(egui::Id::unique("connection-form")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(470.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if form.is_new {
+                    "New connection"
+                } else {
+                    "Edit connection"
+                })
+                .font(semibold(TextSize::LG)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(if form.show_uri_import {
+                        "Hide URI"
+                    } else {
+                        "Paste URI…"
+                    })
+                    .clicked()
+                {
+                    form.show_uri_import = !form.show_uri_import;
+                }
+            });
+        });
+        if form.show_uri_import {
+            ui.add_space(Space::XS);
+            ui.horizontal(|ui| {
+                let uri_hint = if form.config.kind == DbKind::Mongo {
+                    "mongodb://user:pass@host:27017/db"
+                } else {
+                    "postgres://user:pass@host:5432/db or mongodb://..."
+                };
+                widgets::clearable_text_edit(ui, &mut form.uri_input, Some(370.0), |te| {
+                    te.hint_text(uri_hint)
+                });
+                if ui.button("Parse").clicked() {
+                    match ConnectionConfig::from_uri(&form.uri_input) {
+                        Ok(mut parsed) => {
+                            parsed.id = form.config.id.clone();
+                            parsed.group = form.config.group.clone();
+                            parsed.color = form.config.color;
+                            parsed.pinned = form.config.pinned;
+                            form.port = if parsed.port == 0 {
+                                String::new()
+                            } else {
+                                parsed.port.to_string()
+                            };
+                            form.config = parsed;
+                            form.show_uri_import = false;
+                            form.test_result = Some(Ok("URI parsed".into()));
+                        }
+                        Err(e) => form.test_result = Some(Err(e)),
+                    }
+                }
+            });
+        }
+        ui.add_space(Space::SM);
+        let engines = [
+            (DbKind::Sqlite, "SQLite"),
+            (DbKind::Postgres, "PostgreSQL"),
+            (DbKind::Mysql, "MySQL / MariaDB"),
+            (DbKind::Mssql, "SQL Server"),
+            (DbKind::Mongo, "MongoDB"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (kind, label) in engines {
+                let active = form.config.kind == kind;
+                let font = if active {
+                    crate::fonts::semibold(TextSize::SM)
+                } else {
+                    egui::FontId::proportional(TextSize::SM)
+                };
+                let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+                let size = egui::vec2(galley.size().x + 34.0, 26.0);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                let fill = if active {
+                    p.selected
+                } else if resp.hovered() {
+                    p.hover
+                } else {
+                    p.control
+                };
+                let border = if active {
+                    p.accent.gamma_multiply(0.65)
+                } else {
+                    p.border
+                };
+                ui.painter().rect(
+                    rect,
+                    crate::theme::Radius::SM,
+                    fill,
+                    egui::Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    egui::vec2(13.0, 13.0),
+                );
+                widgets::paint_engine_icon(ui.painter(), icon_rect, kind);
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    if active { p.text } else { p.text_dim },
+                );
+                if resp.clicked() {
+                    form.config.kind = kind;
+                    form.port.clear();
+                    form.test_result = None;
+                }
+            }
+        });
+        ui.add_space(Space::MD);
+        let c = &mut form.config;
+        let mut create = false;
+        egui::ScrollArea::vertical()
+            .max_height(540.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+        egui::Grid::new("connection-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                field(ui, "Name", &mut c.name, "Optional", false);
+                if c.kind == DbKind::Sqlite {
+                    field(ui, "File", &mut c.file_path, r"C:\data\app.sqlite", false);
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        if widgets::icon_text_button(ui, Icon::Folder, "Browse…", false, None)
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("SQLite", &["sqlite", "sqlite3", "db", "db3"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            c.file_path = path.display().to_string();
+                        }
+                        if widgets::icon_text_button(ui, Icon::Plus, "Create new…", false, None)
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("database.sqlite")
+                                .save_file()
+                        {
+                            c.file_path = path.display().to_string();
+                            create = true;
+                        }
+                    });
+                    ui.end_row();
+                } else {
+                    let host_hint = if c.kind == DbKind::Mssql {
+                        r"localhost or server\instance"
+                    } else {
+                        "localhost"
+                    };
+                    field(ui, "Host", &mut c.host, host_hint, false);
+                    let port_hint = c.kind.default_port().to_string();
+                    field(ui, "Port", &mut form.port, &port_hint, false);
+                    let user_hint = if c.kind == DbKind::Mssql && cfg!(windows) {
+                        "Empty for Windows authentication"
+                    } else if c.kind == DbKind::Mongo {
+                        "Optional (leave empty if no auth)"
+                    } else {
+                        ""
+                    };
+                    field(ui, "User", &mut c.username, user_hint, false);
+                    password_field(ui, "Password", &mut c.password, "", &mut form.show_password);
+                    let db_hint = if c.kind == DbKind::Mongo {
+                        "Default (e.g. admin)"
+                    } else {
+                        "Default"
+                    };
+                    field(ui, "Database", &mut c.database, db_hint, false);
+                    ui.label(RichText::new("TLS").color(p.text_dim));
+                    ui.checkbox(&mut c.ssl, "Require an encrypted, verified connection");
+                    ui.end_row();
+                    ui.label(RichText::new("SSH Tunnel").color(p.text_dim));
+                    ui.checkbox(&mut c.ssh.enabled, "Connect through an SSH bastion host");
+                    ui.end_row();
+                    if c.ssh.enabled {
+                        field(ui, "SSH Host", &mut c.ssh.host, "bastion.example.com", false);
+                        field(ui, "SSH Port", &mut form.ssh_port, "22", false);
+                        field(ui, "SSH User", &mut c.ssh.username, "ubuntu", false);
+                        ui.label(RichText::new("SSH Auth").color(p.text_dim));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut c.ssh.auth_method,
+                                SshAuthMethod::Password,
+                                "Password",
+                            );
+                            ui.radio_value(
+                                &mut c.ssh.auth_method,
+                                SshAuthMethod::PrivateKey,
+                                "Private key",
+                            );
+                        });
+                        ui.end_row();
+                        match c.ssh.auth_method {
+                            SshAuthMethod::Password => {
+                                password_field(
+                                    ui,
+                                    "SSH Password",
+                                    &mut c.ssh.password,
+                                    "",
+                                    &mut form.show_ssh_password,
+                                );
+                            }
+                            SshAuthMethod::PrivateKey => {
+                                ui.label(RichText::new("Key File").color(p.text_dim));
+                                ui.horizontal(|ui| {
+                                    widgets::clearable_text_edit(
+                                        ui,
+                                        &mut c.ssh.private_key_path,
+                                        Some(220.0),
+                                        |te| te.hint_text(r"C:\Users\you\.ssh\id_ed25519"),
+                                    );
+                                    if widgets::icon_text_button(
+                                        ui,
+                                        Icon::Folder,
+                                        "Browse…",
+                                        false,
+                                        None,
+                                    )
+                                    .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("SSH Keys", &["pem", "key", "pub"])
+                                            .add_filter("All files", &["*"])
+                                            .pick_file()
+                                    {
+                                        c.ssh.private_key_path = path.display().to_string();
+                                    }
+                                });
+                                ui.end_row();
+                                password_field(
+                                    ui,
+                                    "Passphrase",
+                                    &mut c.ssh.passphrase,
+                                    "Optional key passphrase",
+                                    &mut form.show_ssh_passphrase,
+                                );
+                            }
+                        }
+                    }
+                }
+                ui.label(RichText::new("Safety").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.read_only, "Read-only");
+                    ui.add_space(Space::SM);
+                    ui.checkbox(&mut c.pinned, "Pin to top");
+                });
+                ui.end_row();
+                ui.label(RichText::new("Group").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    let group_w = if form.existing_groups.is_empty() {
+                        300.0
+                    } else {
+                        210.0
+                    };
+                    widgets::clearable_text_edit(ui, &mut c.group, Some(group_w), |te| {
+                        te.hint_text("e.g. Production, Local (optional)")
+                    });
+                    if !form.existing_groups.is_empty() {
+                        egui::ComboBox::from_id_salt("conn-group-picker")
+                            .selected_text("Pick…")
+                            .width(82.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(c.group.is_empty(), "(None)").clicked() {
+                                    c.group.clear();
+                                }
+                                for g in &form.existing_groups {
+                                    if ui.selectable_label(c.group == *g, g).clicked() {
+                                        c.group = g.clone();
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.end_row();
+                field(ui, "Tags", &mut form.tags_input, "prod, analytics (comma-separated)", false);
+                field(ui, "Notes", &mut c.notes, "Optional description", false);
+                ui.label(RichText::new("Colour").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    for (i, color) in TabColor::ALL.iter().enumerate() {
+                        let (rect, response) = ui
+                            .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        let fill = color.rgb().unwrap_or(p.control);
+                        ui.painter().circle_filled(rect.center(), 7.0, fill);
+                        if c.color as usize == i {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                9.5,
+                                egui::Stroke::new(1.5, p.accent),
+                            );
+                        }
+                        if response.on_hover_text(color.label()).clicked() {
+                            c.color = i as u8;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+        });
+        if create {
+            match form.finished() {
+                Ok(config) => result = FormResult::CreateFile(config),
+                Err(e) => form.test_result = Some(Err(e)),
+            }
+        }
+        if let Some(test) = &form.test_result {
+            ui.add_space(Space::SM);
+            let (color, text) = match test {
+                Ok(text) => (p.added, text),
+                Err(text) => (p.deleted, text),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        }
+        ui.add_space(Space::MD);
+        ui.horizontal(|ui| {
+            if form.testing {
+                ui.add(egui::Spinner::new());
+                ui.label("Testing…");
+            } else if ui.button("Test connection").clicked() {
+                match form.finished() {
+                    Ok(config) => result = FormResult::Test(config),
+                    Err(e) => form.test_result = Some(Err(e)),
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let connect = widgets::primary_button(ui, Some(Icon::Check), "Save & connect")
+                    .clicked();
+                let save = ui.button("Save").clicked();
+                if ui.button("Cancel").clicked() {
+                    result = FormResult::Cancel;
+                }
+                if connect || save {
+                    match form.finished() {
+                        Ok(config) => result = FormResult::Save { config, connect },
+                        Err(e) => form.test_result = Some(Err(e)),
+                    }
+                }
+            });
+        });
+    });
+    if modal.should_close() && matches!(result, FormResult::Open) {
+        result = FormResult::Cancel;
+    }
+    result
+}
+
+/// Review of the statements that will be committed. `Some(true)` commits.
+pub fn review(
+    ctx: &egui::Context,
+    sql: &str,
+    kind: DbKind,
+    count: usize,
+    committing: bool,
+    error: Option<&str>,
+) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("review-changes")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(640.0);
+        ui.label(RichText::new("Review changes").font(semibold(TextSize::LG)));
+        ui.label(
+            RichText::new(format!(
+                "{count} row change{} will be committed in one transaction.",
+                if count == 1 { "" } else { "s" }
+            ))
+            .color(p.text_dim),
+        );
+        ui.add_space(Space::SM);
+        egui::Frame::new()
+            .fill(p.panel_bg)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .inner_margin(10)
+            .corner_radius(6)
+            .show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .max_height(360.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| code_view(ui, sql, kind));
+            });
+        if let Some(error) = error {
+            ui.add_space(Space::SM);
+            egui::Frame::new()
+                .fill(p.deleted.gamma_multiply(0.12))
+                .stroke(egui::Stroke::new(1.0, p.deleted.gamma_multiply(0.45)))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .corner_radius(6)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon, _) =
+                            ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::hover());
+                        widgets::paint_icon(ui.painter(), icon, Icon::Info, p.deleted);
+                        ui.add(egui::Label::new(RichText::new(error).color(p.deleted)).wrap());
+                    });
+                });
+        }
+        ui.add_space(Space::MD);
+        ui.horizontal(|ui| {
+            let copy_label = if kind == DbKind::Mongo {
+                "Copy script"
+            } else {
+                "Copy SQL"
+            };
+            if widgets::icon_text_button(ui, Icon::Copy, copy_label, false, None).clicked() {
+                ui.ctx().copy_text(sql.to_string());
+            }
+            if committing {
+                ui.add_space(Space::SM);
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new("Committing…").color(p.text_dim));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!committing, |ui| {
+                    if widgets::filled_button(ui, Some(Icon::Check), "Commit", p.success_fill)
+                        .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                });
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+/// Destructive action confirmation. `Some(true)` proceeds.
+pub fn confirm(ctx: &egui::Context, title: &str, text: &str, action: &str) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(380.0);
+        ui.label(RichText::new(title).font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+        ui.add(egui::Label::new(RichText::new(text).color(p.text_dim)).wrap());
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::filled_button(ui, None, action, p.danger_fill).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+pub enum GroupDialogTarget {
+    /// Create a new empty group (or open New Connection in it).
+    NewGroup,
+    /// Assign a specific connection to the entered group.
+    AssignConnection(String),
+    /// Rename an existing group.
+    RenameGroup(String),
+}
+
+pub struct GroupDialog {
+    pub title: String,
+    pub name: String,
+    pub color: u8,
+    pub pinned: bool,
+    pub notes: String,
+    pub target: GroupDialogTarget,
+}
+
+/// Modal to create or edit a connection group. `Some(true)` = confirmed, `Some(false)` = cancelled.
+pub fn group_dialog(ctx: &egui::Context, dialog: &mut GroupDialog) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("group-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(390.0);
+        ui.label(RichText::new(&dialog.title).font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+        egui::Grid::new("group-dialog-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Name").color(p.text_dim));
+                let edit = widgets::clearable_text_edit(ui, &mut dialog.name, Some(270.0), |te| {
+                    te.hint_text("e.g. Production, Analytics, Local")
+                });
+                if dialog.name.is_empty() {
+                    edit.request_focus();
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Colour").color(p.text_dim));
+                ui.horizontal(|ui| {
+                    for (i, color) in TabColor::ALL.iter().enumerate() {
+                        let (rect, response) = ui
+                            .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        let fill = color.rgb().unwrap_or(p.control);
+                        ui.painter().circle_filled(rect.center(), 7.0, fill);
+                        if dialog.color as usize == i {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                9.5,
+                                egui::Stroke::new(1.5, p.accent),
+                            );
+                        }
+                        if response.on_hover_text(color.label()).clicked() {
+                            dialog.color = i as u8;
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("Priority").color(p.text_dim));
+                ui.checkbox(&mut dialog.pinned, "Pin group to top");
+                ui.end_row();
+
+                ui.label(RichText::new("Notes").color(p.text_dim));
+                widgets::clearable_text_edit(ui, &mut dialog.notes, Some(270.0), |te| {
+                    te.hint_text("Optional description")
+                });
+                ui.end_row();
+            });
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_save = !dialog.name.trim().is_empty();
+            if ui
+                .add_enabled_ui(can_save, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Check), "Save")
+                })
+                .inner
+                .clicked()
+                || (enter && can_save)
+            {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+#[derive(Debug, Clone)]
+pub enum MongoPromptTarget {
+    CreateDatabase { conn_id: String },
+    CreateCollection { key: crate::state::SessionKey },
+    RenameCollection { key: crate::state::SessionKey, old_name: String },
+    RenameDatabase { key: crate::state::SessionKey },
+}
+
+#[derive(Debug, Clone)]
+pub struct MongoPromptDialog {
+    pub title: String,
+    pub primary_label: String,
+    pub primary_value: String,
+    pub secondary_label: Option<String>,
+    pub secondary_value: String,
+    pub submit_label: String,
+    pub target: MongoPromptTarget,
+}
+
+/// Modal prompt for MongoDB database/collection creation & renaming.
+pub fn mongo_prompt_dialog(ctx: &egui::Context, dialog: &mut MongoPromptDialog) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("mongo-prompt-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(400.0);
+        ui.label(RichText::new(&dialog.title).font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+        egui::Grid::new("mongo-prompt-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                ui.label(RichText::new(&dialog.primary_label).color(p.text_dim));
+                let resp = widgets::clearable_text_edit(
+                    ui,
+                    &mut dialog.primary_value,
+                    Some(260.0),
+                    |te| te,
+                );
+                if dialog.primary_value.is_empty() {
+                    resp.request_focus();
+                }
+                ui.end_row();
+                if let Some(sec_label) = &dialog.secondary_label {
+                    ui.label(RichText::new(sec_label).color(p.text_dim));
+                    widgets::clearable_text_edit(
+                        ui,
+                        &mut dialog.secondary_value,
+                        Some(260.0),
+                        |te| te,
+                    );
+                    ui.end_row();
+                }
+            });
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_submit = !dialog.primary_value.trim().is_empty()
+                && dialog
+                    .secondary_label
+                    .as_ref()
+                    .is_none_or(|_| !dialog.secondary_value.trim().is_empty());
+            if ui
+                .add_enabled_ui(can_submit, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Check), &dialog.submit_label)
+                })
+                .inner
+                .clicked()
+                || (enter && can_submit)
+            {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}

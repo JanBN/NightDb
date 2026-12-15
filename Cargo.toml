@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rustdb-core",
-    "crates/rustdb-drivers",
-    "crates/rustdb-app",
+    "crates/nightdb-core",
+    "crates/nightdb-drivers",
+    "crates/nightdb-app",
 ]
 
 [workspace.package]

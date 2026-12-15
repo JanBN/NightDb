@@ -1,0 +1,1966 @@
+//! Background database work and the handling of its results.
+use std::time::Instant;
+
+use nightdb_core::changes::preview_sql;
+use nightdb_core::export::{ExportFormat, export};
+use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
+use nightdb_drivers::create_driver;
+
+use crate::state::*;
+use crate::{Confirm, Review, NightDbApp};
+
+const LOG_LIMIT: usize = 500;
+const EXPORT_CHUNK: u64 = 20_000;
+
+impl NightDbApp {
+    /// Run a future on the database runtime and deliver its event to the UI.
+    fn spawn(&self, work: impl std::future::Future<Output = AppEvent> + Send + 'static) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(work.await);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn config(&self, conn_id: &str) -> Option<&ConnectionConfig> {
+        self.connections.iter().find(|c| c.id == conn_id)
+    }
+
+    /// Open (or re-read) one database of a connection.
+    pub fn connect(&mut self, key: SessionKey) {
+        let Some(mut config) = self.config(&key.conn_id).cloned() else {
+            return;
+        };
+        if !key.database.is_empty() {
+            config.database = key.database.clone();
+        }
+        let reused_mongo = if config.kind == DbKind::Mongo && !key.database.is_empty() {
+            let base_key = SessionKey {
+                conn_id: key.conn_id.clone(),
+                database: String::new(),
+            };
+            self.sessions.get(&base_key).and_then(|s| {
+                s.driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+                    .map(|m| {
+                        std::sync::Arc::new(m.with_database(&key.database))
+                            as std::sync::Arc<dyn nightdb_core::driver::DbDriver>
+                    })
+            })
+        } else {
+            None
+        };
+        let driver = if let Some(d) = reused_mongo {
+            d
+        } else {
+            match create_driver(&config) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.toast(true, e.to_string());
+                    return;
+                }
+            }
+        };
+        let list_databases = key.database.is_empty();
+        if list_databases
+            && let Some(c) = self.connections.iter_mut().find(|c| c.id == key.conn_id)
+        {
+            c.last_connected_at = Some(chrono::Utc::now().timestamp());
+            c.connect_count = c.connect_count.saturating_add(1);
+            self.save_connections();
+        }
+        let previous = self.sessions.remove(&key);
+        let (schema, databases) =
+            previous.map_or_else(Default::default, |s| (s.schema, s.databases));
+        self.sessions.insert(
+            key.clone(),
+            Session {
+                status: SessionStatus::Connecting,
+                driver: driver.clone(),
+                schema,
+                databases,
+            },
+        );
+        self.sidebar.expand(key.clone());
+        self.spawn(async move {
+            match driver.list_schema().await {
+                Ok(schema) => {
+                    let databases = if list_databases {
+                        driver.list_databases().await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    AppEvent::SessionReady {
+                        key,
+                        driver,
+                        schema,
+                        databases,
+                    }
+                }
+                Err(e) => AppEvent::SessionFailed {
+                    key,
+                    error: e.to_string(),
+                },
+            }
+        });
+    }
+
+    pub fn disconnect(&mut self, conn_id: &str) {
+        self.sessions.retain(|k, _| k.conn_id != conn_id);
+    }
+
+    pub fn test_connection(&mut self, config: ConnectionConfig) {
+        self.spawn(async move {
+            let result = match create_driver(&config) {
+                Ok(driver) => driver
+                    .list_schema()
+                    .await
+                    .map(|s| format!("Connected. {} tables and views.", s.tables.len()))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            AppEvent::Tested(result)
+        });
+    }
+
+    /// Session driver for `key`; connects first when needed.
+    pub fn target(&mut self, key: &SessionKey) -> Option<Target> {
+        if !self.sessions.contains_key(key) {
+            self.connect(key.clone());
+        }
+        let config = self.config(&key.conn_id)?;
+        let (kind, read_only) = (config.kind, config.read_only);
+        let driver = self.sessions.get(key)?.driver.clone();
+        Some(Target {
+            key: key.clone(),
+            driver,
+            kind,
+            read_only,
+        })
+    }
+
+    pub(crate) fn next_id(&mut self) -> u64 {
+        self.next_tab_id += 1;
+        self.next_tab_id
+    }
+
+    fn push_tab_or_replace_preview(&mut self, mut tab: WorkspaceTab, preview: bool) {
+        tab.set_preview(preview);
+        if preview
+            && let Some(idx) = self.tabs.iter().position(|t| t.preview() && !t.pinned())
+        {
+            self.tabs[idx] = tab;
+        } else {
+            self.tabs.push(tab);
+        }
+    }
+
+    pub fn promote_tab(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) {
+            tab.set_preview(false);
+        }
+    }
+
+    /// Focus the tab of a table, opening it if needed. Returns its id.
+    pub fn open_table(&mut self, key: &SessionKey, table: TableInfo) -> Option<u64> {
+        self.open_table_with_mode(key, table, false, true)
+    }
+
+    fn open_table_with_mode(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        new_tab: bool,
+        preview: bool,
+    ) -> Option<u64> {
+        let target = self.target(key)?;
+        if target.kind == DbKind::Mongo {
+            if !new_tab {
+                let existing = self.tabs.iter().find_map(|t| match t {
+                    WorkspaceTab::Query(q) if q.target.key == *key && q.title == table.name => {
+                        Some(q.id)
+                    }
+                    _ => None,
+                });
+                if let Some(id) = existing {
+                    if !preview {
+                        self.promote_tab(id);
+                    }
+                    self.activate(id);
+                    return Some(id);
+                }
+            }
+            let is_plain_ident = !table.name.is_empty()
+                && table.name.chars().enumerate().all(|(i, c)| {
+                    (c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        && (i > 0 || !c.is_ascii_digit())
+                });
+            let coll_expr = if is_plain_ident {
+                format!("db.{}", table.name)
+            } else {
+                format!("db.getCollection({:?})", table.name)
+            };
+            let script = format!(
+                "{coll_expr}.find({{}})\n    .projection({{}})\n    .sort({{_id: -1}})\n    .limit(50)"
+            );
+            let id = self.next_id();
+            let mut tab = QueryTab::new(id, target, table.name, script.clone());
+            tab.editor_height = 120.0;
+            tab.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+            self.push_tab_or_replace_preview(WorkspaceTab::Query(Box::new(tab)), preview);
+            self.activate(id);
+            self.run_query(id, script);
+            if preview && let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) {
+                tab.set_preview(true);
+            }
+            return Some(id);
+        }
+
+        if !new_tab {
+            let existing = self.tabs.iter().find_map(|t| match t {
+                WorkspaceTab::Table(t)
+                    if t.target.key == *key
+                        && t.table.name == table.name
+                        && t.table.schema == table.schema =>
+                {
+                    Some(t.id)
+                }
+                _ => None,
+            });
+            if let Some(id) = existing {
+                if !preview {
+                    self.promote_tab(id);
+                }
+                self.activate(id);
+                return Some(id);
+            }
+        }
+        let id = self.next_id();
+        let mut t = TableTab::new(id, target, table);
+        if t.target.kind == DbKind::Mongo {
+            t.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            t.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+        }
+        self.push_tab_or_replace_preview(WorkspaceTab::Table(Box::new(t)), preview);
+        self.activate(id);
+        self.reload(id, false);
+        Some(id)
+    }
+
+    pub fn activate(&mut self, id: u64) {
+        self.active_tab = Some(id);
+        self.tab_manager.scroll_to_active_tab = true;
+        if let Some(key) = self
+            .tabs
+            .iter()
+            .find(|t| t.id() == id)
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
+        {
+            self.sidebar.selected_source = Some(key);
+        }
+    }
+
+    pub fn open_table_view(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        view: TableView,
+        focus_column: Option<String>,
+    ) {
+        self.open_table_view_with_mode(key, table, view, focus_column, false, true);
+    }
+
+    pub fn open_table_view_with_mode(
+        &mut self,
+        key: &SessionKey,
+        table: TableInfo,
+        view: TableView,
+        focus_column: Option<String>,
+        new_tab: bool,
+        preview: bool,
+    ) {
+        if self.target(key).is_none() {
+            self.pending_opens.push((
+                key.clone(),
+                PendingAction::OpenTable {
+                    table,
+                    view,
+                    focus_column,
+                    new_tab,
+                    preview,
+                },
+            ));
+            self.connect(key.clone());
+            return;
+        }
+        if let Some(id) = self.open_table_with_mode(key, table, new_tab, preview)
+            && let Some(t) = self.table_mut(id)
+        {
+            t.view = view;
+            if let Some(col_name) = focus_column
+                && let Some(col) = t.columns.iter().position(|c| c.name == col_name)
+            {
+                t.grid.focus_column(col);
+            }
+        }
+    }
+
+    pub fn open_query(&mut self, key: &SessionKey, title: Option<String>, mut sql: String) {
+        let Some(target) = self.target(key) else {
+            if title.is_none() && sql.is_empty() {
+                self.pending_opens.push((key.clone(), PendingAction::NewQuery));
+                self.connect(key.clone());
+            }
+            return;
+        };
+        if target.kind == DbKind::Mongo && sql.trim().is_empty() {
+            sql = "db.getCollectionNames()".to_string();
+        }
+        let preview = title.is_none() && sql.trim().is_empty();
+        let id = self.next_id();
+        let title = title.unwrap_or_else(|| {
+            self.query_count += 1;
+            format!("Query {}", self.query_count)
+        });
+        let is_mongo = target.kind == DbKind::Mongo;
+        let mut tab = QueryTab::new(id, target, title, sql);
+        if is_mongo {
+            tab.mongo_view.mode =
+                crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
+            tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                100 => 100,
+                500 => 500,
+                _ => 50,
+            };
+        }
+        self.push_tab_or_replace_preview(WorkspaceTab::Query(Box::new(tab)), preview);
+        self.activate(id);
+    }
+
+    pub fn open_query_designer(&mut self, key: &SessionKey, initial_table: Option<TableInfo>) {
+        let Some(target) = self.target(key) else {
+            let action = match initial_table {
+                Some(tbl) => PendingAction::DesignTable(tbl),
+                None => PendingAction::NewQueryDesigner,
+            };
+            self.pending_opens.push((key.clone(), action));
+            self.connect(key.clone());
+            return;
+        };
+        let id = self.next_id();
+        self.query_count += 1;
+        let title = format!("Design #{}", self.query_count);
+        let mut tab = QueryDesignerTab::new(id, target, title);
+        if let Some(tbl) = initial_table {
+            tab.designer.add_table(tbl, 40.0, 40.0);
+        }
+        self.push_tab_or_replace_preview(WorkspaceTab::QueryDesigner(Box::new(tab)), true);
+        self.activate(id);
+    }
+
+    pub fn open_er_diagram(&mut self, key: &SessionKey) {
+        if let Some(existing) = self.tabs.iter().find_map(|t| match t {
+            WorkspaceTab::ErDiagram(e) if e.target.key == *key => Some(e.id),
+            _ => None,
+        }) {
+            self.activate(existing);
+            return;
+        }
+        let Some(target) = self.target(key) else {
+            self.pending_opens
+                .push((key.clone(), PendingAction::OpenErDiagram));
+            self.connect(key.clone());
+            return;
+        };
+        let schema = self
+            .sessions
+            .get(key)
+            .map(|s| s.schema.clone())
+            .unwrap_or_default();
+        let db_label = if key.database.is_empty() {
+            self.config(&key.conn_id)
+                .map_or_else(|| "ER Diagram".to_string(), |c| format!("ER: {}", c.name))
+        } else {
+            format!("ER: {}", key.database)
+        };
+        let id = self.next_id();
+        let tab = ErDiagramTab::new(id, target, db_label, &schema);
+        self.push_tab_or_replace_preview(WorkspaceTab::ErDiagram(Box::new(tab)), true);
+        self.activate(id);
+    }
+
+    pub fn er_diagram_action(
+        &mut self,
+        id: u64,
+        action: crate::er_diagram_view::ErDiagramAction,
+    ) {
+        let Some(key) = self
+            .tabs
+            .iter()
+            .find(|t| t.id() == id)
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
+        else {
+            return;
+        };
+        match action {
+            crate::er_diagram_view::ErDiagramAction::OpenTable(table) => {
+                self.open_table(&key, table);
+            }
+            crate::er_diagram_view::ErDiagramAction::RefreshSchema => {
+                self.connect(key);
+            }
+        }
+    }
+
+    pub fn open_routine_or_connect(
+        &mut self,
+        key: &SessionKey,
+        routine: nightdb_core::model::RoutineInfo,
+    ) {
+        if self.target(key).is_none() {
+            self.pending_opens
+                .push((key.clone(), PendingAction::OpenRoutine(routine)));
+            self.connect(key.clone());
+            return;
+        }
+        self.open_query(key, Some(routine.name), routine.definition);
+    }
+
+    /// Crawl all databases of a connection in the background and save their schemas to `catalog.db`.
+    pub fn index_catalog(&mut self, conn_id: &str) {
+        let Some(base_config) = self.config(conn_id).cloned() else {
+            return;
+        };
+        let conn_name = base_config.name.clone();
+        let cid = base_config.id.clone();
+        self.toast(false, format!("Indexing databases for {conn_name}..."));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let driver = match create_driver(&base_config) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Notice(true, e.to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let databases = match driver.list_databases().await {
+                Ok(dbs) if !dbs.is_empty() => {
+                    let _ = tx.send(AppEvent::CatalogDatabasesIndexed {
+                        conn_id: cid.clone(),
+                        databases: dbs.clone(),
+                    });
+                    ctx.request_repaint();
+                    dbs
+                }
+                Ok(_) => vec![String::new()],
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Notice(
+                        true,
+                        format!("Could not list databases for {conn_name}: {e}"),
+                    ));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let mut indexed = 0usize;
+            for db in databases {
+                let mut cfg = base_config.clone();
+                if !db.is_empty() {
+                    cfg.database = db.clone();
+                }
+                let Ok(db_driver) = create_driver(&cfg) else {
+                    continue;
+                };
+                if let Ok(schema) = db_driver.list_schema().await {
+                    indexed += 1;
+                    let _ = tx.send(AppEvent::CatalogIndexed {
+                        key: SessionKey {
+                            conn_id: cid.clone(),
+                            database: db,
+                        },
+                        schema,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            let _ = tx.send(AppEvent::Notice(
+                false,
+                format!("Indexed {indexed} database(s) for {conn_name}"),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The session a new query should use: the active tab's, else any connected one.
+    pub fn current_key(&self) -> Option<SessionKey> {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
+            .or_else(|| {
+                self.connections.iter().find_map(|c| {
+                    self.sessions
+                        .keys()
+                        .find(|k| k.conn_id == c.id)
+                        .cloned()
+                })
+            })
+    }
+
+    /// A table tab or detail pane, including recently closed ones.
+    pub fn table_mut(&mut self, id: u64) -> Option<&mut TableTab> {
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+        {
+            if let WorkspaceTab::Table(t) = tab
+                && let Some(found) = t.find_mut(id)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn query_mut(&mut self, id: u64) -> Option<&mut QueryTab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+            .find_map(|t| match t {
+                WorkspaceTab::Query(q) if q.id == id => Some(&mut **q),
+                _ => None,
+            })
+    }
+
+    pub fn query_designer_mut(&mut self, id: u64) -> Option<&mut QueryDesignerTab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.tab_manager.closed_tabs.iter_mut())
+            .find_map(|t| match t {
+                WorkspaceTab::QueryDesigner(d) if d.id == id => Some(&mut **d),
+                _ => None,
+            })
+    }
+
+    /// Fetch the first page again; asks before throwing staged changes away.
+    pub fn reload(&mut self, id: u64, discard: bool) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.has_changes() && !discard {
+            let count = tab.change_count();
+            self.confirm = Some(Confirm::Reload { tab: id, count });
+            return;
+        }
+        tab.discard_changes();
+        tab.generation += 1;
+        tab.applied_filters = tab.filters.clone();
+        tab.applied_search = tab.search.clone();
+        tab.applied_sorts = tab.sorts.clone();
+        tab.error = None;
+        tab.total = None;
+        tab.loading = Some(Loading::Reset);
+        tab.exhausted = false;
+        let (driver, query, generation) =
+            (tab.target.driver.clone(), tab.query(0), tab.generation);
+        self.spawn(async move {
+            AppEvent::Page {
+                tab: id,
+                generation,
+                result: driver.fetch_table(&query).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn load_more(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.loading.is_some() || tab.exhausted {
+            return;
+        }
+        tab.loading = Some(Loading::Append);
+        tab.error = None;
+        let query = tab.query(tab.rows.len() as u64);
+        let (driver, generation) = (tab.target.driver.clone(), tab.generation);
+        self.spawn(async move {
+            AppEvent::Page {
+                tab: id,
+                generation,
+                result: driver.fetch_table(&query).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn cancel(&mut self, driver: std::sync::Arc<dyn nightdb_core::driver::DbDriver>) {
+        self.rt.spawn(async move { driver.cancel().await });
+    }
+
+    pub fn review_changes(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if !tab.has_changes() || tab.committing || tab.read_only_reason().is_some() {
+            return;
+        }
+        let changes = tab.changes();
+        let sql = preview_sql(
+            tab.target.kind,
+            tab.table.schema.as_deref(),
+            &tab.table.name,
+            &changes,
+        );
+        let kind = tab.target.kind;
+        self.review = Some(Review {
+            tab: id,
+            sql,
+            kind,
+            changes,
+            committing: false,
+            error: None,
+        });
+    }
+
+    pub fn commit_review(&mut self) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        if review.committing {
+            return;
+        }
+        review.committing = true;
+        review.error = None;
+        let id = review.tab;
+        let sql = review.sql.clone();
+        let changes = review.changes.clone();
+        self.start_commit(id, &sql, changes);
+    }
+
+    pub fn commit(&mut self, review: Review) {
+        self.start_commit(review.tab, &review.sql, review.changes);
+    }
+
+    fn ensure_conn_writable(&mut self, conn_id: &str, operation: &str) -> bool {
+        let Some(cfg) = self.config(conn_id) else {
+            return true;
+        };
+        if let Err(msg) = nightdb_core::write_guard::ensure_writable_operation(
+            cfg.read_only,
+            &cfg.name,
+            operation,
+        ) {
+            self.toast(true, msg);
+            return false;
+        }
+        true
+    }
+
+    fn start_commit(
+        &mut self,
+        id: u64,
+        sql: &str,
+        changes: Vec<nightdb_core::changes::RowChange>,
+    ) {
+        let Some(conn_id) = self
+            .table_mut(id)
+            .map(|tab| tab.target.key.conn_id.clone())
+        else {
+            return;
+        };
+        if !self.ensure_conn_writable(&conn_id, "commit changes") {
+            return;
+        }
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        tab.committing = true;
+        tab.error = None;
+        let driver = tab.target.driver.clone();
+        let schema = tab.table.schema.clone();
+        let table = tab.table.name.clone();
+        self.log(sql, 0, format!("{} changes", changes.len()), false);
+        self.spawn(async move {
+            AppEvent::Applied {
+                tab: id,
+                result: driver
+                    .apply_changes(schema.as_deref(), &table, &changes)
+                    .await
+                    .map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    pub fn fetch_ddl(&mut self, id: u64) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.ddl.is_some() {
+            return;
+        }
+        tab.ddl = Some(Ok("Loading…".into()));
+        let (driver, table) = (tab.target.driver.clone(), tab.table.clone());
+        self.spawn(async move {
+            AppEvent::Ddl {
+                tab: id,
+                result: driver.table_ddl(&table).await.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    /// Write every row matching the current filters to a file.
+    pub fn export_all(&mut self, id: u64, format: ExportFormat) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.{}", tab.table.name, format.extension()))
+            .save_file()
+        else {
+            return;
+        };
+        let driver = tab.target.driver.clone();
+        let kind = tab.target.kind;
+        let table = tab.table.name.clone();
+        let columns = tab.columns.clone();
+        let visible = tab.grid.visible();
+        let mut query = tab.query(0);
+        query.limit = EXPORT_CHUNK;
+        self.toast(false, "Exporting…".into());
+        self.spawn(async move {
+            let mut rows = Vec::new();
+            loop {
+                query.offset = rows.len() as u64;
+                match driver.fetch_table(&query).await {
+                    Ok(page) => {
+                        let last = (page.rows.len() as u64) < EXPORT_CHUNK;
+                        rows.extend(page.rows);
+                        if last {
+                            break;
+                        }
+                    }
+                    Err(e) => return AppEvent::Notice(true, e.to_string()),
+                }
+            }
+            let text = export(
+                format,
+                kind,
+                &table,
+                &columns,
+                &visible,
+                rows.iter().map(Vec::as_slice),
+            );
+            match std::fs::write(&path, text) {
+                Ok(()) => AppEvent::Notice(
+                    false,
+                    format!("Exported {} rows to {}", rows.len(), path.display()),
+                ),
+                Err(e) => AppEvent::Notice(true, format!("Export failed: {e}")),
+            }
+        });
+    }
+
+    pub fn run_query(&mut self, id: u64, sql: String) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some((conn_id, kind, read_only, driver)) = self.query_mut(id).map(|tab| {
+            (
+                tab.target.key.conn_id.clone(),
+                tab.target.kind,
+                tab.target.read_only,
+                tab.target.driver.clone(),
+            )
+        }) else {
+            return;
+        };
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let effective_ro = read_only || self.config(&conn_id).is_some_and(|c| c.read_only);
+        if let Err(msg) =
+            nightdb_core::write_guard::ensure_writable_script(effective_ro, &connection, kind, &sql)
+        {
+            if let Some(tab) = self.query_mut(id) {
+                tab.messages = vec![(true, msg.clone())];
+            }
+            self.log(&sql, 0, msg.clone(), true);
+            self.toast(true, msg);
+            return;
+        }
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        tab.running = Some(Instant::now());
+        tab.generation += 1;
+        tab.messages.clear();
+        tab.console_logs.clear();
+        let generation = tab.generation;
+        self.history.push(&connection, &sql);
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, MAX_QUERY_ROWS)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::Script {
+                tab: id,
+                generation,
+                result,
+            }
+        });
+    }
+
+    pub fn run_designer_query(&mut self, id: u64, sql: String) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some((conn_id, kind, read_only, driver)) = self.query_designer_mut(id).map(|tab| {
+            (
+                tab.target.key.conn_id.clone(),
+                tab.target.kind,
+                tab.target.read_only,
+                tab.target.driver.clone(),
+            )
+        }) else {
+            return;
+        };
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let effective_ro = read_only || self.config(&conn_id).is_some_and(|c| c.read_only);
+        if let Err(msg) =
+            nightdb_core::write_guard::ensure_writable_script(effective_ro, &connection, kind, &sql)
+        {
+            if let Some(tab) = self.query_designer_mut(id) {
+                tab.messages = vec![(true, msg.clone())];
+            }
+            self.log(&sql, 0, msg.clone(), true);
+            self.toast(true, msg);
+            return;
+        }
+        let Some(tab) = self.query_designer_mut(id) else {
+            return;
+        };
+        tab.running = Some(Instant::now());
+        tab.generation += 1;
+        tab.messages.clear();
+        tab.sub_tab = DesignerSubTab::Results;
+        let generation = tab.generation;
+        self.history.push(&connection, &sql);
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, MAX_QUERY_ROWS)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::Script {
+                tab: id,
+                generation,
+                result,
+            }
+        });
+    }
+
+    pub fn log(&mut self, sql: &str, elapsed_ms: u128, status: String, is_error: bool) {
+        self.sql_log.push(SqlLogEntry {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            sql: sql.to_string(),
+            elapsed_ms,
+            status,
+            is_error,
+        });
+        let extra = self.sql_log.len().saturating_sub(LOG_LIMIT);
+        self.sql_log.drain(..extra);
+    }
+
+    pub fn toast(&mut self, error: bool, text: String) {
+        self.toasts.push((Instant::now(), error, text));
+    }
+
+    pub fn process_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                AppEvent::SessionReady {
+                    key,
+                    driver,
+                    schema,
+                    databases,
+                } => self.session_ready(key, driver, schema, databases),
+                AppEvent::SessionFailed { key, error } => {
+                    self.log(&format!("Connect {}", key.database), 0, error.clone(), true);
+                    self.pending_opens.retain(|(k, _)| k != &key);
+                    if let Some(s) = self.sessions.get_mut(&key) {
+                        s.status = SessionStatus::Failed(error);
+                    }
+                }
+                AppEvent::CatalogDatabasesIndexed { conn_id, databases } => {
+                    self.catalog.databases.insert(conn_id.clone(), databases.clone());
+                    self.rt.spawn_blocking(move || {
+                        crate::catalog::save_databases(&conn_id, &databases);
+                    });
+                }
+                AppEvent::CatalogIndexed { key, schema } => {
+                    let schema_arc = std::sync::Arc::new(schema.clone());
+                    self.catalog.schemas.insert(key.clone(), schema_arc);
+                    self.catalog
+                        .synced_at
+                        .insert(key.clone(), chrono::Utc::now().timestamp());
+                    self.rt.spawn_blocking(move || {
+                        crate::catalog::save_schema(&key, &schema);
+                    });
+                }
+                AppEvent::Page {
+                    tab,
+                    generation,
+                    result,
+                } => {
+                    self.page_loaded(tab, generation, result);
+                    // New master rows mean the detail pane may show the wrong record.
+                    self.sync_detail(tab);
+                }
+                AppEvent::Count {
+                    tab,
+                    generation,
+                    total,
+                } => {
+                    if let Some(t) = self.table_mut(tab)
+                        && t.generation == generation
+                    {
+                        t.total = Some(total);
+                    }
+                }
+                AppEvent::Script {
+                    tab,
+                    generation,
+                    result,
+                } => self.script_done(tab, generation, result),
+                AppEvent::Applied { tab, result } => {
+                    if let Some(t) = self.table_mut(tab) {
+                        t.committing = false;
+                    }
+                    match result {
+                        Ok(affected) => {
+                            if self.review.as_ref().is_some_and(|r| r.tab == tab) {
+                                self.review = None;
+                            }
+                            if let Some(t) = self.table_mut(tab) {
+                                t.discard_changes();
+                                self.toast(false, format!(
+                                    "Saved, {affected} row{} affected",
+                                    if affected == 1 { "" } else { "s" }
+                                ));
+                                self.reload(tab, true);
+                            }
+                        }
+                        Err(e) => {
+                            self.log("COMMIT", 0, e.clone(), true);
+                            if let Some(review) = &mut self.review
+                                && review.tab == tab
+                            {
+                                review.committing = false;
+                                review.error = Some(format!("Nothing was saved. {e}"));
+                            } else if let Some(t) = self.table_mut(tab) {
+                                t.error = Some(format!("Nothing was saved. {e}"));
+                            }
+                        }
+                    }
+                }
+                AppEvent::Ddl { tab, result } => {
+                    if let Some(t) = self.table_mut(tab) {
+                        t.ddl = Some(result);
+                    }
+                }
+                AppEvent::Tested(result) => {
+                    if let Some(form) = &mut self.form {
+                        form.testing = false;
+                        form.test_result = Some(result);
+                    }
+                }
+                AppEvent::Notice(error, text) => self.toast(error, text),
+                AppEvent::MongoCopied { target, report } => match report {
+                    Ok(msg) => {
+                        self.toast(false, msg);
+                        if !target.database.is_empty() {
+                            let server_key = SessionKey {
+                                conn_id: target.conn_id.clone(),
+                                database: String::new(),
+                            };
+                            if self.sessions.contains_key(&server_key) {
+                                self.connect(server_key);
+                            }
+                        }
+                        self.connect(target);
+                    }
+                    Err(e) => {
+                        self.toast(true, format!("MongoDB copy failed: {e}"));
+                    }
+                },
+                AppEvent::MongoDocUpdated(result) => match result {
+                    Ok(msg) => {
+                        self.toast(false, msg);
+                        if let Some(active) = self.active_tab {
+                            if let Some(q) = self.query_mut(active) {
+                                let sql = crate::query_view::sql_to_run(q, false);
+                                if !sql.trim().is_empty() && q.running.is_none() {
+                                    self.run_query(active, sql);
+                                }
+                            } else if self.table_mut(active).is_some() {
+                                self.reload(active, false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.toast(true, format!("MongoDB update failed: {e}"));
+                    }
+                },
+                AppEvent::McpServerStarted(port) => {
+                    self.mcp.enabled = true;
+                    self.toast(false, format!("MCP Server spustený na http://127.0.0.1:{port}/api/mcp"));
+                }
+                AppEvent::McpServerFailed(err) => {
+                    self.mcp.enabled = false;
+                    self.mcp.runtime = None;
+                    self.toast(true, err);
+                }
+                AppEvent::McpApprovalRequested(req) => {
+                    self.mcp.pending_requests.push(req);
+                    let is_focused = self.ctx.input(|i| i.viewport().focused).unwrap_or(false);
+                    if !is_focused {
+                        self.mcp.attention_requested = true;
+                    }
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                }
+                AppEvent::McpRequestExpired(req_id) => {
+                    self.mcp.pending_requests.retain(|r| r.id != req_id);
+                    if self.mcp.pending_requests.is_empty() {
+                        self.mcp.attention_requested = false;
+                    }
+                }
+                AppEvent::McpExecutionStarted(exec) => {
+                    self.mcp.active_executions.push(exec);
+                }
+                AppEvent::McpExecutionFinished(exec_id) => {
+                    self.mcp.active_executions.retain(|e| e.id != exec_id);
+                }
+                AppEvent::McpLogAdded(entry) => {
+                    self.mcp.activity_log.insert(0, entry);
+                    if self.mcp.activity_log.len() > LOG_LIMIT {
+                        self.mcp.activity_log.truncate(LOG_LIMIT);
+                    }
+                }
+            }
+        }
+    }
+
+    fn session_ready(
+        &mut self,
+        key: SessionKey,
+        driver: std::sync::Arc<dyn nightdb_core::driver::DbDriver>,
+        schema: nightdb_core::model::DatabaseSchema,
+        databases: Vec<String>,
+    ) {
+        let schema_raw = schema;
+        let schema = std::sync::Arc::new(schema_raw.clone());
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        session.status = SessionStatus::Ready;
+        session.schema = schema.clone();
+        session.databases = databases.clone();
+        session.driver = driver.clone();
+
+        // Persist discovered databases & schema to the local metadata catalog.
+        if !databases.is_empty() {
+            self.catalog
+                .databases
+                .insert(key.conn_id.clone(), databases.clone());
+            let cid = key.conn_id.clone();
+            self.rt.spawn_blocking(move || {
+                crate::catalog::save_databases(&cid, &databases);
+            });
+        }
+        self.catalog.schemas.insert(key.clone(), schema.clone());
+        self.catalog
+            .synced_at
+            .insert(key.clone(), chrono::Utc::now().timestamp());
+        let cat_key = key.clone();
+        self.rt.spawn_blocking(move || {
+            crate::catalog::save_schema(&cat_key, &schema_raw);
+        });
+
+        // Bring open tabs up to date with the re-read schema.
+        let mut changed = Vec::new();
+        for tab in &mut self.tabs {
+            match tab {
+                WorkspaceTab::Table(t) if t.target.key == key => {
+                    t.target.driver = driver.clone();
+                    if let Some(info) = schema
+                        .tables
+                        .iter()
+                        .find(|x| x.name == t.table.name && x.schema == t.table.schema)
+                    {
+                        let same: Vec<&str> =
+                            t.table.columns.iter().map(|c| c.name.as_str()).collect();
+                        if same != info.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+                        {
+                            changed.push(t.id);
+                            t.columns = info.columns.clone();
+                            t.grid.reset_layout();
+                        }
+                        t.table = info.clone();
+                        t.ddl = None;
+                    }
+                }
+                WorkspaceTab::Query(q) if q.target.key == key => q.target.driver = driver.clone(),
+                WorkspaceTab::QueryDesigner(d) if d.target.key == key => {
+                    d.target.driver = driver.clone();
+                }
+                WorkspaceTab::ErDiagram(e) if e.target.key == key => {
+                    e.target.driver = driver.clone();
+                    e.diagram.sync_schema(&schema);
+                }
+                _ => {}
+            }
+        }
+        for id in changed {
+            self.reload(id, true);
+        }
+
+        // Fulfill any offline-initiated opens waiting for this session.
+        let mut remaining = Vec::with_capacity(self.pending_opens.len());
+        let mut ready_actions = Vec::new();
+        for (pending_key, action) in self.pending_opens.drain(..) {
+            if pending_key == key {
+                ready_actions.push(action);
+            } else {
+                remaining.push((pending_key, action));
+            }
+        }
+        self.pending_opens = remaining;
+        for action in ready_actions {
+            match action {
+                PendingAction::OpenTable {
+                    table,
+                    view,
+                    focus_column,
+                    new_tab,
+                    preview,
+                } => self.open_table_view_with_mode(&key, table, view, focus_column, new_tab, preview),
+                PendingAction::OpenRoutine(routine) => self.open_routine_or_connect(&key, routine),
+                PendingAction::NewQuery => self.open_query(&key, None, String::new()),
+                PendingAction::NewQueryDesigner => self.open_query_designer(&key, None),
+                PendingAction::DesignTable(tbl) => self.open_query_designer(&key, Some(tbl)),
+                PendingAction::OpenErDiagram => self.open_er_diagram(&key),
+            }
+        }
+    }
+
+    fn page_loaded(&mut self, id: u64, generation: u64, result: Result<QueryResult, String>) {
+        let Some(tab) = self.table_mut(id) else {
+            return;
+        };
+        if tab.generation != generation {
+            return;
+        }
+        let Some(loading) = tab.loading.take() else {
+            return;
+        };
+        let page = match result {
+            Ok(page) => page,
+            Err(e) => {
+                if loading == Loading::Reset {
+                    tab.rows.clear();
+                    tab.mongo_result = None;
+                    tab.grid.reset_view();
+                }
+                tab.error = Some(e.clone());
+                self.log("SELECT", 0, e, true);
+                return;
+            }
+        };
+        let fetched = page.rows.len();
+        tab.elapsed_ms = page.elapsed_ms;
+        tab.exhausted = (fetched as u64) < PAGE_SIZE;
+        let sql = page.executed_sql.clone().unwrap_or_default();
+        let count = if loading == Loading::Reset {
+            tab.mongo_result = if page.mongo.is_some() {
+                Some(page.clone())
+            } else {
+                None
+            };
+            tab.columns = merge_columns(&tab.table.columns, page.columns);
+            tab.rows = page.rows;
+            tab.sql = sql.clone();
+            tab.grid.reset_view();
+            if tab.exhausted {
+                tab.total = Some(fetched as u64);
+                None
+            } else {
+                Some((tab.target.driver.clone(), tab.query(0)))
+            }
+        } else {
+            if let Some(existing) = &mut tab.mongo_result
+                && let (Some(dst_m), Some(src_m)) = (&mut existing.mongo, page.mongo)
+            {
+                dst_m.docs.extend(src_m.docs);
+                existing.rows.extend(page.rows.clone());
+            }
+            tab.rows.extend(page.rows);
+            if tab.exhausted {
+                tab.total = Some(tab.rows.len() as u64);
+            }
+            None
+        };
+        self.log(&sql, page.elapsed_ms, format!("{fetched} rows"), false);
+        if let Some((driver, query)) = count {
+            // Counting can be slow on large tables, so the rows are shown first.
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            self.rt.spawn(async move {
+                if let Ok(total) = driver.count_table(&query).await {
+                    let _ = tx.send(AppEvent::Count {
+                        tab: id,
+                        generation,
+                        total,
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn script_done(&mut self, id: u64, generation: u64, result: Result<Vec<QueryResult>, String>) {
+        if let Some(tab) = self.query_designer_mut(id) {
+            if tab.generation != generation {
+                return;
+            }
+            let elapsed = tab
+                .running
+                .take()
+                .map_or(0, |t| t.elapsed().as_millis());
+            let sql_fallback = tab.generated_sql();
+            let mut log = Vec::new();
+            tab.results.clear();
+            match result {
+                Ok(results) => {
+                    for (i, r) in results.into_iter().enumerate() {
+                        let sql = r.executed_sql.clone().unwrap_or_default();
+                        let status = match r.affected_rows {
+                            Some(n) => format!("{n} rows affected"),
+                            None => format!("{} rows", r.rows.len()),
+                        };
+                        tab.messages.push((
+                            false,
+                            format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
+                        ));
+                        log.push((sql, r.elapsed_ms, status, false));
+                        if !r.columns.is_empty() {
+                            tab.results.push(ResultSet::new(r));
+                        }
+                    }
+                    tab.messages.push((false, format!("Finished in {elapsed} ms")));
+                    tab.active_result = if tab.results.is_empty() {
+                        tab.results.len()
+                    } else {
+                        0
+                    };
+                }
+                Err(e) => {
+                    tab.messages.push((true, e.clone()));
+                    tab.active_result = 0;
+                    log.push((sql_fallback, elapsed, e, true));
+                }
+            }
+            for (sql, ms, status, error) in log {
+                self.log(&sql, ms, status, error);
+            }
+            return;
+        }
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        if tab.generation != generation {
+            return;
+        }
+        let elapsed = tab
+            .running
+            .take()
+            .map_or(0, |t| t.elapsed().as_millis());
+        let key = tab.target.key.clone();
+        let mut log = Vec::new();
+        let mut schema_changed = false;
+        tab.results.clear();
+        tab.console_logs.clear();
+        match result {
+            Ok(results) => {
+                for (i, mut r) in results.into_iter().enumerate() {
+                    let sql = r.executed_sql.clone().unwrap_or_default();
+                    let logs = std::mem::take(&mut r.console_logs);
+                    if !logs.is_empty() {
+                        tab.console_logs.extend(logs);
+                    }
+                    let status = match r.affected_rows {
+                        Some(n) => format!("{n} rows affected"),
+                        None => format!("{} rows", r.rows.len()),
+                    };
+                    tab.messages.push((
+                        false,
+                        format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
+                    ));
+                    schema_changed |= changes_schema(&sql);
+                    log.push((sql, r.elapsed_ms, status, false));
+                    if !r.columns.is_empty() {
+                        tab.results.push(ResultSet::new(r));
+                    }
+                }
+                if !tab.console_logs.is_empty() {
+                    tab.messages.push((
+                        false,
+                        format!("Console: {} log entries", tab.console_logs.len()),
+                    ));
+                }
+                tab.messages.push((false, format!("Finished in {elapsed} ms")));
+                tab.active_result = if tab.results.is_empty() {
+                    tab.results.len()
+                } else {
+                    0
+                };
+            }
+            Err(e) => {
+                tab.messages.push((true, e.clone()));
+                tab.active_result = 0;
+                log.push((tab.sql.clone(), elapsed, e, true));
+                // Earlier statements of the script may have run.
+                schema_changed = changes_schema(&tab.sql);
+            }
+        }
+        for (sql, ms, status, error) in log {
+            self.log(&sql, ms, status, error);
+        }
+        if schema_changed {
+            self.connect(key);
+        }
+    }
+
+    pub fn copy_mongo_collections(&mut self, dlg: &crate::mongo_copy_dialog::MongoCopyDialog) {
+        if !self.ensure_conn_writable(&dlg.dst_conn_id, "copy collections") {
+            return;
+        }
+        let src_key = SessionKey {
+            conn_id: dlg.src_conn_id.clone(),
+            database: dlg.src_db.clone(),
+        };
+        let dst_key = SessionKey {
+            conn_id: dlg.dst_conn_id.clone(),
+            database: dlg.dst_db.clone(),
+        };
+
+        let resolve_driver = |key: &SessionKey| -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+            if let Some(session) = self.sessions.get(key) {
+                return Ok(session.driver.clone());
+            }
+            let Some(mut cfg) = self.config(&key.conn_id).cloned() else {
+                return Err(format!("Connection '{}' not found", key.conn_id));
+            };
+            if !key.database.is_empty() {
+                cfg.database = key.database.clone();
+            }
+            create_driver(&cfg).map_err(|e| e.to_string())
+        };
+
+        let src_driver = match resolve_driver(&src_key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, format!("Source driver error: {e}"));
+                return;
+            }
+        };
+        let dst_driver = match resolve_driver(&dst_key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, format!("Target driver error: {e}"));
+                return;
+            }
+        };
+
+        let src_db = dlg.src_db.clone();
+        let dst_db = dlg.dst_db.clone();
+        let views = dlg.views.clone();
+        let replace_existing = dlg.replace_existing;
+        let mut items = dlg.items.clone();
+        for item in &mut items {
+            item.drop_target = dlg.replace_existing;
+            item.copy_indexes = dlg.restore_indexes;
+            if !dst_db.trim().is_empty() {
+                item.target_db = Some(dst_db.clone());
+            }
+        }
+        let conflict_mode = match dlg.conflict_mode {
+            1 => nightdb_drivers::mongo::MongoCopyConflictMode::SkipExisting,
+            2 => nightdb_drivers::mongo::MongoCopyConflictMode::ErrorOnDuplicate,
+            _ => nightdb_drivers::mongo::MongoCopyConflictMode::OverwriteSameId,
+        };
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match (
+                src_driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>()),
+                dst_driver
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>()),
+            ) {
+                (Some(src), Some(dst)) => {
+                    let coll_res = if !items.is_empty() {
+                        nightdb_drivers::mongo::copy_collections_with_mode(
+                            src,
+                            &src_db,
+                            dst,
+                            &dst_db,
+                            &items,
+                            conflict_mode,
+                        )
+                        .await
+                    } else {
+                        Ok(Default::default())
+                    };
+                    match coll_res {
+                        Ok(r) => {
+                            let view_res = if !views.is_empty() {
+                                nightdb_drivers::mongo::copy_views(
+                                    src,
+                                    &src_db,
+                                    dst,
+                                    &dst_db,
+                                    &views,
+                                    replace_existing,
+                                )
+                                .await
+                            } else {
+                                Ok(0)
+                            };
+                            view_res.map(|vc| {
+                                if vc > 0 {
+                                    format!(
+                                        "Copied {} document(s), {} index(es), {} collection(s), {} view(s)",
+                                        r.copied_docs, r.copied_indexes, r.collections_processed, vc
+                                    )
+                                } else {
+                                    format!(
+                                        "Copied {} document(s), {} index(es) across {} collection(s)",
+                                        r.copied_docs, r.copied_indexes, r.collections_processed
+                                    )
+                                }
+                            })
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                _ => Err("Source or target connection is not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: dst_key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn resolve_mongo_driver(&self, key: &SessionKey) -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+        if let Some(session) = self.sessions.get(key) {
+            return Ok(session.driver.clone());
+        }
+        let server_key = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: String::new(),
+        };
+        if let Some(session) = self.sessions.get(&server_key) {
+            return Ok(session.driver.clone());
+        }
+        let Some(mut cfg) = self.config(&key.conn_id).cloned() else {
+            return Err(format!("Connection '{}' not found", key.conn_id));
+        };
+        if !key.database.is_empty() {
+            cfg.database = key.database.clone();
+        }
+        create_driver(&cfg).map_err(|e| e.to_string())
+    }
+
+    pub fn create_mongo_collection(&mut self, key: SessionKey, coll_name: String) {
+        if !self.ensure_conn_writable(&key.conn_id, "create collection") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => nightdb_drivers::mongo::create_collection(m, &db_name, &coll_name)
+                    .await
+                    .map(|_| format!("Created collection `{db_name}.{coll_name}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn rename_mongo_collection(
+        &mut self,
+        key: SessionKey,
+        old_name: String,
+        new_name: String,
+    ) {
+        if !self.ensure_conn_writable(&key.conn_id, "rename collection") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => nightdb_drivers::mongo::rename_collection(
+                    m, &db_name, &old_name, &new_name,
+                )
+                .await
+                .map(|_| format!("Renamed `{old_name}` to `{new_name}`"))
+                .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn rename_mongo_database(&mut self, key: SessionKey, new_db: String) {
+        if !self.ensure_conn_writable(&key.conn_id, "rename database") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let old_db = key.database.clone();
+        self.sessions.remove(&key);
+        let target = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: new_db.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => nightdb_drivers::mongo::rename_database(m, &old_db, &new_db)
+                    .await
+                    .map(|_| format!("Renamed database `{old_db}` to `{new_db}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied { target, report });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn clear_mongo_collections(&mut self, key: SessionKey, names: Vec<String>) {
+        if !self.ensure_conn_writable(&key.conn_id, "clear collections") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => {
+                    let mut total = 0_u64;
+                    let mut err = None;
+                    for coll in &names {
+                        match nightdb_drivers::mongo::clear_collection(m, &db_name, coll).await {
+                            Ok(n) => total += n,
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(format!(
+                            "Cleared {total} document(s) from {} collection(s)",
+                            names.len()
+                        )),
+                    }
+                }
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn drop_mongo_collections(&mut self, key: SessionKey, names: Vec<String>) {
+        if !self.ensure_conn_writable(&key.conn_id, "drop collections") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => {
+                    let mut err = None;
+                    for coll in &names {
+                        if let Err(e) =
+                            nightdb_drivers::mongo::drop_collection(m, &db_name, coll).await
+                        {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(format!("Dropped {} collection(s)/view(s)", names.len())),
+                    }
+                }
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn drop_mongo_database(&mut self, key: SessionKey) {
+        if !self.ensure_conn_writable(&key.conn_id, "drop database") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_name = key.database.clone();
+        self.sessions.remove(&key);
+        let server_key = SessionKey {
+            conn_id: key.conn_id.clone(),
+            database: String::new(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => nightdb_drivers::mongo::drop_database(m, &db_name)
+                    .await
+                    .map(|_| format!("Dropped database `{db_name}`"))
+                    .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: server_key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn update_mongo_document(
+        &mut self,
+        key: SessionKey,
+        collection: String,
+        id_value: nightdb_core::mongo::MongoValue,
+        new_doc: nightdb_core::mongo::MongoValue,
+    ) {
+        if !self.ensure_conn_writable(&key.conn_id, "update document") {
+            return;
+        }
+        let Some(driver) = self.sessions.get(&key).map(|s| s.driver.clone()) else {
+            self.toast(true, "Not connected to MongoDB.".to_string());
+            return;
+        };
+        let coll_lit =
+            serde_json::to_string(&collection).unwrap_or_else(|_| format!("{collection:?}"));
+        let id_lit = id_value.to_shell_json(0);
+        let doc_lit = new_doc.to_shell_json(0);
+        let script =
+            format!("db.getCollection({coll_lit}).replaceOne({{ _id: {id_lit} }}, {doc_lit})");
+        self.spawn(async move {
+            let res = driver
+                .execute_script(&script, 1)
+                .await
+                .map(|_| format!("Updated document in `{collection}`"))
+                .map_err(|e| e.to_string());
+            AppEvent::MongoDocUpdated(res)
+        });
+    }
+
+    pub fn open_mcp_tab(&mut self) {
+        self.mcp.attention_requested = false;
+        if let Some(existing_id) = self.tabs.iter().find_map(|t| match t {
+            WorkspaceTab::Mcp(m) => Some(m.id),
+            _ => None,
+        }) {
+            self.active_tab = Some(existing_id);
+            self.tab_manager.scroll_to_active_tab = true;
+            return;
+        }
+        self.next_tab_id += 1;
+        let id = self.next_tab_id;
+        self.push_tab_or_replace_preview(
+            WorkspaceTab::Mcp(Box::new(McpTab {
+                id,
+                title: "MCP Server".to_string(),
+                pinned: false,
+                preview: true,
+                color: crate::theme::TabColor::None,
+            })),
+            true,
+        );
+        self.active_tab = Some(id);
+        self.tab_manager.scroll_to_active_tab = true;
+    }
+
+    pub fn sync_mcp_connections(&self) {
+        if let Some(rt) = &self.mcp.runtime {
+            rt.set_connections(self.connections.clone());
+        }
+    }
+
+    pub fn toggle_mcp_server(&mut self) {
+        if self.mcp.enabled || self.mcp.runtime.is_some() {
+            self.mcp.attention_requested = false;
+            if let Some(rt) = self.mcp.runtime.take() {
+                rt.stop();
+            }
+            self.mcp.enabled = false;
+            for mut req in self.mcp.pending_requests.drain(..) {
+                if let Some(tx) = req.responder.take() {
+                    let _ = tx.send(crate::mcp_server::McpApprovalDecision::Reject {
+                        reason: "MCP Server bol vypnutý v NightDB.".to_string(),
+                    });
+                }
+            }
+            self.toast(false, "MCP Server bol zastavený.".to_string());
+        } else {
+            let runtime = crate::mcp_server::McpServerRuntime::start(
+                &self.rt,
+                self.settings.mcp_port,
+                self.settings.mcp_policy,
+                self.connections.clone(),
+                self.tx.clone(),
+                self.ctx.clone(),
+            );
+            self.mcp.runtime = Some(runtime);
+            self.mcp.enabled = true;
+        }
+    }
+
+    pub fn handle_mcp_actions(&mut self, actions: Vec<crate::mcp_view::McpUiAction>) {
+        use crate::mcp_server::McpApprovalDecision;
+        use crate::mcp_view::McpUiAction;
+
+        for action in actions {
+            match action {
+                McpUiAction::ToggleServer => self.toggle_mcp_server(),
+                McpUiAction::SetPolicy(pol) => {
+                    self.settings.mcp_policy = pol;
+                    self.settings.save();
+                    if let Some(rt) = &self.mcp.runtime {
+                        rt.set_policy(pol);
+                    }
+                }
+                McpUiAction::SetPort(new_port) => {
+                    if self.settings.mcp_port != new_port {
+                        self.settings.mcp_port = new_port;
+                        self.settings.save();
+                        if self.mcp.enabled {
+                            self.toggle_mcp_server();
+                            self.toggle_mcp_server();
+                        } else {
+                            self.toast(false, format!("MCP port nastavený na {new_port}."));
+                        }
+                    }
+                }
+                McpUiAction::ApproveRequest(req_id) => {
+                    if let Some(pos) = self.mcp.pending_requests.iter().position(|r| r.id == req_id) {
+                        let mut req = self.mcp.pending_requests.remove(pos);
+                        if let Some(tx) = req.responder.take() {
+                            let edited = if req.edited_query != req.query_text {
+                                Some(req.edited_query.clone())
+                            } else {
+                                None
+                            };
+                            let _ = tx.send(McpApprovalDecision::Approve { edited_query: edited });
+                        }
+                    }
+                }
+                McpUiAction::RejectRequest(req_id, reason) => {
+                    if let Some(pos) = self.mcp.pending_requests.iter().position(|r| r.id == req_id) {
+                        let mut req = self.mcp.pending_requests.remove(pos);
+                        if let Some(tx) = req.responder.take() {
+                            let _ = tx.send(McpApprovalDecision::Reject { reason });
+                        }
+                    }
+                }
+                McpUiAction::ApproveAll => {
+                    for mut req in self.mcp.pending_requests.drain(..) {
+                        if let Some(tx) = req.responder.take() {
+                            let edited = if req.edited_query != req.query_text {
+                                Some(req.edited_query.clone())
+                            } else {
+                                None
+                            };
+                            let _ = tx.send(McpApprovalDecision::Approve { edited_query: edited });
+                        }
+                    }
+                }
+                McpUiAction::RejectAll => {
+                    for mut req in self.mcp.pending_requests.drain(..) {
+                        if let Some(tx) = req.responder.take() {
+                            let _ = tx.send(McpApprovalDecision::Reject {
+                                reason: "Hromadne zamietnuté používateľom v NightDB".to_string(),
+                            });
+                        }
+                    }
+                }
+                McpUiAction::StopExecution(exec_id, reason) => {
+                    if let Some(exec) = self.mcp.active_executions.iter_mut().find(|e| e.id == exec_id) {
+                        exec.stopping = true;
+                        if let Ok(mut guard) = exec.abort_reason.lock() {
+                            *guard = reason;
+                        }
+                        if let Some(tx) = exec.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(driver) = exec.driver.clone() {
+                            self.rt.spawn(async move {
+                                driver.cancel().await;
+                            });
+                        }
+                    }
+                }
+                McpUiAction::ClearLog => {
+                    self.mcp.activity_log.clear();
+                }
+                McpUiAction::OpenInQueryTab {
+                    server_id,
+                    database,
+                    query,
+                } => {
+                    let key = SessionKey {
+                        conn_id: server_id,
+                        database,
+                    };
+                    self.open_query(&key, None, query);
+                }
+            }
+        }
+    }
+}
+
+/// Column metadata of the table, in the order the server returned the columns.
+fn merge_columns(table: &[ColumnInfo], result: Vec<ColumnInfo>) -> Vec<ColumnInfo> {
+    if result.is_empty() {
+        return table.to_vec();
+    }
+    result
+        .into_iter()
+        .map(|c| {
+            table
+                .iter()
+                .find(|t| t.name == c.name)
+                .cloned()
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
+fn changes_schema(sql: &str) -> bool {
+    nightdb_core::sql::tokenize(sql, DbKind::Sqlite)
+        .into_iter()
+        .filter(|(kind, _)| *kind == nightdb_core::sql::TokenKind::Keyword)
+        .any(|(_, range)| {
+            ["CREATE", "DROP", "ALTER", "RENAME"]
+                .iter()
+                .any(|k| sql[range.clone()].eq_ignore_ascii_case(k))
+        })
+}

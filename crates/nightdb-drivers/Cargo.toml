@@ -1,0 +1,24 @@
+[package]
+name = "nightdb-drivers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+boa_engine = "0.22"
+boa_gc = "0.22"
+bytes = "1"
+chrono.workspace = true
+flate2 = { version = "1", features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+mongodb = "2.8"
+mysql_async.workspace = true
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+makiko.workspace = true
+nightdb-core = { path = "../nightdb-core" }
+serde_json.workspace = true
+tiberius.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }
+tokio-postgres.workspace = true

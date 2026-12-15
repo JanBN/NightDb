@@ -1,5 +1,5 @@
 @echo off
-rem Builds (debug) and runs rustdb-app
+rem Builds (debug) and runs nightdb-app
 rem Usage: build_and_run.bat [nopause]
 setlocal
 set "NOPAUSE="
@@ -15,7 +15,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-cargo run -p rustdb-app
+cargo run -p nightdb-app
 if errorlevel 1 goto :fail
 
 exit /b 0
