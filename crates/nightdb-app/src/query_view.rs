@@ -176,13 +176,19 @@ fn toolbar(
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(connection)
-                    .size(TextSize::XS)
-                    .color(p.text_dim),
-            );
-        });
+        if ui.available_width() >= 48.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(connection)
+                            .size(TextSize::XS)
+                            .color(p.text_dim),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(connection);
+            });
+        }
     });
 }
 

@@ -12,6 +12,12 @@ pub enum FilterParseError {
     UnterminatedQuote,
     #[error("Expected value after operator '{0}'")]
     ExpectedValue(String),
+    #[error("Unmatched ')'")]
+    UnexpectedCloseParen,
+    #[error("Expected ')'")]
+    ExpectedCloseParen,
+    #[error("Expected 'AND' in BETWEEN expression")]
+    ExpectedBetweenAnd,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +40,7 @@ pub enum FilterExpr {
     Contains(String),
     StartsWith(String),
     EndsWith(String),
+    Like(String),
     DateRange { start: String, end: String },
 }
 
@@ -59,65 +66,16 @@ pub fn parse_filter(input: &str) -> Result<FilterExpr, FilterParseError> {
         return Ok(FilterExpr::MatchAll);
     }
 
-    let or_groups = split_top_level_commas(trimmed)?;
-    let mut or_exprs = Vec::with_capacity(or_groups.len());
-
-    for group in or_groups {
-        let g = group.trim();
-        if g.is_empty() {
-            continue;
+    let mut scanner = Scanner::new(trimmed);
+    let expr = parse_or(&mut scanner, 0)?;
+    scanner.skip_ws();
+    if !scanner.is_eof() {
+        if scanner.peek_prefix(")") {
+            return Err(FilterParseError::UnexpectedCloseParen);
         }
-        let and_expr = parse_and_group(g)?;
-        or_exprs.push(and_expr);
+        return Err(FilterParseError::UnexpectedEof);
     }
-
-    match or_exprs.len() {
-        0 => Ok(FilterExpr::MatchAll),
-        1 => Ok(or_exprs.into_iter().next().unwrap()),
-        _ => Ok(FilterExpr::Or(or_exprs)),
-    }
-}
-
-fn split_top_level_commas(input: &str) -> Result<Vec<String>, FilterParseError> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut quote: Option<char> = None;
-
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            current.push(c);
-            if c == '\\' {
-                if let Some(next_c) = chars.next() {
-                    current.push(next_c);
-                }
-            } else if c == q {
-                quote = None;
-            }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-            current.push(c);
-        } else if c == ',' {
-            parts.push(std::mem::take(&mut current));
-        } else if c == '|' && chars.peek() == Some(&'|') {
-            chars.next();
-            if current.trim().is_empty() {
-                return Err(FilterParseError::ExpectedValue("||".to_string()));
-            }
-            parts.push(std::mem::take(&mut current));
-            if chars.clone().all(char::is_whitespace) {
-                return Err(FilterParseError::UnexpectedEof);
-            }
-        } else {
-            current.push(c);
-        }
-    }
-
-    if quote.is_some() {
-        return Err(FilterParseError::UnterminatedQuote);
-    }
-    parts.push(current);
-    Ok(parts)
+    Ok(expr)
 }
 
 struct Scanner<'a> {
@@ -151,7 +109,7 @@ impl<'a> Scanner<'a> {
         self.chars.peek().is_none()
     }
 
-    fn starts_with_ci(&self, kw: &str) -> bool {
+    fn starts_with_kw(&self, kw: &str) -> bool {
         let rest = &self.src[self.pos..];
         let Some(candidate) = rest.get(..kw.len()) else {
             return false;
@@ -160,7 +118,11 @@ impl<'a> Scanner<'a> {
             return false;
         }
         let after = &rest[kw.len()..];
-        after.is_empty() || after.chars().next().is_some_and(|c| c.is_whitespace())
+        after.is_empty()
+            || after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '&' | '|'))
     }
 
     fn consume_bytes(&mut self, n: usize) {
@@ -179,7 +141,7 @@ impl<'a> Scanner<'a> {
         self.src[self.pos..].starts_with(p)
     }
 
-    fn read_value(&mut self) -> Result<String, FilterParseError> {
+    fn read_value(&mut self, paren_depth: usize) -> Result<(String, bool), FilterParseError> {
         self.skip_ws();
         let Some(&(_, first)) = self.chars.peek() else {
             return Err(FilterParseError::UnexpectedEof);
@@ -205,7 +167,7 @@ impl<'a> Scanner<'a> {
                         return Err(FilterParseError::UnterminatedQuote);
                     }
                 } else if c == quote {
-                    return Ok(out);
+                    return Ok((out, true));
                 } else {
                     out.push(c);
                 }
@@ -215,7 +177,12 @@ impl<'a> Scanner<'a> {
 
         let mut out = String::new();
         while let Some(&(idx, c)) = self.chars.peek() {
-            if c.is_whitespace() || self.src[idx..].starts_with("&&") || self.src[idx..].starts_with("||") {
+            if c.is_whitespace()
+                || c == ','
+                || (paren_depth > 0 && c == ')')
+                || self.src[idx..].starts_with("&&")
+                || self.src[idx..].starts_with("||")
+            {
                 break;
             }
             out.push(c);
@@ -237,33 +204,142 @@ impl<'a> Scanner<'a> {
                 && t[3].is_ascii_digit()
                 && t[4].is_ascii_digit()
             {
-                let time_len = time.find(char::is_whitespace).unwrap_or(time.len());
+                let time_len = time
+                    .find(|c: char| c.is_whitespace() || c == ',' || (paren_depth > 0 && c == ')'))
+                    .unwrap_or(time.len());
                 out.push(' ');
                 out.push_str(&time[..time_len]);
                 let skip = rest.len() - time.len() + time_len;
                 self.consume_bytes(skip);
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 }
 
-fn parse_and_group(group: &str) -> Result<FilterExpr, FilterParseError> {
-    let mut scanner = Scanner::new(group);
-    let mut exprs = Vec::new();
+fn at_or_boundary(scanner: &mut Scanner<'_>, paren_depth: usize) -> bool {
+    scanner.is_eof()
+        || scanner.peek_prefix(",")
+        || scanner.peek_prefix("||")
+        || scanner.starts_with_kw("OR")
+        || (paren_depth > 0 && scanner.peek_prefix(")"))
+}
 
-    while !scanner.is_eof() {
-        if scanner.peek_prefix("&&") {
-            if exprs.is_empty() {
-                return Err(FilterParseError::ExpectedValue("&&".to_string()));
-            }
-            scanner.consume_bytes(2);
-            if scanner.is_eof() || scanner.peek_prefix("&&") {
-                return Err(FilterParseError::ExpectedValue("&&".to_string()));
-            }
-            continue;
+fn parse_or(scanner: &mut Scanner<'_>, paren_depth: usize) -> Result<FilterExpr, FilterParseError> {
+    let mut or_exprs = Vec::new();
+    // Skip leading commas for backwards compatibility with split_top_level_commas.
+    loop {
+        scanner.skip_ws();
+        if scanner.peek_prefix(",") {
+            scanner.consume_bytes(1);
+        } else {
+            break;
         }
-        exprs.push(parse_element(&mut scanner)?);
+    }
+    if scanner.is_eof() || (paren_depth > 0 && scanner.peek_prefix(")")) {
+        return Ok(FilterExpr::MatchAll);
+    }
+
+    if scanner.peek_prefix("||") {
+        return Err(FilterParseError::ExpectedValue("||".to_string()));
+    }
+    if scanner.starts_with_kw("OR") {
+        return Err(FilterParseError::ExpectedValue("OR".to_string()));
+    }
+
+    or_exprs.push(parse_and(scanner, paren_depth)?);
+
+    loop {
+        scanner.skip_ws();
+        if scanner.peek_prefix(",") {
+            scanner.consume_bytes(1);
+            loop {
+                scanner.skip_ws();
+                if scanner.peek_prefix(",") {
+                    scanner.consume_bytes(1);
+                } else {
+                    break;
+                }
+            }
+            if scanner.is_eof() || (paren_depth > 0 && scanner.peek_prefix(")")) {
+                break;
+            }
+            if scanner.peek_prefix("||") {
+                return Err(FilterParseError::ExpectedValue("||".to_string()));
+            }
+            if scanner.starts_with_kw("OR") {
+                return Err(FilterParseError::ExpectedValue("OR".to_string()));
+            }
+            or_exprs.push(parse_and(scanner, paren_depth)?);
+        } else if scanner.peek_prefix("||") {
+            scanner.consume_bytes(2);
+            if scanner.is_eof() {
+                return Err(FilterParseError::UnexpectedEof);
+            }
+            if (paren_depth > 0 && scanner.peek_prefix(")"))
+                || scanner.peek_prefix(",")
+                || scanner.peek_prefix("||")
+                || scanner.starts_with_kw("OR")
+            {
+                return Err(FilterParseError::ExpectedValue("||".to_string()));
+            }
+            or_exprs.push(parse_and(scanner, paren_depth)?);
+        } else if scanner.starts_with_kw("OR") {
+            scanner.consume_bytes(2);
+            if scanner.is_eof()
+                || (paren_depth > 0 && scanner.peek_prefix(")"))
+                || scanner.peek_prefix(",")
+                || scanner.peek_prefix("||")
+                || scanner.starts_with_kw("OR")
+            {
+                return Err(FilterParseError::ExpectedValue("OR".to_string()));
+            }
+            or_exprs.push(parse_and(scanner, paren_depth)?);
+        } else {
+            break;
+        }
+    }
+
+    match or_exprs.len() {
+        0 => Ok(FilterExpr::MatchAll),
+        1 => Ok(or_exprs.into_iter().next().unwrap()),
+        _ => Ok(FilterExpr::Or(or_exprs)),
+    }
+}
+
+fn parse_and(scanner: &mut Scanner<'_>, paren_depth: usize) -> Result<FilterExpr, FilterParseError> {
+    scanner.skip_ws();
+    if scanner.peek_prefix("&&") {
+        return Err(FilterParseError::ExpectedValue("&&".to_string()));
+    }
+    if scanner.starts_with_kw("AND") {
+        return Err(FilterParseError::ExpectedValue("AND".to_string()));
+    }
+
+    let mut exprs = vec![parse_not(scanner, paren_depth)?];
+
+    loop {
+        if at_or_boundary(scanner, paren_depth) {
+            break;
+        }
+        if scanner.peek_prefix("&&") {
+            scanner.consume_bytes(2);
+            if at_or_boundary(scanner, paren_depth)
+                || scanner.peek_prefix("&&")
+                || scanner.starts_with_kw("AND")
+            {
+                return Err(FilterParseError::ExpectedValue("&&".to_string()));
+            }
+        } else if scanner.starts_with_kw("AND") {
+            scanner.consume_bytes(3);
+            if at_or_boundary(scanner, paren_depth)
+                || scanner.peek_prefix("&&")
+                || scanner.starts_with_kw("AND")
+            {
+                return Err(FilterParseError::ExpectedValue("AND".to_string()));
+            }
+        }
+        exprs.push(parse_not(scanner, paren_depth)?);
     }
 
     match exprs.len() {
@@ -273,42 +349,205 @@ fn parse_and_group(group: &str) -> Result<FilterExpr, FilterParseError> {
     }
 }
 
-fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseError> {
+fn parse_not(scanner: &mut Scanner<'_>, paren_depth: usize) -> Result<FilterExpr, FilterParseError> {
     scanner.skip_ws();
 
-    // Multi-word keywords first
-    if scanner.starts_with_ci("NOT") {
-        let saved_pos = scanner.pos;
+    if scanner.starts_with_kw("NOT") {
         scanner.consume_bytes(3);
         scanner.skip_ws();
-        if scanner.starts_with_ci("NULL") {
+        if scanner.starts_with_kw("NULL") {
             scanner.consume_bytes(4);
             return Ok(FilterExpr::IsNotNull);
         }
-        if scanner.starts_with_ci("EMPTY") {
+        if scanner.starts_with_kw("EMPTY") {
             scanner.consume_bytes(5);
             return Ok(FilterExpr::IsNotEmpty);
         }
-        // Rollback if NOT wasn't followed by NULL/EMPTY
-        *scanner = Scanner::new(scanner.src);
-        scanner.consume_bytes(saved_pos);
+        let inner = parse_not(scanner, paren_depth)
+            .map_err(|_| FilterParseError::ExpectedValue("NOT".to_string()))?;
+        return Ok(FilterExpr::Not(Box::new(inner)));
     }
 
-    if scanner.starts_with_ci("NULL") {
+    if scanner.peek_prefix("!")
+        && !scanner.peek_prefix("!=")
+        && !scanner.peek_prefix("!^")
+        && !scanner.peek_prefix("!$")
+    {
+        scanner.consume_bytes(1);
+        scanner.skip_ws();
+        if scanner.starts_with_kw("NULL") {
+            scanner.consume_bytes(4);
+            return Ok(FilterExpr::IsNotNull);
+        }
+        if scanner.starts_with_kw("EMPTY") {
+            scanner.consume_bytes(5);
+            return Ok(FilterExpr::IsNotEmpty);
+        }
+        let inner = parse_not(scanner, paren_depth)
+            .map_err(|_| FilterParseError::ExpectedValue("!".to_string()))?;
+        return Ok(FilterExpr::Not(Box::new(inner)));
+    }
+
+    parse_primary(scanner, paren_depth)
+}
+
+fn parse_primary(
+    scanner: &mut Scanner<'_>,
+    paren_depth: usize,
+) -> Result<FilterExpr, FilterParseError> {
+    scanner.skip_ws();
+    if scanner.is_eof() {
+        return Err(FilterParseError::UnexpectedEof);
+    }
+
+    if scanner.peek_prefix("(") {
+        scanner.consume_bytes(1);
+        scanner.skip_ws();
+        if scanner.peek_prefix(")") {
+            return Err(FilterParseError::ExpectedValue("()".to_string()));
+        }
+        let inner = parse_or(scanner, paren_depth + 1)?;
+        scanner.skip_ws();
+        if !scanner.peek_prefix(")") {
+            return Err(FilterParseError::ExpectedCloseParen);
+        }
+        scanner.consume_bytes(1);
+        return Ok(inner);
+    }
+
+    if scanner.peek_prefix(")") {
+        return Err(FilterParseError::UnexpectedCloseParen);
+    }
+
+    if scanner.starts_with_kw("IS") {
+        scanner.consume_bytes(2);
+        scanner.skip_ws();
+        let negated = if scanner.starts_with_kw("NOT") {
+            scanner.consume_bytes(3);
+            scanner.skip_ws();
+            true
+        } else {
+            false
+        };
+        if scanner.starts_with_kw("NULL") {
+            scanner.consume_bytes(4);
+            return Ok(if negated {
+                FilterExpr::IsNotNull
+            } else {
+                FilterExpr::IsNull
+            });
+        }
+        if scanner.starts_with_kw("EMPTY") {
+            scanner.consume_bytes(5);
+            return Ok(if negated {
+                FilterExpr::IsNotEmpty
+            } else {
+                FilterExpr::IsEmpty
+            });
+        }
+        if scanner.starts_with_kw("TRUE") {
+            scanner.consume_bytes(4);
+            let e = FilterExpr::BoolEq(true);
+            return Ok(if negated { FilterExpr::Not(Box::new(e)) } else { e });
+        }
+        if scanner.starts_with_kw("FALSE") {
+            scanner.consume_bytes(5);
+            let e = FilterExpr::BoolEq(false);
+            return Ok(if negated { FilterExpr::Not(Box::new(e)) } else { e });
+        }
+        return Err(FilterParseError::ExpectedValue("IS".to_string()));
+    }
+
+    if scanner.starts_with_kw("NULL") {
         scanner.consume_bytes(4);
         return Ok(FilterExpr::IsNull);
     }
-    if scanner.starts_with_ci("EMPTY") {
+    if scanner.starts_with_kw("EMPTY") {
         scanner.consume_bytes(5);
         return Ok(FilterExpr::IsEmpty);
     }
-    if scanner.starts_with_ci("TRUE") {
+    if scanner.starts_with_kw("TRUE") {
         scanner.consume_bytes(4);
         return Ok(FilterExpr::BoolEq(true));
     }
-    if scanner.starts_with_ci("FALSE") {
+    if scanner.starts_with_kw("FALSE") {
         scanner.consume_bytes(5);
         return Ok(FilterExpr::BoolEq(false));
+    }
+
+    if scanner.starts_with_kw("IN") {
+        scanner.consume_bytes(2);
+        scanner.skip_ws();
+        if !scanner.peek_prefix("(") {
+            return Err(FilterParseError::ExpectedValue("IN".to_string()));
+        }
+        scanner.consume_bytes(1);
+        let mut items = Vec::new();
+        loop {
+            scanner.skip_ws();
+            if scanner.peek_prefix(")") {
+                scanner.consume_bytes(1);
+                break;
+            }
+            if scanner.is_eof() {
+                return Err(FilterParseError::ExpectedCloseParen);
+            }
+            let (val, _) = scanner
+                .read_value(paren_depth + 1)
+                .map_err(|_| FilterParseError::ExpectedValue("IN".to_string()))?;
+            items.push(FilterExpr::Eq(val));
+            scanner.skip_ws();
+            if scanner.peek_prefix(",") {
+                scanner.consume_bytes(1);
+            } else if !scanner.peek_prefix(")") {
+                if scanner.is_eof() {
+                    return Err(FilterParseError::ExpectedCloseParen);
+                }
+            }
+        }
+        return match items.len() {
+            0 => Err(FilterParseError::ExpectedValue("IN".to_string())),
+            1 => Ok(items.into_iter().next().unwrap()),
+            _ => Ok(FilterExpr::Or(items)),
+        };
+    }
+
+    if scanner.starts_with_kw("BETWEEN") {
+        scanner.consume_bytes(7);
+        scanner.skip_ws();
+        let low = if let Some((start, _)) = try_parse_relative_range(scanner) {
+            FilterExpr::Ge(start)
+        } else {
+            let (v, _) = scanner
+                .read_value(paren_depth)
+                .map_err(|_| FilterParseError::ExpectedValue("BETWEEN".to_string()))?;
+            FilterExpr::Ge(v)
+        };
+        scanner.skip_ws();
+        if !scanner.starts_with_kw("AND") {
+            return Err(FilterParseError::ExpectedBetweenAnd);
+        }
+        scanner.consume_bytes(3);
+        scanner.skip_ws();
+        let high = if let Some((_, end)) = try_parse_relative_range(scanner) {
+            FilterExpr::Lt(end)
+        } else {
+            let (v, _) = scanner
+                .read_value(paren_depth)
+                .map_err(|_| FilterParseError::ExpectedValue("BETWEEN ... AND".to_string()))?;
+            FilterExpr::Le(v)
+        };
+        return Ok(FilterExpr::And(vec![low, high]));
+    }
+
+    for (kw, len) in [("ILIKE", 5usize), ("LIKE", 4usize)] {
+        if scanner.starts_with_kw(kw) {
+            scanner.consume_bytes(len);
+            let (pat, _) = scanner
+                .read_value(paren_depth)
+                .map_err(|_| FilterParseError::ExpectedValue(kw.to_string()))?;
+            return Ok(FilterExpr::Like(pat));
+        }
     }
 
     // Relative date keywords
@@ -316,14 +555,26 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
         return Ok(range);
     }
 
-    // Two-char prefix operators
-    for (op, kind) in [("!^", "not_starts"), ("!$", "not_ends"), ("!=", "ne"), ("<>", "ne"), ("<=", "le"), (">=", "ge")] {
+    // Multi-char prefix operators
+    for (op, kind) in [
+        ("!^", "not_starts"),
+        ("!$", "not_ends"),
+        ("!==", "ne"),
+        ("!=", "ne"),
+        ("<>", "ne"),
+        ("<=", "le"),
+        ("=<", "le"),
+        (">=", "ge"),
+        ("=>", "ge"),
+        ("==", "eq"),
+    ] {
         if scanner.peek_prefix(op) {
             scanner.consume_bytes(op.len());
-            if matches!(kind, "ne" | "le" | "ge") {
+            if matches!(kind, "eq" | "ne" | "le" | "ge") {
                 scanner.skip_ws();
                 if let Some((start, end)) = try_parse_relative_range(scanner) {
                     return Ok(match kind {
+                        "eq" => FilterExpr::DateRange { start, end },
                         "ne" => FilterExpr::Not(Box::new(FilterExpr::DateRange { start, end })),
                         "le" => FilterExpr::Lt(end),
                         "ge" => FilterExpr::Ge(start),
@@ -331,10 +582,13 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
                     });
                 }
             }
-            let val = scanner.read_value().map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
+            let (val, _) = scanner
+                .read_value(paren_depth)
+                .map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
             return Ok(match kind {
                 "not_starts" => FilterExpr::Not(Box::new(FilterExpr::StartsWith(val))),
                 "not_ends" => FilterExpr::Not(Box::new(FilterExpr::EndsWith(val))),
+                "eq" => FilterExpr::Eq(val),
                 "ne" => FilterExpr::Ne(val),
                 "le" => FilterExpr::Le(val),
                 "ge" => FilterExpr::Ge(val),
@@ -344,7 +598,15 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
     }
 
     // Single-char prefix operators
-    for (op, kind) in [("=", "eq"), ("<", "lt"), (">", "gt"), ("^", "starts"), ("$", "ends"), ("+", "contains"), ("~", "not_contains")] {
+    for (op, kind) in [
+        ("=", "eq"),
+        ("<", "lt"),
+        (">", "gt"),
+        ("^", "starts"),
+        ("$", "ends"),
+        ("+", "contains"),
+        ("~", "not_contains"),
+    ] {
         if scanner.peek_prefix(op) {
             scanner.consume_bytes(op.len());
             if matches!(kind, "eq" | "lt" | "gt") {
@@ -358,7 +620,9 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
                     });
                 }
             }
-            let val = scanner.read_value().map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
+            let (val, _) = scanner
+                .read_value(paren_depth)
+                .map_err(|_| FilterParseError::ExpectedValue(op.to_string()))?;
             return Ok(match kind {
                 "eq" => FilterExpr::Eq(val),
                 "lt" => FilterExpr::Lt(val),
@@ -372,8 +636,17 @@ fn parse_element(scanner: &mut Scanner<'_>) -> Result<FilterExpr, FilterParseErr
         }
     }
 
-    // Bare value (quoted or unquoted)
-    let val = scanner.read_value()?;
+    // Bare value (quoted or unquoted), with optional `a..b` / `a..=b` range shorthand.
+    let (val, quoted) = scanner.read_value(paren_depth)?;
+    if !quoted && let Some((a, rest)) = val.split_once("..") {
+        let b = rest.strip_prefix('=').unwrap_or(rest);
+        if !a.is_empty() && !b.is_empty() && !b.starts_with('.') {
+            return Ok(FilterExpr::And(vec![
+                FilterExpr::Ge(a.to_string()),
+                FilterExpr::Le(b.to_string()),
+            ]));
+        }
+    }
     Ok(FilterExpr::Contains(val))
 }
 
@@ -398,7 +671,7 @@ fn try_parse_relative_range(scanner: &mut Scanner<'_>) -> Option<(String, String
     let day = Duration::days(1);
 
     for (kw, shift) in [("TODAY", 0i64), ("YESTERDAY", -1), ("TOMORROW", 1)] {
-        if scanner.starts_with_ci(kw) {
+        if scanner.starts_with_kw(kw) {
             scanner.consume_bytes(kw.len());
             let d = today + Duration::days(shift);
             return Some(date_range_pair(d, d + day));
@@ -406,23 +679,23 @@ fn try_parse_relative_range(scanner: &mut Scanner<'_>) -> Option<(String, String
     }
 
     for (kw, offset) in [("LAST", -1i32), ("THIS", 0i32), ("NEXT", 1i32)] {
-        if scanner.starts_with_ci(kw) {
+        if scanner.starts_with_kw(kw) {
             let saved = scanner.pos;
             scanner.consume_bytes(kw.len());
             scanner.skip_ws();
-            if scanner.starts_with_ci("WEEK") {
+            if scanner.starts_with_kw("WEEK") {
                 scanner.consume_bytes(4);
                 let days_from_mon = today.weekday().num_days_from_monday() as i64;
                 let mon = today - Duration::days(days_from_mon) + Duration::weeks(offset as i64);
                 return Some(date_range_pair(mon, mon + Duration::weeks(1)));
             }
-            if scanner.starts_with_ci("MONTH") {
+            if scanner.starts_with_kw("MONTH") {
                 scanner.consume_bytes(5);
                 let (y, m) = shift_month(today.year(), today.month() as i32, offset);
                 let (ny, nm) = shift_month(y, m, 1);
                 return Some(date_range_pair(month_start(y, m)?, month_start(ny, nm)?));
             }
-            if scanner.starts_with_ci("YEAR") {
+            if scanner.starts_with_kw("YEAR") {
                 scanner.consume_bytes(4);
                 let y = today.year() + offset;
                 return Some(date_range_pair(month_start(y, 1)?, month_start(y + 1, 1)?));
@@ -597,7 +870,7 @@ fn validate_expr(expr: &FilterExpr, class: TypeClass) -> Result<(), String> {
             }
             Ok(())
         }
-        FilterExpr::StartsWith(_) | FilterExpr::EndsWith(_) => Ok(()),
+        FilterExpr::StartsWith(_) | FilterExpr::EndsWith(_) | FilterExpr::Like(_) => Ok(()),
     }
 }
 
@@ -793,6 +1066,10 @@ fn condition(
             let ph = push_param(SqlParam::Text(format!("%{}", like(v))), params);
             format!("{col_text} {like_op} {ph}{escape}")
         }
+        FilterExpr::Like(pat) => {
+            let ph = push_param(SqlParam::Text(pat.clone()), params);
+            format!("{col_text} {like_op} {ph}{escape}")
+        }
         FilterExpr::DateRange { start, end } => {
             // SQLite stores dates as text; servers compare natively.
             let as_text = kind == DbKind::Sqlite || (kind == DbKind::Mssql && !class.is_temporal());
@@ -864,6 +1141,7 @@ fn compile_cmp(
 
 /// The parameter a compared value is sent as; `Text` also means the column is cast to text.
 fn cmp_param(raw: &str, class: TypeClass, kind: DbKind) -> SqlParam {
+    let trimmed = raw.trim();
     // Only bind numbers for numeric/bool columns (or untyped `Other` outside SQL Server, which
     // would otherwise coerce the whole text column to a number and fail on the first word).
     let numbers = class.is_numeric()
@@ -871,9 +1149,11 @@ fn cmp_param(raw: &str, class: TypeClass, kind: DbKind) -> SqlParam {
         || (class == TypeClass::Other && kind != DbKind::Mssql);
     if !numbers {
         SqlParam::Text(raw.to_string())
-    } else if let Ok(i) = raw.parse::<i64>() {
+    } else if let Ok(i) = trimmed.parse::<i64>() {
         SqlParam::Int(i)
-    } else if let Ok(f) = raw.parse::<f64>() {
+    } else if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
         SqlParam::Float(f)
     } else {
         SqlParam::Text(raw.to_string())
@@ -948,6 +1228,12 @@ pub fn eval_cell(expr: &FilterExpr, cell: &CellValue) -> bool {
                 .to_lowercase()
                 .ends_with(&v.to_lowercase())
         }
+        FilterExpr::Like(pat) => {
+            if cell.is_null() {
+                return false;
+            }
+            like_match(&cell.as_display_string(), pat)
+        }
         FilterExpr::DateRange { start, end } => {
             if cell.is_null() {
                 return false;
@@ -956,6 +1242,57 @@ pub fn eval_cell(expr: &FilterExpr, cell: &CellValue) -> bool {
             s.as_str() >= start.as_str() && s.as_str() < end.as_str()
         }
     }
+}
+
+fn like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    #[derive(Clone, Copy)]
+    enum Token {
+        AnySeq,
+        AnyOne,
+        Char(char),
+    }
+    let mut pat = Vec::new();
+    let lower = pattern.to_lowercase();
+    let mut chars = lower.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    pat.push(Token::Char(esc));
+                } else {
+                    pat.push(Token::Char('\\'));
+                }
+            }
+            '%' => {
+                if !matches!(pat.last(), Some(Token::AnySeq)) {
+                    pat.push(Token::AnySeq);
+                }
+            }
+            '_' => pat.push(Token::AnyOne),
+            other => pat.push(Token::Char(other)),
+        }
+    }
+
+    let mut dp = vec![false; pat.len() + 1];
+    dp[0] = true;
+    for (j, tok) in pat.iter().enumerate() {
+        if matches!(tok, Token::AnySeq) {
+            dp[j + 1] = dp[j];
+        }
+    }
+    for &tc in &t {
+        let mut next = vec![false; pat.len() + 1];
+        for (j, tok) in pat.iter().enumerate() {
+            next[j + 1] = match tok {
+                Token::AnySeq => next[j] || dp[j + 1],
+                Token::AnyOne => dp[j],
+                Token::Char(pc) => dp[j] && tc == *pc,
+            };
+        }
+        dp = next;
+    }
+    dp[pat.len()]
 }
 
 fn compare_cell(cell: &CellValue, raw: &str, pred: fn(std::cmp::Ordering) -> bool) -> bool {
@@ -1282,5 +1619,124 @@ mod tests {
         let lt_dt = typed(parse_filter("<2026-01-01 01:00").unwrap(), TypeClass::DateTime);
         assert!(eval_cell(&lt_dt, &CellValue::Text("2026-01-01T00:30:00".into())));
         assert!(!eval_cell(&lt_dt, &CellValue::Text("2026-01-01T02:00:00".into())));
+    }
+
+    #[test]
+    fn comprehensive_comparisons_logical_keywords_and_grouping() {
+        // All comparison variants with and without spaces
+        for (raw, expected) in [
+            ("< 50", FilterExpr::Lt("50".into())),
+            ("<= 50", FilterExpr::Le("50".into())),
+            ("=< 50", FilterExpr::Le("50".into())),
+            ("> 50", FilterExpr::Gt("50".into())),
+            (">= 50", FilterExpr::Ge("50".into())),
+            ("=> 50", FilterExpr::Ge("50".into())),
+            ("= 50", FilterExpr::Eq("50".into())),
+            ("== 50", FilterExpr::Eq("50".into())),
+            ("!= 50", FilterExpr::Ne("50".into())),
+            ("!== 50", FilterExpr::Ne("50".into())),
+            ("<> 50", FilterExpr::Ne("50".into())),
+            ("< -50.5", FilterExpr::Lt("-50.5".into())),
+        ] {
+            assert_eq!(parse_filter(raw).unwrap(), expected, "{raw}");
+            assert!(validate_filter(raw, TypeClass::Float).is_ok(), "{raw}");
+        }
+
+        // Logical keywords AND / OR / NOT / ! and precedence
+        let expr = parse_filter("> 10 AND < 50 OR = 100").unwrap();
+        assert_eq!(
+            expr,
+            FilterExpr::Or(vec![
+                FilterExpr::And(vec![FilterExpr::Gt("10".into()), FilterExpr::Lt("50".into())]),
+                FilterExpr::Eq("100".into()),
+            ])
+        );
+        assert!(validate_filter("> 10 AND < 50 OR = 100", TypeClass::Float).is_ok());
+        assert!(eval_cell(&expr, &CellValue::Float(25.5)));
+        assert!(eval_cell(&expr, &CellValue::Float(100.0)));
+        assert!(!eval_cell(&expr, &CellValue::Float(50.0)));
+
+        // Parentheses grouping
+        let grouped = parse_filter("(=1 OR =2) AND NOT NULL").unwrap();
+        assert!(validate_filter("(=1 OR =2) AND NOT NULL", TypeClass::Int).is_ok());
+        assert!(eval_cell(&grouped, &CellValue::Int(2)));
+        assert!(!eval_cell(&grouped, &CellValue::Null));
+
+        let negated_group = parse_filter("NOT (=1, =2)").unwrap();
+        assert!(eval_cell(&negated_group, &CellValue::Int(3)));
+        assert!(!eval_cell(&negated_group, &CellValue::Int(1)));
+
+        let bang_group = parse_filter("!(>10 <20)").unwrap();
+        assert!(eval_cell(&bang_group, &CellValue::Int(5)));
+        assert!(!eval_cell(&bang_group, &CellValue::Int(15)));
+
+        // BETWEEN and .. range shorthand
+        let between = parse_filter("BETWEEN 10 AND 50").unwrap();
+        assert!(validate_filter("BETWEEN 10 AND 50", TypeClass::Float).is_ok());
+        assert!(eval_cell(&between, &CellValue::Float(10.0)));
+        assert!(eval_cell(&between, &CellValue::Float(50.0)));
+        assert!(!eval_cell(&between, &CellValue::Float(50.1)));
+
+        let not_between = parse_filter("NOT BETWEEN 10 AND 50").unwrap();
+        assert!(!eval_cell(&not_between, &CellValue::Float(25.0)));
+        assert!(eval_cell(&not_between, &CellValue::Float(51.0)));
+
+        let range_dots = parse_filter("10..50").unwrap();
+        assert_eq!(range_dots, between);
+        assert_eq!(parse_filter("10..=50").unwrap(), between);
+        // Ellipsis stays a bare text filter
+        assert_eq!(parse_filter("...").unwrap(), FilterExpr::Contains("...".into()));
+
+        // IN / NOT IN
+        let in_expr = parse_filter("IN (1, 2, 3)").unwrap();
+        assert!(validate_filter("IN (1, 2, 3)", TypeClass::Int).is_ok());
+        assert!(eval_cell(&in_expr, &CellValue::Int(2)));
+        assert!(!eval_cell(&in_expr, &CellValue::Int(4)));
+
+        let cols = [ColumnInfo::named("id", "int")];
+        let mut params = Vec::new();
+        let sql = compile_table_where(&[("id".into(), "IN (1, 2, 3)".into())], None, &cols, DbKind::Mssql, &mut params).unwrap();
+        assert_eq!(sql, " WHERE ([id] IN (@P1, @P2, @P3))");
+        assert_eq!(params, vec![SqlParam::Int(1), SqlParam::Int(2), SqlParam::Int(3)]);
+
+        let not_in = parse_filter("NOT IN ('a', 'b')").unwrap();
+        assert!(eval_cell(&not_in, &CellValue::Text("c".into())));
+        assert!(!eval_cell(&not_in, &CellValue::Text("a".into())));
+
+        // IS NULL / IS NOT NULL / IS EMPTY / IS NOT EMPTY / IS TRUE / !NULL
+        assert_eq!(parse_filter("IS NULL").unwrap(), FilterExpr::IsNull);
+        assert_eq!(parse_filter("IS NOT NULL").unwrap(), FilterExpr::IsNotNull);
+        assert_eq!(parse_filter("!NULL").unwrap(), FilterExpr::IsNotNull);
+        assert_eq!(parse_filter("IS EMPTY").unwrap(), FilterExpr::IsEmpty);
+        assert_eq!(parse_filter("IS NOT EMPTY").unwrap(), FilterExpr::IsNotEmpty);
+        assert_eq!(parse_filter("!EMPTY").unwrap(), FilterExpr::IsNotEmpty);
+        assert_eq!(parse_filter("IS TRUE").unwrap(), FilterExpr::BoolEq(true));
+        assert_eq!(parse_filter("IS NOT FALSE").unwrap(), FilterExpr::Not(Box::new(FilterExpr::BoolEq(false))));
+
+        // LIKE / NOT LIKE
+        let like_expr = parse_filter("LIKE 'a%b_c'").unwrap();
+        assert!(eval_cell(&like_expr, &CellValue::Text("AxxxB1C".into())));
+        assert!(!eval_cell(&like_expr, &CellValue::Text("AxxxBC".into())));
+        let not_like = parse_filter("NOT ILIKE '%spam%'").unwrap();
+        assert!(eval_cell(&not_like, &CellValue::Text("hello".into())));
+        assert!(!eval_cell(&not_like, &CellValue::Text("SPAMMER".into())));
+
+        // Keyword boundaries don't break normal words
+        for word in ["notice", "android", "organic", "island", "true.txt", "\"AND\""] {
+            assert!(matches!(parse_filter(word).unwrap(), FilterExpr::Contains(_)), "{word}");
+        }
+
+        // Trimmed numeric params in SQL
+        let fcols = [ColumnInfo::named("MetersMoved", "float")];
+        let mut fparams = Vec::new();
+        let fsql = compile_table_where(&[("MetersMoved".into(), "< 50".into())], None, &fcols, DbKind::Mssql, &mut fparams).unwrap();
+        assert_eq!(fsql, " WHERE [MetersMoved] < @P1");
+        assert_eq!(fparams, vec![SqlParam::Int(50)]);
+
+        // Error cases
+        for bad in ["(>10", "(10))", ")", "IN ()", "BETWEEN 10", ">10 OR", "AND >10"] {
+            assert!(parse_filter(bad).is_err(), "expected error for: {bad}");
+        }
+        assert!(validate_filter("10)", TypeClass::Int).is_err());
     }
 }

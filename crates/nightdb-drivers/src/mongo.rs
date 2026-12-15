@@ -450,6 +450,26 @@ fn filter_expr_to_bson(col: &str, expr: &FilterExpr) -> Document {
         FilterExpr::EndsWith(s) => {
             doc! { col: { "$regex": format!("{}$", regex_escape(s)), "$options": "i" } }
         }
+        FilterExpr::Like(pat) => {
+            let mut regex = String::from("^");
+            let mut chars = pat.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            regex.push_str(&regex_escape(&esc.to_string()));
+                        } else {
+                            regex.push_str("\\\\");
+                        }
+                    }
+                    '%' => regex.push_str(".*"),
+                    '_' => regex.push('.'),
+                    other => regex.push_str(&regex_escape(&other.to_string())),
+                }
+            }
+            regex.push('$');
+            doc! { col: { "$regex": regex, "$options": "is" } }
+        }
         FilterExpr::DateRange { start, end } => {
             if let (Ok(s), Ok(e)) = (
                 bson::DateTime::parse_rfc3339_str(start),

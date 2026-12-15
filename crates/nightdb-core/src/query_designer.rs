@@ -855,6 +855,10 @@ fn compile_filter_expr_inline(
             "{col_text} {like_op} {}",
             quote_sql_string(&format!("%{v}"), kind)
         )),
+        FilterExpr::Like(v) => Some(format!(
+            "{col_text} {like_op} {}",
+            quote_sql_string(v, kind)
+        )),
         FilterExpr::DateRange { start, end } => {
             let (s, e) = if kind == DbKind::Mssql && class.is_temporal() {
                 (

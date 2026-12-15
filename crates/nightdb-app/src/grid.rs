@@ -650,7 +650,11 @@ impl Grid<'_> {
     pub fn show(mut self, ui: &mut Ui) -> Vec<GridEvent> {
         let p = Palette::of(ui);
         let mut events = Vec::new();
-        let outer = ui.available_rect_before_wrap();
+        let parent_clip = ui.clip_rect();
+        let mut outer = ui.available_rect_before_wrap();
+        if parent_clip.right() > outer.left() {
+            outer.max.x = outer.max.x.min(parent_clip.right());
+        }
         ui.allocate_rect(outer, Sense::hover());
         ui.painter().rect_filled(outer, 0.0, p.bg);
         if self.model.columns().is_empty() {
@@ -709,13 +713,13 @@ impl Grid<'_> {
         }
 
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
-        body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+        body_ui.set_clip_rect(body.intersect(parent_clip));
         scroll.show_viewport(&mut body_ui, |ui, viewport| {
             ui.set_min_size(content);
             // Screen position of content coordinate (0, 0).
             let origin = ui.max_rect().min;
             self.body(ui, &layout, body, origin, viewport, &mut events);
-            self.header(ui, &layout, header, viewport.min.x, &mut events);
+            self.header(ui, &layout, header, parent_clip, viewport.min.x, &mut events);
         });
         if self.state.find_open {
             self.find_bar(ui, body, &layout, &mut events);
@@ -2059,11 +2063,12 @@ impl Grid<'_> {
         ui: &mut Ui,
         layout: &Layout,
         header: Rect,
+        parent_clip: Rect,
         offset_x: f32,
         events: &mut Vec<GridEvent>,
     ) {
         let p = Palette::of(ui);
-        let clip = header.intersect(ui.ctx().content_rect());
+        let clip = header.intersect(parent_clip);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
         ui.set_clip_rect(clip);
         let painter = ui.painter().clone();
