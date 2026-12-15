@@ -75,6 +75,8 @@ pub enum SavedTab {
         table: TableInfo,
         view: TableView,
         pinned: bool,
+        #[serde(default)]
+        preview: bool,
         color: TabColor,
         #[serde(default)]
         filters: HashMap<String, String>,
@@ -98,6 +100,8 @@ pub enum SavedTab {
         #[serde(default)]
         file: Option<PathBuf>,
         pinned: bool,
+        #[serde(default)]
+        preview: bool,
         color: TabColor,
         editor_height: f32,
         #[serde(default)]
@@ -113,6 +117,8 @@ pub enum SavedTab {
         key: SessionKey,
         title: String,
         pinned: bool,
+        #[serde(default)]
+        preview: bool,
         color: TabColor,
         designer: QueryDesignerState,
         sub_tab: DesignerSubTab,
@@ -126,6 +132,8 @@ pub enum SavedTab {
         key: SessionKey,
         title: String,
         pinned: bool,
+        #[serde(default)]
+        preview: bool,
         color: TabColor,
         diagram: ErDiagram,
         canvas_pan: [f32; 2],
@@ -174,6 +182,7 @@ impl RustDbApp {
                     table: t.table.clone(),
                     view: t.view,
                     pinned: t.pinned,
+                    preview: t.preview,
                     color: t.color,
                     filters: t.filters.clone(),
                     search: t.search.clone(),
@@ -189,6 +198,7 @@ impl RustDbApp {
                     sql: q.sql.clone(),
                     file: q.file.clone(),
                     pinned: q.pinned,
+                    preview: q.preview,
                     color: q.color,
                     editor_height: q.editor_height,
                     selection: q.selection,
@@ -200,6 +210,7 @@ impl RustDbApp {
                     key: d.target.key.clone(),
                     title: d.title.clone(),
                     pinned: d.pinned,
+                    preview: d.preview,
                     color: d.color,
                     designer: d.designer.clone(),
                     sub_tab: d.sub_tab,
@@ -212,6 +223,7 @@ impl RustDbApp {
                     key: e.target.key.clone(),
                     title: e.title.clone(),
                     pinned: e.pinned,
+                    preview: e.preview,
                     color: e.color,
                     diagram: e.diagram.clone(),
                     canvas_pan: [e.canvas_pan.x, e.canvas_pan.y],
@@ -323,6 +335,7 @@ impl RustDbApp {
                     table,
                     view,
                     pinned,
+                    preview,
                     color,
                     filters,
                     search,
@@ -340,6 +353,7 @@ impl RustDbApp {
                     let mut tab = TableTab::new(id, target, table);
                     tab.view = view;
                     tab.pinned = pinned;
+                    tab.preview = preview && !pinned;
                     tab.color = color;
                     tab.filters = filters;
                     tab.search = search;
@@ -368,6 +382,7 @@ impl RustDbApp {
                     sql,
                     file,
                     pinned,
+                    preview,
                     color,
                     editor_height,
                     selection,
@@ -383,6 +398,7 @@ impl RustDbApp {
                     let mut tab = QueryTab::new(id, target, title, sql);
                     tab.file = file;
                     tab.pinned = pinned;
+                    tab.preview = preview && !pinned;
                     tab.color = color;
                     tab.editor_height = editor_height.clamp(80.0, 900.0);
                     tab.selection = selection;
@@ -404,6 +420,7 @@ impl RustDbApp {
                     key,
                     title,
                     pinned,
+                    preview,
                     color,
                     designer,
                     sub_tab,
@@ -419,6 +436,7 @@ impl RustDbApp {
                     let id = self.next_id();
                     let mut tab = QueryDesignerTab::new(id, target, title);
                     tab.pinned = pinned;
+                    tab.preview = preview && !pinned;
                     tab.color = color;
                     tab.designer = designer;
                     tab.sub_tab = sub_tab;
@@ -434,6 +452,7 @@ impl RustDbApp {
                     key,
                     title,
                     pinned,
+                    preview,
                     color,
                     diagram,
                     canvas_pan,
@@ -449,6 +468,7 @@ impl RustDbApp {
                         target,
                         title,
                         pinned,
+                        preview: preview && !pinned,
                         color,
                         diagram,
                         canvas_pan: vec2(canvas_pan[0], canvas_pan[1]),
@@ -499,6 +519,7 @@ mod tests {
                     },
                     view: TableView::Data,
                     pinned: true,
+                    preview: false,
                     color: TabColor::Blue,
                     filters,
                     search: "alice".to_string(),
@@ -523,6 +544,7 @@ mod tests {
                     sql: "SELECT * FROM users;".to_string(),
                     file: None,
                     pinned: false,
+                    preview: false,
                     color: TabColor::Green,
                     editor_height: 240.0,
                     selection: Some((7, 12)),
@@ -534,6 +556,7 @@ mod tests {
                     key: key.clone(),
                     title: "Design #1".to_string(),
                     pinned: false,
+                    preview: false,
                     color: TabColor::None,
                     designer: QueryDesignerState::default(),
                     sub_tab: DesignerSubTab::Sql,
@@ -546,6 +569,7 @@ mod tests {
                     key,
                     title: "ER: appdb".to_string(),
                     pinned: false,
+                    preview: false,
                     color: TabColor::Amber,
                     diagram: ErDiagram::default(),
                     canvas_pan: [-20.0, 30.0],

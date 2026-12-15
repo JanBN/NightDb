@@ -1,4 +1,4 @@
-//! Visual DbGate-style Query Designer tab: diagram canvas, join editor, columns grid, live SQL, and results.
+//! Visual Query Designer tab: diagram canvas, join editor, columns grid, live SQL, and results.
 
 use egui::{
     Align, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, RichText,
@@ -800,7 +800,7 @@ fn diagram_canvas(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSche
         }
     }
 
-    // Top-right overlay: "Drag & drop column here" + "Filter columns" input (matching DbGate).
+    // Top-right overlay: "Drag & drop column here" + "Filter columns" input.
     let overlay_w = 270.0_f32.min(canvas_rect.width() - 16.0);
     if overlay_w > 120.0 {
         let overlay_rect = Rect::from_min_size(

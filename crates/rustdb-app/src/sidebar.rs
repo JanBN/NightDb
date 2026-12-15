@@ -70,6 +70,7 @@ pub enum SidebarAction {
     DesignTable(SessionKey, TableInfo),
     AddToQueryDesigner(SessionKey, TableInfo),
     OpenTable(SessionKey, TableInfo),
+    OpenTablePermanent(SessionKey, TableInfo),
     OpenTableNewTab(SessionKey, TableInfo),
     /// Open the table data with one column highlighted.
     OpenColumn(SessionKey, TableInfo, String),
@@ -144,6 +145,8 @@ pub struct SidebarState {
     search_collapsed: HashSet<(SessionKey, Group)>,
     /// Connections collapsed while searching in the Connections pane; forgotten when the query changes.
     conn_search_collapsed: HashSet<SessionKey>,
+    /// Connection groups/subgroups collapsed while searching; forgotten when the query changes.
+    conn_group_search_collapsed: HashSet<String>,
     last_conn_search: String,
     scroll_to_selected: bool,
     pub selected_tables: HashSet<(SessionKey, String)>,
@@ -205,6 +208,7 @@ impl Default for SidebarState {
             selected: 0,
             search_collapsed: HashSet::new(),
             conn_search_collapsed: HashSet::new(),
+            conn_group_search_collapsed: HashSet::new(),
             last_conn_search: String::new(),
             scroll_to_selected: false,
             selected_tables: HashSet::new(),
@@ -1383,31 +1387,143 @@ fn build_connection_rows(
     }
 
     let query = state.conn_search.trim();
-    if query.is_empty() {
-        let levels = view.effective_levels();
-        #[allow(clippy::too_many_arguments)]
-        fn push_level_rows(
-            rows: &mut Vec<Row>,
-            levels: &[ConnectionGroupBy],
-            level_idx: usize,
-            parent_path: &str,
-            parent_label: &str,
-            members: &[usize],
-            depth: usize,
-            state: &SidebarState,
-            connections: &[ConnectionConfig],
-            sessions: &HashMap<SessionKey, Session>,
-            catalog: &CatalogCache,
-            view: &ConnectionViewSettings,
-        ) {
-            if level_idx >= levels.len() {
-                for &i in members {
-                    let config = &connections[i];
+    struct ConnMatch {
+        index: usize,
+        score: i32,
+        marks: Vec<usize>,
+        db_hits: Vec<(String, i32, Vec<usize>)>,
+    }
+
+    let (members, match_by_index, searching) = if query.is_empty() {
+        (ordered, None, false)
+    } else {
+        // Fuzzy search across connections AND their databases, ranked by best score.
+        let mut matches = Vec::new();
+        for &i in &ordered {
+            let config = &connections[i];
+            let name_hit = fuzzy_match_query(&config.name, query);
+            let meta_hit = name_hit.as_ref().map(|h| h.0).or_else(|| {
+                let fields = [
+                    config.group.as_str(),
+                    config.kind.label(),
+                    config.kind.short_label(),
+                    config.database.as_str(),
+                ];
+                let mut best = fields
+                    .iter()
+                    .filter(|f| !f.is_empty())
+                    .filter_map(|f| fuzzy_match_query(f, query).map(|(s, _)| s - 50))
+                    .max();
+                if best.is_none() {
+                    best = fuzzy_match_query(&config.summary(), query).map(|(s, _)| s - 60);
+                }
+                if best.is_none() {
+                    best = config
+                        .tags
+                        .iter()
+                        .filter_map(|t| fuzzy_match_query(t, query).map(|(s, _)| s - 50))
+                        .max();
+                }
+                best
+            });
+
+            let key = SessionKey {
+                conn_id: config.id.clone(),
+                database: String::new(),
+            };
+            let mut db_hits: Vec<(String, i32, Vec<usize>)> = Vec::new();
+            let dbs = sessions
+                .get(&key)
+                .filter(|s| !s.databases.is_empty())
+                .map(|s| s.databases.as_slice())
+                .or_else(|| catalog.databases_for(&config.id));
+            if let Some(databases) = dbs {
+                for database in databases {
+                    if let Some((s, m)) = fuzzy_match_query(database, query) {
+                        db_hits.push((database.clone(), s, m));
+                    }
+                }
+            }
+            db_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let best_db_score = db_hits.first().map(|d| d.1);
+            let best_score = match (meta_hit, best_db_score) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => continue,
+            };
+
+            matches.push(ConnMatch {
+                index: i,
+                score: best_score,
+                marks: name_hit.map_or_else(Vec::new, |(_, m)| m),
+                db_hits,
+            });
+        }
+
+        matches.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| connections[a.index].name.cmp(&connections[b.index].name))
+        });
+
+        let matched_indices: Vec<usize> = matches.iter().map(|m| m.index).collect();
+        let map: HashMap<usize, ConnMatch> = matches.into_iter().map(|m| (m.index, m)).collect();
+        (matched_indices, Some(map), true)
+    };
+
+    let levels = view.effective_levels();
+    #[allow(clippy::too_many_arguments)]
+    fn push_level_rows(
+        rows: &mut Vec<Row>,
+        levels: &[ConnectionGroupBy],
+        level_idx: usize,
+        parent_path: &str,
+        parent_label: &str,
+        members: &[usize],
+        depth: usize,
+        state: &SidebarState,
+        connections: &[ConnectionConfig],
+        sessions: &HashMap<SessionKey, Session>,
+        catalog: &CatalogCache,
+        view: &ConnectionViewSettings,
+        match_by_index: Option<&HashMap<usize, ConnMatch>>,
+        searching: bool,
+    ) {
+        if level_idx >= levels.len() {
+            for &i in members {
+                let config = &connections[i];
+                let key = SessionKey {
+                    conn_id: config.id.clone(),
+                    database: String::new(),
+                };
+                if let Some(m) = match_by_index.and_then(|map| map.get(&i)) {
+                    rows.push(Row::Connection(i, depth, m.marks.clone()));
+                    if state.conn_search_collapsed.contains(&key) {
+                        continue;
+                    }
+                    if !m.db_hits.is_empty() {
+                        for (database, _, db_marks) in &m.db_hits {
+                            let db_key = SessionKey {
+                                conn_id: config.id.clone(),
+                                database: database.clone(),
+                            };
+                            rows.push(Row::Database(db_key, depth + 1, db_marks.clone()));
+                        }
+                    } else if state.expanded.contains(&key)
+                        && let Some(session) = sessions.get(&key)
+                    {
+                        for database in &session.databases {
+                            let db_key = SessionKey {
+                                conn_id: config.id.clone(),
+                                database: database.clone(),
+                            };
+                            rows.push(Row::Database(db_key, depth + 1, Vec::new()));
+                        }
+                    }
+                } else {
                     rows.push(Row::Connection(i, depth, Vec::new()));
-                    let key = SessionKey {
-                        conn_id: config.id.clone(),
-                        database: String::new(),
-                    };
                     let dbs = sessions
                         .get(&key)
                         .filter(|s| !s.databases.is_empty())
@@ -1427,213 +1543,112 @@ fn build_connection_rows(
                         rows.push(Row::Database(db_key, depth + 1, Vec::new()));
                     }
                 }
-                return;
             }
-
-            let dim = levels[level_idx];
-            for (label, kind, sub_members) in
-                group_connections_by(members, connections, sessions, view, dim)
-            {
-                let path_key = if parent_path.is_empty() {
-                    label.clone()
-                } else {
-                    format!("{parent_path}::{label}")
-                };
-                if view.inline_ungrouped && dim == ConnectionGroupBy::Group && label == "Ungrouped"
-                {
-                    push_level_rows(
-                        rows,
-                        levels,
-                        level_idx + 1,
-                        &path_key,
-                        &label,
-                        &sub_members,
-                        depth,
-                        state,
-                        connections,
-                        sessions,
-                        catalog,
-                        view,
-                    );
-                    continue;
-                }
-                let open = !view.collapsed_groups.contains(&path_key);
-                let connected = sub_members
-                    .iter()
-                    .filter(|&&i| is_connected(sessions, &connections[i].id))
-                    .count();
-                if level_idx == 0 {
-                    rows.push(Row::ConnGroup {
-                        name: label.clone(),
-                        dim,
-                        kind,
-                        count: sub_members.len(),
-                        connected,
-                        open,
-                    });
-                } else {
-                    let conn_ids = sub_members
-                        .iter()
-                        .map(|&i| connections[i].id.clone())
-                        .collect();
-                    rows.push(Row::ConnSubGroup {
-                        path_key: path_key.clone(),
-                        parent_group: parent_label.to_string(),
-                        label: label.clone(),
-                        dim,
-                        kind,
-                        depth,
-                        conn_ids,
-                        count: sub_members.len(),
-                        connected,
-                        open,
-                    });
-                }
-                if open {
-                    push_level_rows(
-                        rows,
-                        levels,
-                        level_idx + 1,
-                        &path_key,
-                        &label,
-                        &sub_members,
-                        depth + 1,
-                        state,
-                        connections,
-                        sessions,
-                        catalog,
-                        view,
-                    );
-                }
-            }
+            return;
         }
 
-        push_level_rows(
-            &mut rows,
-            &levels,
-            0,
-            "",
-            "",
-            &ordered,
-            0,
-            state,
-            connections,
-            sessions,
-            catalog,
-            view,
-        );
-        return (rows, false);
-    }
-
-    // Fuzzy search across connections AND their databases, ranked by best score.
-    struct ConnMatch {
-        index: usize,
-        score: i32,
-        marks: Vec<usize>,
-        db_hits: Vec<(String, i32, Vec<usize>)>,
-    }
-
-    let mut matches = Vec::new();
-    for &i in &ordered {
-        let config = &connections[i];
-        let name_hit = fuzzy_match_query(&config.name, query);
-        let meta_hit = name_hit.as_ref().map(|h| h.0).or_else(|| {
-            let fields = [
-                config.group.as_str(),
-                config.kind.label(),
-                config.kind.short_label(),
-                config.database.as_str(),
-            ];
-            let mut best = fields
-                .iter()
-                .filter(|f| !f.is_empty())
-                .filter_map(|f| fuzzy_match_query(f, query).map(|(s, _)| s - 50))
-                .max();
-            if best.is_none() {
-                best = fuzzy_match_query(&config.summary(), query).map(|(s, _)| s - 60);
-            }
-            if best.is_none() {
-                best = config
-                    .tags
-                    .iter()
-                    .filter_map(|t| fuzzy_match_query(t, query).map(|(s, _)| s - 50))
-                    .max();
-            }
-            best
-        });
-
-        let key = SessionKey {
-            conn_id: config.id.clone(),
-            database: String::new(),
-        };
-        let mut db_hits: Vec<(String, i32, Vec<usize>)> = Vec::new();
-        let dbs = sessions
-            .get(&key)
-            .filter(|s| !s.databases.is_empty())
-            .map(|s| s.databases.as_slice())
-            .or_else(|| catalog.databases_for(&config.id));
-        if let Some(databases) = dbs {
-            for database in databases {
-                if let Some((s, m)) = fuzzy_match_query(database, query) {
-                    db_hits.push((database.clone(), s, m));
-                }
-            }
-        }
-        db_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let best_db_score = db_hits.first().map(|d| d.1);
-        let best_score = match (meta_hit, best_db_score) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => continue,
-        };
-
-        matches.push(ConnMatch {
-            index: i,
-            score: best_score,
-            marks: name_hit.map_or_else(Vec::new, |(_, m)| m),
-            db_hits,
-        });
-    }
-
-    matches.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| connections[a.index].name.cmp(&connections[b.index].name))
-    });
-
-    for m in matches {
-        let config = &connections[m.index];
-        let key = SessionKey {
-            conn_id: config.id.clone(),
-            database: String::new(),
-        };
-        rows.push(Row::Connection(m.index, 0, m.marks));
-        if state.conn_search_collapsed.contains(&key) {
-            continue;
-        }
-        if !m.db_hits.is_empty() {
-            for (database, _, db_marks) in m.db_hits {
-                let db_key = SessionKey {
-                    conn_id: config.id.clone(),
-                    database,
-                };
-                rows.push(Row::Database(db_key, 1, db_marks));
-            }
-        } else if state.expanded.contains(&key)
-            && let Some(session) = sessions.get(&key)
+        let dim = levels[level_idx];
+        for (label, kind, sub_members) in
+            group_connections_by(members, connections, sessions, view, dim)
         {
-            for database in &session.databases {
-                let db_key = SessionKey {
-                    conn_id: config.id.clone(),
-                    database: database.clone(),
-                };
-                rows.push(Row::Database(db_key, 1, Vec::new()));
+            let path_key = if parent_path.is_empty() {
+                label.clone()
+            } else {
+                format!("{parent_path}::{label}")
+            };
+            if view.inline_ungrouped && dim == ConnectionGroupBy::Group && label == "Ungrouped" {
+                push_level_rows(
+                    rows,
+                    levels,
+                    level_idx + 1,
+                    &path_key,
+                    &label,
+                    &sub_members,
+                    depth,
+                    state,
+                    connections,
+                    sessions,
+                    catalog,
+                    view,
+                    match_by_index,
+                    searching,
+                );
+                continue;
+            }
+            let open = if searching {
+                !state.conn_group_search_collapsed.contains(&path_key)
+            } else {
+                !view.collapsed_groups.contains(&path_key)
+            };
+            let connected = sub_members
+                .iter()
+                .filter(|&&i| is_connected(sessions, &connections[i].id))
+                .count();
+            if level_idx == 0 {
+                rows.push(Row::ConnGroup {
+                    name: label.clone(),
+                    dim,
+                    kind,
+                    count: sub_members.len(),
+                    connected,
+                    open,
+                });
+            } else {
+                let conn_ids = sub_members
+                    .iter()
+                    .map(|&i| connections[i].id.clone())
+                    .collect();
+                rows.push(Row::ConnSubGroup {
+                    path_key: path_key.clone(),
+                    parent_group: parent_label.to_string(),
+                    label: label.clone(),
+                    dim,
+                    kind,
+                    depth,
+                    conn_ids,
+                    count: sub_members.len(),
+                    connected,
+                    open,
+                });
+            }
+            if open {
+                push_level_rows(
+                    rows,
+                    levels,
+                    level_idx + 1,
+                    &path_key,
+                    &label,
+                    &sub_members,
+                    depth + 1,
+                    state,
+                    connections,
+                    sessions,
+                    catalog,
+                    view,
+                    match_by_index,
+                    searching,
+                );
             }
         }
     }
-    (rows, true)
+
+    push_level_rows(
+        &mut rows,
+        &levels,
+        0,
+        "",
+        "",
+        &members,
+        0,
+        state,
+        connections,
+        sessions,
+        catalog,
+        view,
+        match_by_index.as_ref(),
+        searching,
+    );
+    (rows, searching)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1970,6 +1985,11 @@ fn show_connections_pane(
                 }
                 state.expanded.clear();
                 if !state.conn_search.trim().is_empty() {
+                    for (name, _) in group_connections(&indices, connections, sessions, view) {
+                        if !name.is_empty() {
+                            state.conn_group_search_collapsed.insert(name);
+                        }
+                    }
                     for c in connections {
                         state.conn_search_collapsed.insert(SessionKey {
                             conn_id: c.id.clone(),
@@ -1982,6 +2002,7 @@ fn show_connections_pane(
             if widgets::icon_button(ui, Icon::ExpandAll, "Expand all groups").clicked() {
                 view.collapsed_groups.clear();
                 state.conn_search_collapsed.clear();
+                state.conn_group_search_collapsed.clear();
                 actions.push(SidebarAction::SettingsChanged);
             }
             let more_btn = widgets::icon_button(ui, Icon::More, "Connection actions…");
@@ -2201,6 +2222,7 @@ fn show_connections_pane(
     if state.conn_search != state.last_conn_search {
         state.last_conn_search = state.conn_search.clone();
         state.conn_search_collapsed.clear();
+        state.conn_group_search_collapsed.clear();
     }
 
     if view.connected_only || view.engine_filter.is_some() {
@@ -2778,10 +2800,16 @@ fn render_rows(
                             );
 
                         if response.clicked() {
-                            if !view.collapsed_groups.remove(name) {
-                                view.collapsed_groups.insert(name.clone());
+                            if searching {
+                                if !state.conn_group_search_collapsed.remove(name) {
+                                    state.conn_group_search_collapsed.insert(name.clone());
+                                }
+                            } else {
+                                if !view.collapsed_groups.remove(name) {
+                                    view.collapsed_groups.insert(name.clone());
+                                }
+                                actions.push(SidebarAction::SettingsChanged);
                             }
-                            actions.push(SidebarAction::SettingsChanged);
                         }
                         let mut tip = format!("{name} ({connected}/{count} connected)");
                         if let Some(m) = meta
@@ -2999,10 +3027,16 @@ fn render_rows(
                             );
 
                         if response.clicked() {
-                            if !view.collapsed_groups.remove(path_key) {
-                                view.collapsed_groups.insert(path_key.clone());
+                            if searching {
+                                if !state.conn_group_search_collapsed.remove(path_key) {
+                                    state.conn_group_search_collapsed.insert(path_key.clone());
+                                }
+                            } else {
+                                if !view.collapsed_groups.remove(path_key) {
+                                    view.collapsed_groups.insert(path_key.clone());
+                                }
+                                actions.push(SidebarAction::SettingsChanged);
                             }
-                            actions.push(SidebarAction::SettingsChanged);
                         }
                         let tip = format!("{parent_group} · {label} ({connected}/{count} connected)");
                         response.on_hover_text(tip).context_menu(|ui| {
@@ -3507,6 +3541,17 @@ fn render_rows(
                         if line.chevron_clicked(*depth) {
                             if !state.open_tables.remove(&entry) {
                                 state.open_tables.insert(entry.clone());
+                            }
+                        } else if line.response.double_clicked() {
+                            let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            if !ctrl {
+                                state.selected_source = Some(key.clone());
+                                state.selected_tables.clear();
+                                state.selected_tables.insert(entry.clone());
+                                actions.push(SidebarAction::OpenTablePermanent(
+                                    key.clone(),
+                                    table.clone(),
+                                ));
                             }
                         } else if line.response.clicked() {
                             if searching
@@ -4363,6 +4408,114 @@ mod tests {
                 "S:Ungrouped:SQLite:0",
                 "C:u1:1",
             ]
+        );
+    }
+
+    #[test]
+    fn connection_search_preserves_grouping_and_subgroups() {
+        let mut c1 = ConnectionConfig::new_sqlite("East Prod SQLite", "");
+        c1.id = "c1".into();
+        c1.group = "Prod".into();
+        let mut c2 = ConnectionConfig::new_sqlite("East Prod MSSQL", "");
+        c2.id = "c2".into();
+        c2.kind = DbKind::Mssql;
+        c2.group = "Prod".into();
+        let mut c3 = ConnectionConfig::new_sqlite("East Staging", "");
+        c3.id = "c3".into();
+        c3.group = "Staging".into();
+        let mut c4 = ConnectionConfig::new_sqlite("Other Unmatched", "");
+        c4.id = "c4".into();
+        c4.group = "Archive".into();
+        let conns = vec![c1, c2, c3, c4];
+
+        let sessions = HashMap::new();
+        let catalog = CatalogCache::default();
+        let mut state = SidebarState::default();
+        state.conn_search = "east".into();
+
+        let mut view = ConnectionViewSettings::default();
+        view.set_levels(vec![ConnectionGroupBy::Group, ConnectionGroupBy::Engine]);
+        // Even if "Prod" was collapsed before searching, search auto-expands matching groups.
+        view.collapsed_groups.insert("Prod".into());
+
+        let (rows, searching) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        assert!(searching);
+
+        let summary: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(format!("G:{name}")),
+                Row::ConnSubGroup {
+                    parent_group,
+                    kind,
+                    depth,
+                    ..
+                } => Some(format!(
+                    "S:{parent_group}:{}:{depth}",
+                    kind.expect("engine").short_label()
+                )),
+                Row::Connection(i, depth, marks) => {
+                    assert!(!marks.is_empty());
+                    Some(format!("C:{}:{depth}", conns[*i].id))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                "G:Prod",
+                "S:Prod:MSSQL:1",
+                "C:c2:2",
+                "S:Prod:SQLite:1",
+                "C:c1:2",
+                "G:Staging",
+                "S:Staging:SQLite:1",
+                "C:c3:2",
+            ]
+        );
+
+        // Collapsing a group during search hides its children without touching view.collapsed_groups.
+        state.conn_group_search_collapsed.insert("Prod".into());
+        let (rows_collapsed, _) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        assert!(!rows_collapsed
+            .iter()
+            .any(|r| matches!(r, Row::Connection(i, _, _) if conns[*i].group == "Prod")));
+        assert!(rows_collapsed
+            .iter()
+            .any(|r| matches!(r, Row::ConnGroup { name, open: false, .. } if name == "Prod")));
+    }
+
+    #[test]
+    fn connection_search_flat_when_grouping_is_none() {
+        let mut c1 = ConnectionConfig::new_sqlite("East One", "");
+        c1.id = "c1".into();
+        c1.group = "Prod".into();
+        let mut c2 = ConnectionConfig::new_sqlite("East Two", "");
+        c2.id = "c2".into();
+        c2.group = "Staging".into();
+        let conns = vec![c1, c2];
+
+        let mut state = SidebarState::default();
+        state.conn_search = "east".into();
+        let mut view = ConnectionViewSettings::default();
+        view.set_levels(vec![]);
+
+        let (rows, searching) = build_connection_rows(
+            &state,
+            &conns,
+            &HashMap::new(),
+            &CatalogCache::default(),
+            &view,
+        );
+        assert!(searching);
+        assert!(!rows.iter().any(|r| matches!(r, Row::ConnGroup { .. })));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, Row::Connection(_, 0, _)))
+                .count(),
+            2
         );
     }
 }

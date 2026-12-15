@@ -1,4 +1,4 @@
-//! DbGate-compatible Query Designer model, component analyzer, and SQL generator.
+//! Query Designer model, component analyzer, and SQL generator.
 
 use std::collections::{HashMap, HashSet};
 
@@ -230,7 +230,7 @@ impl QueryDesignerState {
     }
 
     /// Adds a table at `(left, top)` and auto-creates an `INNER JOIN` if exactly one FK
-    /// connects it with tables already on the canvas (matching DbGate).
+    /// connects it with tables already on the canvas.
     pub fn add_table(&mut self, table: TableInfo, left: f32, top: f32) -> String {
         let designer_id = self.next_id(&table.name);
         let alias = self.new_table_alias(&table);

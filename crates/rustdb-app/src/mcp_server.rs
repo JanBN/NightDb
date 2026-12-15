@@ -1000,7 +1000,7 @@ impl McpServerRuntime {
                     }
                 }
             }
-            McpApprovalPolicy::DbOnly | McpApprovalPolicy::RequireAll => false,
+            McpApprovalPolicy::RequireAll => false,
         };
 
         let (final_query, approved_status) = if should_auto_approve {

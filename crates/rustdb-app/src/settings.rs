@@ -222,7 +222,7 @@ impl Default for AppSettings {
             mongo_view_mode: "tree".to_string(),
             mongo_page_size: 50,
             mcp_port: 5242,
-            mcp_policy: McpApprovalPolicy::DbOnly,
+            mcp_policy: McpApprovalPolicy::RequireAll,
         }
     }
 }

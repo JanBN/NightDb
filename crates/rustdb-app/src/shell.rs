@@ -831,9 +831,6 @@ impl RustDbApp {
         if tab_out.new_query {
             self.new_query();
         }
-        if tab_out.new_connection {
-            self.form = Some(ConnectionForm::new_connection());
-        }
         if let Some(tab) = self.tab_manager.confirm_close.take() {
             let count = self
                 .tabs
@@ -884,6 +881,22 @@ impl RustDbApp {
         ui.spacing_mut().item_spacing.y = 0.0;
         match &mut self.tabs[index] {
             WorkspaceTab::Table(t) => {
+                let prev = t.preview.then(|| {
+                    (
+                        t.view,
+                        t.filters
+                            .iter()
+                            .filter(|(_, v)| !v.is_empty())
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<std::collections::BTreeMap<_, _>>(),
+                        t.search.clone(),
+                        t.panel_filters.clone(),
+                        t.sorts.clone(),
+                        t.mongo_view.mode,
+                        t.mongo_view.page_size,
+                        t.mongo_view.page,
+                    )
+                });
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
                     table_view::show(
@@ -895,8 +908,53 @@ impl RustDbApp {
                         &mut table_actions,
                     );
                 });
+                if let Some((view, filters, search, panel_filters, sorts, mm, mps, mp)) = prev {
+                    let action_mutates = table_actions.iter().any(|a| {
+                        !matches!(
+                            a,
+                            TableAction::LoadMore { .. }
+                                | TableAction::ToggleInspector
+                                | TableAction::ShowInspector
+                                | TableAction::Cancel
+                                | TableAction::CopyText(_)
+                                | TableAction::Toast { .. }
+                        )
+                    });
+                    let filters_changed = t
+                        .filters
+                        .iter()
+                        .filter(|(_, v)| !v.is_empty())
+                        .count()
+                        != filters.len()
+                        || t.filters
+                            .iter()
+                            .filter(|(_, v)| !v.is_empty())
+                            .any(|(k, v)| filters.get(k) != Some(v));
+                    if t.view != view
+                        || filters_changed
+                        || t.search != search
+                        || t.panel_filters != panel_filters
+                        || t.sorts != sorts
+                        || t.mongo_view.mode != mm
+                        || t.mongo_view.page_size != mps
+                        || t.mongo_view.page != mp
+                        || t.has_changes()
+                        || action_mutates
+                    {
+                        t.preview = false;
+                    }
+                }
             }
             WorkspaceTab::Query(q) => {
+                let prev = q.preview.then(|| {
+                    (
+                        q.sql.clone(),
+                        q.file.clone(),
+                        q.mongo_view.mode,
+                        q.mongo_view.page_size,
+                        q.mongo_view.page,
+                    )
+                });
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
                     query_view::show(
@@ -908,18 +966,69 @@ impl RustDbApp {
                         &mut query_actions,
                     );
                 });
+                if let Some((sql, file, mm, mps, mp)) = prev {
+                    let action_mutates = query_actions.iter().any(|a| {
+                        !matches!(
+                            a,
+                            QueryAction::ShowInspector
+                                | QueryAction::Cancel
+                                | QueryAction::CopyText(_)
+                        )
+                    });
+                    if q.sql != sql
+                        || q.file != file
+                        || q.mongo_view.mode != mm
+                        || q.mongo_view.page_size != mps
+                        || q.mongo_view.page != mp
+                        || action_mutates
+                    {
+                        q.preview = false;
+                    }
+                }
             }
             WorkspaceTab::QueryDesigner(d) => {
+                let prev = d.preview.then(|| {
+                    (
+                        d.sub_tab,
+                        d.column_filter.clone(),
+                        d.designer.tables.len(),
+                        d.designer.columns.len(),
+                        d.designer.references.len(),
+                        d.generated_sql(),
+                    )
+                });
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
                     query_designer_view::show(ui, d, &schema, &mut designer_actions);
                 });
+                if let Some((sub_tab, col_filter, tables_len, cols_len, refs_len, sql)) = prev {
+                    if d.sub_tab != sub_tab
+                        || d.column_filter != col_filter
+                        || d.designer.tables.len() != tables_len
+                        || d.designer.columns.len() != cols_len
+                        || d.designer.references.len() != refs_len
+                        || d.generated_sql() != sql
+                        || !designer_actions.is_empty()
+                    {
+                        d.preview = false;
+                    }
+                }
             }
             WorkspaceTab::ErDiagram(e) => {
+                let prev = e
+                    .preview
+                    .then_some((e.fit_pending, e.zoom, e.canvas_pan));
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = vec2(Space::SM, Space::XS);
                     er_diagram_view::show(ui, e, &schema, &mut er_actions);
                 });
+                if let Some((was_fit_pending, zoom, pan)) = prev {
+                    if (!was_fit_pending && (e.zoom != zoom || e.canvas_pan != pan))
+                        || !er_actions.is_empty()
+                    {
+                        e.preview = false;
+                    }
+                }
             }
             WorkspaceTab::Mcp(_) => {}
         }
@@ -1487,6 +1596,7 @@ impl RustDbApp {
                         let x = 32.0 + (n % 3.0) * 260.0;
                         let y = 32.0 + (n / 3.0).floor() * 200.0;
                         d.designer.add_table(table, x, y);
+                        d.preview = false;
                     }
                     self.activate(id);
                 } else {
@@ -1496,8 +1606,11 @@ impl RustDbApp {
             SidebarAction::OpenTable(key, table) => {
                 self.open_table_view(&key, table, TableView::Data, None);
             }
+            SidebarAction::OpenTablePermanent(key, table) => {
+                self.open_table_view_with_mode(&key, table, TableView::Data, None, false, false);
+            }
             SidebarAction::OpenTableNewTab(key, table) => {
-                self.open_table_view_with_mode(&key, table, TableView::Data, None, true);
+                self.open_table_view_with_mode(&key, table, TableView::Data, None, true, false);
             }
             SidebarAction::OpenColumn(key, table, column) => {
                 self.open_table_view(&key, table, TableView::Data, Some(column));

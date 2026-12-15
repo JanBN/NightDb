@@ -146,9 +146,26 @@ impl RustDbApp {
         self.next_tab_id
     }
 
+    fn push_tab_or_replace_preview(&mut self, mut tab: WorkspaceTab, preview: bool) {
+        tab.set_preview(preview);
+        if preview
+            && let Some(idx) = self.tabs.iter().position(|t| t.preview() && !t.pinned())
+        {
+            self.tabs[idx] = tab;
+        } else {
+            self.tabs.push(tab);
+        }
+    }
+
+    pub fn promote_tab(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) {
+            tab.set_preview(false);
+        }
+    }
+
     /// Focus the tab of a table, opening it if needed. Returns its id.
     pub fn open_table(&mut self, key: &SessionKey, table: TableInfo) -> Option<u64> {
-        self.open_table_with_mode(key, table, false)
+        self.open_table_with_mode(key, table, false, true)
     }
 
     fn open_table_with_mode(
@@ -156,6 +173,7 @@ impl RustDbApp {
         key: &SessionKey,
         table: TableInfo,
         new_tab: bool,
+        preview: bool,
     ) -> Option<u64> {
         let target = self.target(key)?;
         if target.kind == DbKind::Mongo {
@@ -167,6 +185,9 @@ impl RustDbApp {
                     _ => None,
                 });
                 if let Some(id) = existing {
+                    if !preview {
+                        self.promote_tab(id);
+                    }
                     self.activate(id);
                     return Some(id);
                 }
@@ -194,9 +215,12 @@ impl RustDbApp {
                 500 => 500,
                 _ => 50,
             };
-            self.tabs.push(WorkspaceTab::Query(Box::new(tab)));
+            self.push_tab_or_replace_preview(WorkspaceTab::Query(Box::new(tab)), preview);
             self.activate(id);
             self.run_query(id, script);
+            if preview && let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) {
+                tab.set_preview(true);
+            }
             return Some(id);
         }
 
@@ -212,6 +236,9 @@ impl RustDbApp {
                 _ => None,
             });
             if let Some(id) = existing {
+                if !preview {
+                    self.promote_tab(id);
+                }
                 self.activate(id);
                 return Some(id);
             }
@@ -227,7 +254,7 @@ impl RustDbApp {
                 _ => 50,
             };
         }
-        self.tabs.push(WorkspaceTab::Table(Box::new(t)));
+        self.push_tab_or_replace_preview(WorkspaceTab::Table(Box::new(t)), preview);
         self.activate(id);
         self.reload(id, false);
         Some(id)
@@ -254,7 +281,7 @@ impl RustDbApp {
         view: TableView,
         focus_column: Option<String>,
     ) {
-        self.open_table_view_with_mode(key, table, view, focus_column, false);
+        self.open_table_view_with_mode(key, table, view, focus_column, false, true);
     }
 
     pub fn open_table_view_with_mode(
@@ -264,6 +291,7 @@ impl RustDbApp {
         view: TableView,
         focus_column: Option<String>,
         new_tab: bool,
+        preview: bool,
     ) {
         if self.target(key).is_none() {
             self.pending_opens.push((
@@ -273,12 +301,13 @@ impl RustDbApp {
                     view,
                     focus_column,
                     new_tab,
+                    preview,
                 },
             ));
             self.connect(key.clone());
             return;
         }
-        if let Some(id) = self.open_table_with_mode(key, table, new_tab)
+        if let Some(id) = self.open_table_with_mode(key, table, new_tab, preview)
             && let Some(t) = self.table_mut(id)
         {
             t.view = view;
@@ -301,6 +330,7 @@ impl RustDbApp {
         if target.kind == DbKind::Mongo && sql.trim().is_empty() {
             sql = "db.getCollectionNames()".to_string();
         }
+        let preview = title.is_none() && sql.trim().is_empty();
         let id = self.next_id();
         let title = title.unwrap_or_else(|| {
             self.query_count += 1;
@@ -317,7 +347,7 @@ impl RustDbApp {
                 _ => 50,
             };
         }
-        self.tabs.push(WorkspaceTab::Query(Box::new(tab)));
+        self.push_tab_or_replace_preview(WorkspaceTab::Query(Box::new(tab)), preview);
         self.activate(id);
     }
 
@@ -338,8 +368,7 @@ impl RustDbApp {
         if let Some(tbl) = initial_table {
             tab.designer.add_table(tbl, 40.0, 40.0);
         }
-        self.tabs
-            .push(WorkspaceTab::QueryDesigner(Box::new(tab)));
+        self.push_tab_or_replace_preview(WorkspaceTab::QueryDesigner(Box::new(tab)), true);
         self.activate(id);
     }
 
@@ -370,7 +399,7 @@ impl RustDbApp {
         };
         let id = self.next_id();
         let tab = ErDiagramTab::new(id, target, db_label, &schema);
-        self.tabs.push(WorkspaceTab::ErDiagram(Box::new(tab)));
+        self.push_tab_or_replace_preview(WorkspaceTab::ErDiagram(Box::new(tab)), true);
         self.activate(id);
     }
 
@@ -1130,7 +1159,8 @@ impl RustDbApp {
                     view,
                     focus_column,
                     new_tab,
-                } => self.open_table_view_with_mode(&key, table, view, focus_column, new_tab),
+                    preview,
+                } => self.open_table_view_with_mode(&key, table, view, focus_column, new_tab, preview),
                 PendingAction::OpenRoutine(routine) => self.open_routine_or_connect(&key, routine),
                 PendingAction::NewQuery => self.open_query(&key, None, String::new()),
                 PendingAction::NewQueryDesigner => self.open_query_designer(&key, None),
@@ -1755,12 +1785,16 @@ impl RustDbApp {
         }
         self.next_tab_id += 1;
         let id = self.next_tab_id;
-        self.tabs.push(WorkspaceTab::Mcp(Box::new(McpTab {
-            id,
-            title: "MCP Server".to_string(),
-            pinned: false,
-            color: crate::theme::TabColor::None,
-        })));
+        self.push_tab_or_replace_preview(
+            WorkspaceTab::Mcp(Box::new(McpTab {
+                id,
+                title: "MCP Server".to_string(),
+                pinned: false,
+                preview: true,
+                color: crate::theme::TabColor::None,
+            })),
+            true,
+        );
         self.active_tab = Some(id);
         self.tab_manager.scroll_to_active_tab = true;
     }

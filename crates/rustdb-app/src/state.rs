@@ -135,6 +135,7 @@ pub enum PendingAction {
         view: TableView,
         focus_column: Option<String>,
         new_tab: bool,
+        preview: bool,
     },
     OpenRoutine(rustdb_core::model::RoutineInfo),
     NewQuery,
@@ -203,6 +204,7 @@ pub struct TableTab {
     pub table: TableInfo,
     pub view: TableView,
     pub pinned: bool,
+    pub preview: bool,
     pub color: TabColor,
 
     /// Filter boxes as typed, and as last sent to the server.
@@ -260,6 +262,7 @@ impl TableTab {
             table,
             view: TableView::Data,
             pinned: false,
+            preview: false,
             color: TabColor::None,
             filters: HashMap::new(),
             applied_filters: HashMap::new(),
@@ -686,6 +689,7 @@ pub struct QueryTab {
     pub sql: String,
     pub file: Option<std::path::PathBuf>,
     pub pinned: bool,
+    pub preview: bool,
     pub color: TabColor,
     pub results: Vec<ResultSet>,
     /// Selected result; `results.len()` shows Console (if non-empty) or Messages.
@@ -711,6 +715,7 @@ impl QueryTab {
             sql,
             file: None,
             pinned: false,
+            preview: false,
             color: TabColor::None,
             results: Vec::new(),
             active_result: 0,
@@ -746,6 +751,7 @@ pub struct QueryDesignerTab {
     pub target: Target,
     pub title: String,
     pub pinned: bool,
+    pub preview: bool,
     pub color: TabColor,
     pub designer: rustdb_core::query_designer::QueryDesignerState,
     pub sub_tab: DesignerSubTab,
@@ -773,6 +779,7 @@ impl QueryDesignerTab {
             target,
             title,
             pinned: false,
+            preview: false,
             color: TabColor::None,
             designer: rustdb_core::query_designer::QueryDesignerState::default(),
             sub_tab: DesignerSubTab::Columns,
@@ -804,6 +811,7 @@ pub struct ErDiagramTab {
     pub target: Target,
     pub title: String,
     pub pinned: bool,
+    pub preview: bool,
     pub color: TabColor,
     pub diagram: rustdb_core::er_diagram::ErDiagram,
     pub canvas_pan: egui::Vec2,
@@ -823,6 +831,7 @@ impl ErDiagramTab {
             target,
             title,
             pinned: false,
+            preview: false,
             color: TabColor::None,
             diagram: rustdb_core::er_diagram::ErDiagram::from_schema(schema, None),
             canvas_pan: egui::Vec2::ZERO,
@@ -836,6 +845,7 @@ pub struct McpTab {
     pub id: u64,
     pub title: String,
     pub pinned: bool,
+    pub preview: bool,
     pub color: TabColor,
 }
 
@@ -890,11 +900,56 @@ impl WorkspaceTab {
 
     pub fn set_pinned(&mut self, pinned: bool) {
         match self {
-            WorkspaceTab::Table(t) => t.pinned = pinned,
-            WorkspaceTab::Query(q) => q.pinned = pinned,
-            WorkspaceTab::QueryDesigner(d) => d.pinned = pinned,
-            WorkspaceTab::ErDiagram(e) => e.pinned = pinned,
-            WorkspaceTab::Mcp(m) => m.pinned = pinned,
+            WorkspaceTab::Table(t) => {
+                t.pinned = pinned;
+                if pinned {
+                    t.preview = false;
+                }
+            }
+            WorkspaceTab::Query(q) => {
+                q.pinned = pinned;
+                if pinned {
+                    q.preview = false;
+                }
+            }
+            WorkspaceTab::QueryDesigner(d) => {
+                d.pinned = pinned;
+                if pinned {
+                    d.preview = false;
+                }
+            }
+            WorkspaceTab::ErDiagram(e) => {
+                e.pinned = pinned;
+                if pinned {
+                    e.preview = false;
+                }
+            }
+            WorkspaceTab::Mcp(m) => {
+                m.pinned = pinned;
+                if pinned {
+                    m.preview = false;
+                }
+            }
+        }
+    }
+
+    pub fn preview(&self) -> bool {
+        match self {
+            WorkspaceTab::Table(t) => t.preview,
+            WorkspaceTab::Query(q) => q.preview,
+            WorkspaceTab::QueryDesigner(d) => d.preview,
+            WorkspaceTab::ErDiagram(e) => e.preview,
+            WorkspaceTab::Mcp(m) => m.preview,
+        }
+    }
+
+    pub fn set_preview(&mut self, preview: bool) {
+        match self {
+            WorkspaceTab::Table(t) => t.preview = preview && !t.pinned,
+            WorkspaceTab::Query(q) => q.preview = preview && !q.pinned,
+            WorkspaceTab::QueryDesigner(d) => d.preview = preview && !d.pinned,
+            WorkspaceTab::ErDiagram(e) => e.preview = preview && !e.pinned,
+            WorkspaceTab::Mcp(m) => m.preview = preview && !m.pinned,
         }
     }
 

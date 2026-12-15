@@ -5233,7 +5233,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-app"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "eframe",
@@ -5255,7 +5255,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-core"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-drivers"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "boa_engine",

@@ -12,10 +12,9 @@ use crate::write_guard::check_script_write;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum McpApprovalPolicy {
     /// Human must approve both server discovery and every query execution.
-    RequireAll,
-    /// Server discovery is automatic; every query execution requires human approval.
     #[default]
-    DbOnly,
+    #[serde(alias = "DbOnly")]
+    RequireAll,
     /// Pure read-only queries (single SELECT / Mongo read) run automatically;
     /// writes, DDL, and multi-statement scripts require human approval.
     AutoApproveReadOnly,
@@ -24,9 +23,8 @@ pub enum McpApprovalPolicy {
 }
 
 impl McpApprovalPolicy {
-    pub const ALL: [McpApprovalPolicy; 4] = [
+    pub const ALL: [McpApprovalPolicy; 3] = [
         McpApprovalPolicy::RequireAll,
-        McpApprovalPolicy::DbOnly,
         McpApprovalPolicy::AutoApproveReadOnly,
         McpApprovalPolicy::AutoApprove,
     ];
@@ -34,7 +32,6 @@ impl McpApprovalPolicy {
     pub fn label(self) -> &'static str {
         match self {
             McpApprovalPolicy::RequireAll => "Potvrdzovať všetko",
-            McpApprovalPolicy::DbOnly => "Všetky DB dopyty",
             McpApprovalPolicy::AutoApproveReadOnly => "Iba SELECT a čítanie",
             McpApprovalPolicy::AutoApprove => "Nepotvrdzovať nič",
         }
@@ -43,7 +40,6 @@ impl McpApprovalPolicy {
     pub fn short_tag(self) -> &'static str {
         match self {
             McpApprovalPolicy::RequireAll => "MAXIMÁLNA KONTROLA",
-            McpApprovalPolicy::DbOnly => "ŠTANDARDNÁ OCHRANA",
             McpApprovalPolicy::AutoApproveReadOnly => "ODPORÚČANÉ PRE AI",
             McpApprovalPolicy::AutoApprove => "PLNÁ AUTONÓMIA",
         }
@@ -53,9 +49,6 @@ impl McpApprovalPolicy {
         match self {
             McpApprovalPolicy::RequireAll => {
                 "Každý SQL/Mongo dopyt aj načítanie zoznamu serverov vyžaduje manuálny súhlas."
-            }
-            McpApprovalPolicy::DbOnly => {
-                "Všetky DB dopyty (čítanie aj zápis) vyžadujú schválenie. Zoznam serverov je voľný."
             }
             McpApprovalPolicy::AutoApproveReadOnly => {
                 "Samostatný SELECT a Mongo čítanie (find, count) bežia ihneď. Zápisy (INSERT, UPDATE, DELETE, drop) sa schvaľujú."
@@ -68,7 +61,7 @@ impl McpApprovalPolicy {
 
     pub fn db_rule_text(self) -> &'static str {
         match self {
-            McpApprovalPolicy::RequireAll | McpApprovalPolicy::DbOnly => "DB: Potvrdzovať",
+            McpApprovalPolicy::RequireAll => "DB: Potvrdzovať",
             McpApprovalPolicy::AutoApproveReadOnly => "Čítanie: Voľné · Zápis: Schvaľovať",
             McpApprovalPolicy::AutoApprove => "DB: Bez potvrdenia",
         }
@@ -77,9 +70,9 @@ impl McpApprovalPolicy {
     pub fn discovery_rule_text(self) -> &'static str {
         match self {
             McpApprovalPolicy::RequireAll => "Discovery: Potvrdzovať",
-            McpApprovalPolicy::DbOnly
-            | McpApprovalPolicy::AutoApproveReadOnly
-            | McpApprovalPolicy::AutoApprove => "Discovery: Voľné",
+            McpApprovalPolicy::AutoApproveReadOnly | McpApprovalPolicy::AutoApprove => {
+                "Discovery: Voľné"
+            }
         }
     }
 }

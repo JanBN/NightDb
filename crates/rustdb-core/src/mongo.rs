@@ -1324,7 +1324,7 @@ impl<'a> MongoParser<'a> {
         }
     }
 
-    /// Parse NoSQLBooster `mb.regex.<fn>(text[, caseSensitive])` helper calls.
+    /// Parse `mb.regex.<fn>(text[, caseSensitive])` helper calls.
     fn parse_mb_helper(&mut self) -> Result<MongoValue, String> {
         self.expect_char(b'.')?;
         let ns = self.parse_ident()?;
@@ -1962,7 +1962,7 @@ impl MongoVqbRule {
     }
 }
 
-/// Convert NoSQLBooster-style `field1, -field2` (or raw `{ ... }` object) into a Mongo doc string.
+/// Convert `field1, -field2` field spec (or raw `{ ... }` object) into a Mongo doc string.
 fn format_field_spec_doc(raw: &str, is_sort: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -3578,7 +3578,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_nosqlbooster_mb_regex_and_vqb_regex_equivalently() {
+    fn parses_mb_regex_and_vqb_regex_equivalently() {
         let nb_script = r#"
             db.dustbinCollectionPlanStates_20260630.find({
                 "collectionPlace.address": mb.regex.contains("a")

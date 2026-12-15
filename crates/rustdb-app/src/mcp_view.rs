@@ -213,79 +213,89 @@ pub fn render_mcp_tab(
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 14.0;
 
-                    // 2. Executive Control Strip: Policy Selector (Left) + 4 Metric Cards (Right)
+                    // 2. Executive Control Strip: Policy Selector + 4 Metric Cards
                     Frame::new()
                         .fill(p.panel_bg)
                         .corner_radius(Radius::LG)
                         .inner_margin(Margin::symmetric(14, 12))
                         .stroke(Stroke::new(1.0, p.border))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                            let avail_w = ui.available_width();
+                            let pending_count = mcp.pending_requests.len();
+                            let active_count = mcp.active_executions.len();
 
-                                // Left: Policy Selector
-                                let pol_col = policy_color(p, policy);
-                                let pol_resp = Frame::new()
-                                    .fill(pol_col.gamma_multiply(0.08))
-                                    .corner_radius(Radius::MD)
-                                    .inner_margin(Margin::symmetric(14, 8))
-                                    .stroke(Stroke::new(1.0, pol_col.gamma_multiply(0.45)))
-                                    .show(ui, |ui| {
+                            if avail_w >= 820.0 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    if policy_selector_card(ui, p, policy, false) {
+                                        mcp.show_policy_modal = true;
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 12.0;
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 3.0;
-                                                ui.label(
-                                                    RichText::new("PRAVIDLO SCHVAĽOVANIA")
-                                                        .font(semibold(TextSize::XS))
-                                                        .color(p.text_dim),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                                    ui.label(
-                                                        RichText::new(policy.label())
-                                                            .font(semibold(TextSize::MD))
-                                                            .color(p.text),
-                                                    );
-                                                    badge(ui, policy.short_tag(), pol_col);
-                                                });
-                                            });
-                                            ui.label(
-                                                RichText::new("▾")
-                                                    .size(TextSize::MD)
-                                                    .color(p.text_dim),
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            metric_cards_row(
+                                                ui,
+                                                p,
+                                                clients_count,
+                                                pending_count,
+                                                active_count,
+                                                total_requests,
+                                                100.0,
                                             );
                                         });
-                                    })
-                                    .response
-                                    .interact(Sense::click())
-                                    .pointer()
-                                    .on_hover_text("Kliknutím zmeníte pravidlo schvaľovania dopytov");
-                                if pol_resp.clicked() {
-                                    mcp.show_policy_modal = true;
-                                }
-
-                                // Right: 4 fixed-size painter-drawn metric cards aligned flush right
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    metric_card(ui, p, "DOPYTY", &total_requests.to_string(), p.accent);
-                                    metric_card(
-                                        ui,
-                                        p,
-                                        "PRÁVE BEŽÍ",
-                                        &mcp.active_executions.len().to_string(),
-                                        if mcp.active_executions.is_empty() { p.text_dim } else { p.added },
-                                    );
-                                    metric_card(
-                                        ui,
-                                        p,
-                                        "ČAKAJÚCE",
-                                        &mcp.pending_requests.len().to_string(),
-                                        if mcp.pending_requests.is_empty() { p.text_dim } else { p.modified },
-                                    );
-                                    metric_card(ui, p, "KLIENTI", &clients_count.to_string(), p.accent);
+                                    });
                                 });
-                            });
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.set_width(avail_w);
+                                    ui.spacing_mut().item_spacing.y = 10.0;
+                                    if policy_selector_card(ui, p, policy, true) {
+                                        mcp.show_policy_modal = true;
+                                    }
+                                    let gap = 8.0;
+                                    if avail_w >= 360.0 {
+                                        let card_w = ((avail_w - 3.0 * gap) / 4.0).floor().max(72.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            metric_cards_row(
+                                                ui,
+                                                p,
+                                                clients_count,
+                                                pending_count,
+                                                active_count,
+                                                total_requests,
+                                                card_w,
+                                            );
+                                        });
+                                    } else {
+                                        let card_w = ((avail_w - gap) / 2.0).floor().max(80.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            metric_card(ui, p, "KLIENTI", &clients_count.to_string(), p.accent, card_w);
+                                            metric_card(
+                                                ui,
+                                                p,
+                                                "ČAKAJÚCE",
+                                                &pending_count.to_string(),
+                                                if pending_count == 0 { p.text_dim } else { p.modified },
+                                                card_w,
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            metric_card(
+                                                ui,
+                                                p,
+                                                "PRÁVE BEŽÍ",
+                                                &active_count.to_string(),
+                                                if active_count == 0 { p.text_dim } else { p.added },
+                                                card_w,
+                                            );
+                                            metric_card(ui, p, "DOPYTY", &total_requests.to_string(), p.accent, card_w);
+                                        });
+                                    }
+                                });
+                            }
                         });
 
                     // 3. Server OFF Alert Banner
@@ -1371,7 +1381,6 @@ fn render_config_modal(
 fn policy_color(p: Palette, pol: McpApprovalPolicy) -> Color32 {
     match pol {
         McpApprovalPolicy::RequireAll => p.modified,
-        McpApprovalPolicy::DbOnly => p.accent,
         McpApprovalPolicy::AutoApproveReadOnly => p.added,
         McpApprovalPolicy::AutoApprove => p.deleted,
     }
@@ -1397,8 +1406,106 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn metric_card(ui: &mut Ui, p: Palette, label: &str, value: &str, accent: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(96.0, 50.0), Sense::hover());
+fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full_width: bool) -> bool {
+    let pol_col = policy_color(p, policy);
+    let pol_resp = Frame::new()
+        .fill(pol_col.gamma_multiply(0.08))
+        .corner_radius(Radius::MD)
+        .inner_margin(Margin::symmetric(14, 8))
+        .stroke(Stroke::new(1.0, pol_col.gamma_multiply(0.45)))
+        .show(ui, |ui| {
+            if full_width {
+                ui.set_width((ui.available_width()).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new("PRAVIDLO SCHVAĽOVANIA")
+                                .font(semibold(TextSize::XS))
+                                .color(p.text_dim),
+                        );
+                        ui.label(
+                            RichText::new(policy.label())
+                                .font(semibold(TextSize::MD))
+                                .color(p.text),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new("▾")
+                                .size(TextSize::MD)
+                                .color(p.text_dim),
+                        );
+                        badge(ui, policy.short_tag(), pol_col);
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new("PRAVIDLO SCHVAĽOVANIA")
+                                .font(semibold(TextSize::XS))
+                                .color(p.text_dim),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(policy.label())
+                                    .font(semibold(TextSize::MD))
+                                    .color(p.text),
+                            );
+                            badge(ui, policy.short_tag(), pol_col);
+                        });
+                    });
+                    ui.label(
+                        RichText::new("▾")
+                            .size(TextSize::MD)
+                            .color(p.text_dim),
+                    );
+                });
+            }
+        })
+        .response
+        .interact(Sense::click())
+        .pointer()
+        .on_hover_text("Kliknutím zmeníte pravidlo schvaľovania dopytov");
+    pol_resp.clicked()
+}
+
+fn metric_cards_row(
+    ui: &mut Ui,
+    p: Palette,
+    clients_count: usize,
+    pending_count: usize,
+    active_count: usize,
+    total_requests: u64,
+    card_w: f32,
+) {
+    metric_card(ui, p, "KLIENTI", &clients_count.to_string(), p.accent, card_w);
+    metric_card(
+        ui,
+        p,
+        "ČAKAJÚCE",
+        &pending_count.to_string(),
+        if pending_count == 0 { p.text_dim } else { p.modified },
+        card_w,
+    );
+    metric_card(
+        ui,
+        p,
+        "PRÁVE BEŽÍ",
+        &active_count.to_string(),
+        if active_count == 0 { p.text_dim } else { p.added },
+        card_w,
+    );
+    metric_card(ui, p, "DOPYTY", &total_requests.to_string(), p.accent, card_w);
+}
+
+fn metric_card(ui: &mut Ui, p: Palette, label: &str, value: &str, accent: Color32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
     ui.painter().rect(
         rect,
         Radius::MD,
@@ -1407,14 +1514,14 @@ fn metric_card(ui: &mut Ui, p: Palette, label: &str, value: &str, accent: Color3
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
-        pos2(rect.left() + 10.0, rect.top() + 14.0),
+        pos2(rect.left() + 10.0, rect.top() + 15.0),
         Align2::LEFT_CENTER,
         label,
         semibold(TextSize::XS),
         p.text_dim,
     );
     ui.painter().text(
-        pos2(rect.left() + 10.0, rect.top() + 34.0),
+        pos2(rect.left() + 10.0, rect.top() + 36.0),
         Align2::LEFT_CENTER,
         value,
         semibold(TextSize::LG),

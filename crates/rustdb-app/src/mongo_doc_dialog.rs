@@ -1,4 +1,4 @@
-//! NoSQLBooster-style MongoDB Document Viewer / Editor dialog (`JSON | Tree` modes,
+//! MongoDB Document Viewer / Editor dialog (`JSON | Tree` modes,
 //! live Mongo Shell validation, BSON type-guarding, and `replaceOne` by `_id`).
 
 use std::collections::HashSet;

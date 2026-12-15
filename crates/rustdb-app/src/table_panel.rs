@@ -1,4 +1,4 @@
-//! Second sidebar of a table tab (as in DbGate): columns, filters and references.
+//! Secondary sidebar of a table tab: columns, filters and references.
 use egui::{Align2, FontId, Frame, Id, Margin, RichText, Sense, Ui, pos2, vec2};
 
 use crate::fonts::semibold;

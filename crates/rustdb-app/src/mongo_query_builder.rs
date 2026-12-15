@@ -1,4 +1,4 @@
-//! Visual Query Builder modal dialog for MongoDB queries (NoSQLBooster-inspired).
+//! Visual Query Builder modal dialog for MongoDB queries.
 
 use egui::{Color32, CornerRadius, Id, RichText, Stroke, Ui, pos2, vec2};
 use rustdb_core::mongo::{
@@ -764,7 +764,7 @@ fn show_inline_autocomplete(
     None
 }
 
-/// Render a group recursively with NoSQLBooster-style pill toggles and tree connector lines.
+/// Render a group recursively with pill toggles and tree connector lines.
 #[allow(clippy::too_many_arguments)]
 fn show_group(
     ui: &mut Ui,

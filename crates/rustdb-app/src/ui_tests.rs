@@ -759,3 +759,85 @@ fn restores_open_db_and_tabs_across_restart() {
     drop(h2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preview_tabs_replace_and_promote_on_change() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("rustdb-preview-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: protected by UI_TEST_LOCK; isolated test directory.
+    unsafe { std::env::set_var("RUSTDB_CONFIG_DIR", &dir) };
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .wgpu()
+        .build_ui_state(
+            |ui, app: &mut Option<RustDbApp>| match app {
+                Some(app) => app.frame(ui),
+                None => *app = Some(RustDbApp::new(ui.ctx())),
+            },
+            None,
+        );
+
+    wait(&mut h, "initial session ready", |a| {
+        a.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready) && s.schema.tables.len() >= 2)
+    });
+
+    let key = app(&mut h).sessions.keys().next().unwrap().clone();
+    let tables = app(&mut h).sessions[&key].schema.tables.clone();
+    let t1 = tables[0].clone();
+    let t2 = tables[1].clone();
+
+    // Opening first table creates a preview tab and stays preview after loading.
+    let tid1 = app(&mut h).open_table(&key, t1.clone()).unwrap();
+    wait(&mut h, "t1 loaded", loaded);
+    h.step();
+    h.step();
+    assert_eq!(app(&mut h).tabs.len(), 1);
+    assert!(app(&mut h).tabs[0].preview());
+
+    // Opening second table replaces the preview tab and stays preview after loading.
+    let tid2 = app(&mut h).open_table(&key, t2.clone()).unwrap();
+    wait(&mut h, "t2 loaded", loaded);
+    h.step();
+    h.step();
+    assert_ne!(tid1, tid2);
+    assert_eq!(app(&mut h).tabs.len(), 1);
+    assert_eq!(app(&mut h).tabs[0].id(), tid2);
+    assert!(app(&mut h).tabs[0].preview());
+
+    // Promoting (e.g., double-click permanent open) keeps it open.
+    app(&mut h).open_table_view_with_mode(
+        &key,
+        t2,
+        crate::state::TableView::Data,
+        None,
+        false,
+        false,
+    );
+    assert!(!app(&mut h).tabs[0].preview());
+
+    // Opening first table again now opens a second tab in preview mode.
+    let tid1_again = app(&mut h).open_table(&key, t1).unwrap();
+    assert_eq!(app(&mut h).tabs.len(), 2);
+    assert_eq!(app(&mut h).tabs[1].id(), tid1_again);
+    assert!(app(&mut h).tabs[1].preview());
+
+    // Opening an empty query replaces the preview tab, and typing SQL promotes it.
+    app(&mut h).open_query(&key, None, String::new());
+    assert_eq!(app(&mut h).tabs.len(), 2);
+    assert!(app(&mut h).tabs[1].preview());
+    let qid = app(&mut h).tabs[1].id();
+    let editor = egui::Id::unique(("sql", qid));
+    h.ctx.memory_mut(|m| m.request_focus(editor));
+    h.step();
+    h.event(Event::Text("SELECT 1;".into()));
+    h.step();
+    assert!(!app(&mut h).tabs[1].preview());
+
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}

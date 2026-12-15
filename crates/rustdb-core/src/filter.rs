@@ -45,7 +45,7 @@ pub enum SqlParam {
     Bool(bool),
 }
 
-/// Parses a DbGate-style column filter string into a `FilterExpr` AST.
+/// Parses a column filter string into a `FilterExpr` AST.
 ///
 /// Examples:
 /// - `john` -> contains "john"

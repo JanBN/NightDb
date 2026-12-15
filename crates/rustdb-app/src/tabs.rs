@@ -20,6 +20,7 @@ const TEXT_NUDGE_Y: f32 = 1.0;
 
 enum TabAction {
     Select(u64),
+    KeepOpen(u64),
     Close(u64),
     TogglePin(u64),
     SetColor(u64, TabColor),
@@ -32,7 +33,6 @@ enum TabAction {
     CopyTitle(String),
     CopySelectSql(String),
     NewQuery,
-    NewConnection,
     SelectDb(SessionKey),
     ToggleGroupCollapse(SessionKey),
     CloseGroup(SessionKey),
@@ -50,7 +50,6 @@ pub struct TabBarContext<'a> {
 #[derive(Default)]
 pub struct TabBarOutput {
     pub new_query: bool,
-    pub new_connection: bool,
     pub select_db: Option<SessionKey>,
 }
 
@@ -888,7 +887,7 @@ impl TabManager {
                 ui.allocate_exact_size(vec2(add_btn_w, tab_h), Sense::click());
             let add_resp = add_resp
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("New Query or Connection");
+                .on_hover_text("New Query");
             ui.painter().rect_filled(
                 add_rect,
                 bar_radius,
@@ -912,17 +911,9 @@ impl TabManager {
                 },
             );
 
-            egui::Popup::menu(&add_resp).show(|ui| {
-                ui.set_min_width(180.0);
-                if ui.button("New Query").clicked() {
-                    action = Some(TabAction::NewQuery);
-                    ui.close();
-                }
-                if ui.button("New Connection…").clicked() {
-                    action = Some(TabAction::NewConnection);
-                    ui.close();
-                }
-            });
+            if add_resp.clicked() {
+                action = Some(TabAction::NewQuery);
+            }
 
             egui::Popup::menu(&list_resp).show(|ui| {
                 ui.set_min_width(240.0);
@@ -1110,6 +1101,11 @@ impl TabManager {
                         output.select_db = Some(key);
                     }
                 }
+                TabAction::KeepOpen(id) => {
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id() == id) {
+                        tab.set_preview(false);
+                    }
+                }
                 TabAction::Close(id) => self.close_tab(tabs, active_tab, id),
                 TabAction::TogglePin(id) => Self::toggle_pin_tab(tabs, id),
                 TabAction::SetColor(id, color) => Self::set_tab_color(tabs, id, color),
@@ -1122,7 +1118,6 @@ impl TabManager {
                 TabAction::CopyTitle(title) => ctx.copy_text(title),
                 TabAction::CopySelectSql(sql) => ctx.copy_text(sql),
                 TabAction::NewQuery => output.new_query = true,
-                TabAction::NewConnection => output.new_connection = true,
                 TabAction::SelectDb(key) => {
                     self.collapsed_groups.remove(&key);
                     output.select_db = Some(key.clone());
@@ -1169,15 +1164,33 @@ impl TabManager {
     }
 }
 
+fn layout_tab_title(
+    ui: &egui::Ui,
+    text: String,
+    font_id: FontId,
+    color: Color32,
+    italics: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text,
+        egui::TextFormat {
+            font_id,
+            color,
+            italics,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = f32::INFINITY;
+    ui.painter().layout_job(job)
+}
+
 fn measure_tab_width(ui: &egui::Ui, tab: &WorkspaceTab, is_active: bool) -> f32 {
     let font = if is_active {
         semibold(TextSize::SM)
     } else {
         FontId::proportional(TextSize::SM)
     };
-    let title_w = ui
-        .painter()
-        .layout_no_wrap(tab.title(), font, Color32::WHITE)
+    let title_w = layout_tab_title(ui, tab.title(), font, Color32::WHITE, tab.preview())
         .size()
         .x;
     let edits = tab.pending_edits_count();
@@ -1222,6 +1235,7 @@ fn render_single_tab(
     let tab = &tabs[idx];
     let id = tab.id();
     let pinned = tab.pinned();
+    let is_preview = tab.preview();
     let tab_color = tab.color();
     let is_active = selected == Some(id);
     let is_dragging_this = current_drag == Some(id);
@@ -1243,7 +1257,7 @@ fn render_single_tab(
     } else {
         p.text_dim
     };
-    let title_g = ui.painter().layout_no_wrap(name.clone(), font, text_col);
+    let title_g = layout_tab_title(ui, name.clone(), font, text_col, is_preview);
     let badge_g = (edits > 0).then(|| {
         ui.painter()
             .layout_no_wrap(edits.to_string(), semibold(TextSize::XS), p.modified)
@@ -1341,10 +1355,12 @@ fn render_single_tab(
     x += 18.0;
 
     if !is_active && resp.hovered() && !is_dragging_this {
-        let hover_g = ui.painter().layout_no_wrap(
+        let hover_g = layout_tab_title(
+            ui,
             name.clone(),
             FontId::proportional(TextSize::SM),
             p.text,
+            is_preview,
         );
         ui.painter().galley(
             pos2(x, cy - hover_g.size().y * 0.5 - TEXT_NUDGE_Y),
@@ -1392,8 +1408,13 @@ fn render_single_tab(
     if !close_clicked {
         if resp.drag_started() {
             *tab_drag_out = Some(id);
+            if is_preview {
+                *action = Some(TabAction::KeepOpen(id));
+            }
         } else if resp.middle_clicked() && can_close_tab {
             *action = Some(TabAction::Close(id));
+        } else if resp.double_clicked() && is_preview {
+            *action = Some(TabAction::KeepOpen(id));
         } else if resp.clicked() && !is_active {
             *action = Some(TabAction::Select(id));
         }
@@ -1446,6 +1467,10 @@ fn render_single_tab(
 
     resp.context_menu(|ui| {
         ui.set_min_width(190.0);
+        if is_preview && ui.button("Keep Open").clicked() {
+            *action = Some(TabAction::KeepOpen(id));
+            ui.close();
+        }
         let pin_label = if pinned { "Unpin Tab" } else { "Pin Tab" };
         if ui.button(pin_label).clicked() {
             *action = Some(TabAction::TogglePin(id));
