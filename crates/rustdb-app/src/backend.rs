@@ -240,7 +240,8 @@ impl RustDbApp {
             .tabs
             .iter()
             .find(|t| t.id() == id)
-            .map(|t| t.target().key.clone())
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
         {
             self.sidebar.selected_source = Some(key);
         }
@@ -382,7 +383,8 @@ impl RustDbApp {
             .tabs
             .iter()
             .find(|t| t.id() == id)
-            .map(|t| t.target().key.clone())
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
         else {
             return;
         };
@@ -482,7 +484,8 @@ impl RustDbApp {
     pub fn current_key(&self) -> Option<SessionKey> {
         self.active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
-            .map(|t| t.target().key.clone())
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
             .or_else(|| {
                 self.connections.iter().find_map(|c| {
                     self.sessions
@@ -994,6 +997,43 @@ impl RustDbApp {
                         self.toast(true, format!("MongoDB update failed: {e}"));
                     }
                 },
+                AppEvent::McpServerStarted(port) => {
+                    self.mcp.enabled = true;
+                    self.toast(false, format!("MCP Server spustený na http://127.0.0.1:{port}/api/mcp"));
+                }
+                AppEvent::McpServerFailed(err) => {
+                    self.mcp.enabled = false;
+                    self.mcp.runtime = None;
+                    self.toast(true, err);
+                }
+                AppEvent::McpApprovalRequested(req) => {
+                    self.mcp.pending_requests.push(req);
+                    let is_focused = self.ctx.input(|i| i.viewport().focused).unwrap_or(false);
+                    if !is_focused {
+                        self.mcp.attention_requested = true;
+                    }
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                }
+                AppEvent::McpRequestExpired(req_id) => {
+                    self.mcp.pending_requests.retain(|r| r.id != req_id);
+                    if self.mcp.pending_requests.is_empty() {
+                        self.mcp.attention_requested = false;
+                    }
+                }
+                AppEvent::McpExecutionStarted(exec) => {
+                    self.mcp.active_executions.push(exec);
+                }
+                AppEvent::McpExecutionFinished(exec_id) => {
+                    self.mcp.active_executions.retain(|e| e.id != exec_id);
+                }
+                AppEvent::McpLogAdded(entry) => {
+                    self.mcp.activity_log.insert(0, entry);
+                    if self.mcp.activity_log.len() > LOG_LIMIT {
+                        self.mcp.activity_log.truncate(LOG_LIMIT);
+                    }
+                }
             }
         }
     }
@@ -1701,6 +1741,165 @@ impl RustDbApp {
                 .map_err(|e| e.to_string());
             AppEvent::MongoDocUpdated(res)
         });
+    }
+
+    pub fn open_mcp_tab(&mut self) {
+        self.mcp.attention_requested = false;
+        if let Some(existing_id) = self.tabs.iter().find_map(|t| match t {
+            WorkspaceTab::Mcp(m) => Some(m.id),
+            _ => None,
+        }) {
+            self.active_tab = Some(existing_id);
+            self.tab_manager.scroll_to_active_tab = true;
+            return;
+        }
+        self.next_tab_id += 1;
+        let id = self.next_tab_id;
+        self.tabs.push(WorkspaceTab::Mcp(Box::new(McpTab {
+            id,
+            title: "MCP Server".to_string(),
+            pinned: false,
+            color: crate::theme::TabColor::None,
+        })));
+        self.active_tab = Some(id);
+        self.tab_manager.scroll_to_active_tab = true;
+    }
+
+    pub fn sync_mcp_connections(&self) {
+        if let Some(rt) = &self.mcp.runtime {
+            rt.set_connections(self.connections.clone());
+        }
+    }
+
+    pub fn toggle_mcp_server(&mut self) {
+        if self.mcp.enabled || self.mcp.runtime.is_some() {
+            self.mcp.attention_requested = false;
+            if let Some(rt) = self.mcp.runtime.take() {
+                rt.stop();
+            }
+            self.mcp.enabled = false;
+            for mut req in self.mcp.pending_requests.drain(..) {
+                if let Some(tx) = req.responder.take() {
+                    let _ = tx.send(crate::mcp_server::McpApprovalDecision::Reject {
+                        reason: "MCP Server bol vypnutý v RustDB.".to_string(),
+                    });
+                }
+            }
+            self.toast(false, "MCP Server bol zastavený.".to_string());
+        } else {
+            let runtime = crate::mcp_server::McpServerRuntime::start(
+                &self.rt,
+                self.settings.mcp_port,
+                self.settings.mcp_policy,
+                self.connections.clone(),
+                self.tx.clone(),
+                self.ctx.clone(),
+            );
+            self.mcp.runtime = Some(runtime);
+            self.mcp.enabled = true;
+        }
+    }
+
+    pub fn handle_mcp_actions(&mut self, actions: Vec<crate::mcp_view::McpUiAction>) {
+        use crate::mcp_server::McpApprovalDecision;
+        use crate::mcp_view::McpUiAction;
+
+        for action in actions {
+            match action {
+                McpUiAction::ToggleServer => self.toggle_mcp_server(),
+                McpUiAction::SetPolicy(pol) => {
+                    self.settings.mcp_policy = pol;
+                    self.settings.save();
+                    if let Some(rt) = &self.mcp.runtime {
+                        rt.set_policy(pol);
+                    }
+                }
+                McpUiAction::SetPort(new_port) => {
+                    if self.settings.mcp_port != new_port {
+                        self.settings.mcp_port = new_port;
+                        self.settings.save();
+                        if self.mcp.enabled {
+                            self.toggle_mcp_server();
+                            self.toggle_mcp_server();
+                        } else {
+                            self.toast(false, format!("MCP port nastavený na {new_port}."));
+                        }
+                    }
+                }
+                McpUiAction::ApproveRequest(req_id) => {
+                    if let Some(pos) = self.mcp.pending_requests.iter().position(|r| r.id == req_id) {
+                        let mut req = self.mcp.pending_requests.remove(pos);
+                        if let Some(tx) = req.responder.take() {
+                            let edited = if req.edited_query != req.query_text {
+                                Some(req.edited_query.clone())
+                            } else {
+                                None
+                            };
+                            let _ = tx.send(McpApprovalDecision::Approve { edited_query: edited });
+                        }
+                    }
+                }
+                McpUiAction::RejectRequest(req_id, reason) => {
+                    if let Some(pos) = self.mcp.pending_requests.iter().position(|r| r.id == req_id) {
+                        let mut req = self.mcp.pending_requests.remove(pos);
+                        if let Some(tx) = req.responder.take() {
+                            let _ = tx.send(McpApprovalDecision::Reject { reason });
+                        }
+                    }
+                }
+                McpUiAction::ApproveAll => {
+                    for mut req in self.mcp.pending_requests.drain(..) {
+                        if let Some(tx) = req.responder.take() {
+                            let edited = if req.edited_query != req.query_text {
+                                Some(req.edited_query.clone())
+                            } else {
+                                None
+                            };
+                            let _ = tx.send(McpApprovalDecision::Approve { edited_query: edited });
+                        }
+                    }
+                }
+                McpUiAction::RejectAll => {
+                    for mut req in self.mcp.pending_requests.drain(..) {
+                        if let Some(tx) = req.responder.take() {
+                            let _ = tx.send(McpApprovalDecision::Reject {
+                                reason: "Hromadne zamietnuté používateľom v RustDB".to_string(),
+                            });
+                        }
+                    }
+                }
+                McpUiAction::StopExecution(exec_id, reason) => {
+                    if let Some(exec) = self.mcp.active_executions.iter_mut().find(|e| e.id == exec_id) {
+                        exec.stopping = true;
+                        if let Ok(mut guard) = exec.abort_reason.lock() {
+                            *guard = reason;
+                        }
+                        if let Some(tx) = exec.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(driver) = exec.driver.clone() {
+                            self.rt.spawn(async move {
+                                driver.cancel().await;
+                            });
+                        }
+                    }
+                }
+                McpUiAction::ClearLog => {
+                    self.mcp.activity_log.clear();
+                }
+                McpUiAction::OpenInQueryTab {
+                    server_id,
+                    database,
+                    query,
+                } => {
+                    let key = SessionKey {
+                        conn_id: server_id,
+                        database,
+                    };
+                    self.open_query(&key, None, query);
+                }
+            }
+        }
     }
 }
 

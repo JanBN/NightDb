@@ -1385,7 +1385,6 @@ fn build_connection_rows(
     let query = state.conn_search.trim();
     if query.is_empty() {
         let levels = view.effective_levels();
-        let conn_depth = levels.len();
         #[allow(clippy::too_many_arguments)]
         fn push_level_rows(
             rows: &mut Vec<Row>,
@@ -1394,7 +1393,7 @@ fn build_connection_rows(
             parent_path: &str,
             parent_label: &str,
             members: &[usize],
-            conn_depth: usize,
+            depth: usize,
             state: &SidebarState,
             connections: &[ConnectionConfig],
             sessions: &HashMap<SessionKey, Session>,
@@ -1404,7 +1403,7 @@ fn build_connection_rows(
             if level_idx >= levels.len() {
                 for &i in members {
                     let config = &connections[i];
-                    rows.push(Row::Connection(i, conn_depth, Vec::new()));
+                    rows.push(Row::Connection(i, depth, Vec::new()));
                     let key = SessionKey {
                         conn_id: config.id.clone(),
                         database: String::new(),
@@ -1425,7 +1424,7 @@ fn build_connection_rows(
                             conn_id: config.id.clone(),
                             database: database.clone(),
                         };
-                        rows.push(Row::Database(db_key, conn_depth + 1, Vec::new()));
+                        rows.push(Row::Database(db_key, depth + 1, Vec::new()));
                     }
                 }
                 return;
@@ -1440,6 +1439,24 @@ fn build_connection_rows(
                 } else {
                     format!("{parent_path}::{label}")
                 };
+                if view.inline_ungrouped && dim == ConnectionGroupBy::Group && label == "Ungrouped"
+                {
+                    push_level_rows(
+                        rows,
+                        levels,
+                        level_idx + 1,
+                        &path_key,
+                        &label,
+                        &sub_members,
+                        depth,
+                        state,
+                        connections,
+                        sessions,
+                        catalog,
+                        view,
+                    );
+                    continue;
+                }
                 let open = !view.collapsed_groups.contains(&path_key);
                 let connected = sub_members
                     .iter()
@@ -1465,7 +1482,7 @@ fn build_connection_rows(
                         label: label.clone(),
                         dim,
                         kind,
-                        depth: level_idx,
+                        depth,
                         conn_ids,
                         count: sub_members.len(),
                         connected,
@@ -1480,7 +1497,7 @@ fn build_connection_rows(
                         &path_key,
                         &label,
                         &sub_members,
-                        conn_depth,
+                        depth + 1,
                         state,
                         connections,
                         sessions,
@@ -1498,7 +1515,7 @@ fn build_connection_rows(
             "",
             "",
             &ordered,
-            conn_depth,
+            0,
             state,
             connections,
             sessions,
@@ -1711,6 +1728,7 @@ pub fn show(
             connections,
             sessions,
             catalog,
+            view,
             selected_source.as_ref(),
             active,
             open_tables,
@@ -2109,6 +2127,16 @@ fn show_connections_pane(
                         actions.push(SidebarAction::SettingsChanged);
                     }
                 }
+                if levels.contains(&ConnectionGroupBy::Group)
+                    && ui
+                        .checkbox(&mut view.inline_ungrouped, "Ungrouped at root (no folder)")
+                        .on_hover_text(
+                            "Show connections without a group directly under CONNECTIONS instead of an \"Ungrouped\" folder",
+                        )
+                        .changed()
+                {
+                    actions.push(SidebarAction::SettingsChanged);
+                }
                 ui.separator();
                 if ui.checkbox(&mut view.connected_only, "Connected only").changed() {
                     actions.push(SidebarAction::SettingsChanged);
@@ -2242,6 +2270,7 @@ fn show_objects_pane(
     connections: &[ConnectionConfig],
     sessions: &HashMap<SessionKey, Session>,
     catalog: &CatalogCache,
+    view: &ConnectionViewSettings,
     selected_source: Option<&SessionKey>,
     active: Option<&(SessionKey, String)>,
     open_tables: &HashSet<(SessionKey, String)>,
@@ -2287,10 +2316,17 @@ fn show_objects_pane(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if let Some(c) = conn {
+                    let eff_col =
+                        crate::theme::effective_connection_color(c, &view.group_meta);
                     let (icon_rect, _) =
                         ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    widgets::paint_engine_icon(ui.painter(), icon_rect, c.kind);
-                    if let Some(rgb) = TabColor::ALL.get(c.color as usize).and_then(|tc| tc.rgb()) {
+                    widgets::paint_engine_icon_with_color(
+                        ui.painter(),
+                        icon_rect,
+                        c.kind,
+                        eff_col.unwrap_or(p.text_dim),
+                    );
+                    if let Some(rgb) = eff_col {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
                         ui.painter().circle_filled(dot_rect.center(), 3.0, rgb);
@@ -2588,10 +2624,14 @@ fn render_rows(
                         let group_color = meta
                             .and_then(|m| TabColor::ALL.get(m.color as usize))
                             .and_then(|c| c.rgb())
-                            .or_else(|| kind.map(widgets::engine_color))
                             .or_else(|| {
                                 (*dim == ConnectionGroupBy::Environment)
                                     .then(|| env_accent_color(name, &p))
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                (*dim == ConnectionGroupBy::Group)
+                                    .then(|| crate::theme::env_tab_color(name).and_then(|tc| tc.rgb()))
                                     .flatten()
                             });
                         let is_pinned = meta.is_some_and(|m| m.pinned);
@@ -2839,13 +2879,9 @@ fn render_rows(
                         open,
                     } => {
                         let indent_px = (*depth as f32) * INDENT;
-                        let accent = kind
-                            .map(widgets::engine_color)
-                            .or_else(|| {
-                                (*dim == ConnectionGroupBy::Environment)
-                                    .then(|| env_accent_color(label, &p))
-                                    .flatten()
-                            })
+                        let accent = (*dim == ConnectionGroupBy::Environment)
+                            .then(|| env_accent_color(label, &p))
+                            .flatten()
                             .unwrap_or(p.text_dim);
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width(), ROW_H),
@@ -3009,9 +3045,10 @@ fn render_rows(
                             trailing_parts.push(config.tags[0].clone());
                         }
                         let trailing = trailing_parts.join(" · ");
-                        let conn_color = TabColor::ALL
-                            .get(config.color as usize)
-                            .and_then(|c| c.rgb());
+                        let conn_color = crate::theme::effective_connection_color(
+                            config,
+                            &view.group_meta,
+                        );
                         let status_ref = session.map(|s| &s.status);
                         let reserve = status_pill_reserve(ui, status_ref, &p);
                         let line = Line::show_with_accent_and_reserve(
@@ -3024,7 +3061,7 @@ fn render_rows(
                             true,
                             is_selected,
                             marks,
-                            conn_color,
+                            None,
                             reserve,
                         );
                         let badge_x = line.rect.left() + 27.0 + (*depth as f32 * INDENT);
@@ -3032,7 +3069,7 @@ fn render_rows(
                             pos2(badge_x, line.rect.center().y),
                             vec2(20.0, 16.0),
                         );
-                        widgets::engine_badge(ui, badge, config.kind);
+                        widgets::engine_badge_with_color(ui, badge, config.kind, conn_color);
                         if let Some(status) = status_ref {
                             paint_status_pill(ui, line.rect, status, &p);
                         }
@@ -4255,6 +4292,76 @@ mod tests {
                 "S:Microsoft SQL Server:Local",
                 "G:MongoDB",
                 "S:MongoDB:Test",
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_ungrouped_renders_without_ungrouped_folder() {
+        let mut grouped = ConnectionConfig::new_sqlite("InGroup", "");
+        grouped.id = "g1".into();
+        grouped.group = "bordel".into();
+
+        let mut ungrouped_sqlite = ConnectionConfig::new_sqlite("BGG", "");
+        ungrouped_sqlite.id = "u1".into();
+        ungrouped_sqlite.group = String::new();
+
+        let mut ungrouped_mssql = ConnectionConfig::new_sqlite("SqlSrv", "");
+        ungrouped_mssql.id = "u2".into();
+        ungrouped_mssql.kind = DbKind::Mssql;
+        ungrouped_mssql.group = String::new();
+
+        let conns = vec![grouped, ungrouped_sqlite, ungrouped_mssql];
+        let sessions = HashMap::new();
+        let catalog = CatalogCache::default();
+        let state = SidebarState::default();
+
+        // Group only: ungrouped connections appear at depth 0, no "Ungrouped" folder.
+        let mut view = ConnectionViewSettings {
+            inline_ungrouped: true,
+            ..Default::default()
+        };
+        let (rows, _) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        let summary: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(format!("G:{name}")),
+                Row::Connection(i, depth, _) => Some(format!("C:{}:{depth}", conns[*i].id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summary, vec!["G:bordel", "C:g1:1", "C:u1:0", "C:u2:0"]);
+
+        // Group -> Engine: ungrouped engine subgroups appear at depth 0, their connections at depth 1.
+        view.set_levels(vec![ConnectionGroupBy::Group, ConnectionGroupBy::Engine]);
+        let (rows2, _) = build_connection_rows(&state, &conns, &sessions, &catalog, &view);
+        let summary2: Vec<String> = rows2
+            .iter()
+            .filter_map(|r| match r {
+                Row::ConnGroup { name, .. } => Some(format!("G:{name}")),
+                Row::ConnSubGroup {
+                    parent_group,
+                    kind,
+                    depth,
+                    ..
+                } => Some(format!(
+                    "S:{parent_group}:{}:{depth}",
+                    kind.expect("engine").short_label()
+                )),
+                Row::Connection(i, depth, _) => Some(format!("C:{}:{depth}", conns[*i].id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary2,
+            vec![
+                "G:bordel",
+                "S:bordel:SQLite:1",
+                "C:g1:2",
+                "S:Ungrouped:MSSQL:0",
+                "C:u2:1",
+                "S:Ungrouped:SQLite:0",
+                "C:u1:1",
             ]
         );
     }

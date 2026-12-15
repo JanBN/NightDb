@@ -1,11 +1,14 @@
 //! Workspace tabs bar (ported from RustGit): pinning, tab colors, drag-and-drop reordering,
 //! context menu actions, reopen closed tabs, keyboard shortcuts, and tab overflow menu.
+use std::collections::{HashMap, HashSet};
+
 use rustdb_core::driver::quote_table;
 use rustdb_core::model::{ConnectionConfig, DbKind};
 
 use crate::fonts::semibold;
+use crate::settings::ConnectionGroupMeta;
 use crate::state::{SessionKey, WorkspaceTab};
-use crate::theme::{Palette, Radius, Space, TabColor, TextSize};
+use crate::theme::{Palette, Radius, Space, TabColor, TextSize, effective_connection_color};
 use crate::widgets::{Icon, Pointer as _, paint_icon, paint_list_icon, paint_pin_icon, tab_strip};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Order, Rect, Sense, Stroke,
@@ -31,12 +34,14 @@ enum TabAction {
     NewQuery,
     NewConnection,
     SelectDb(SessionKey),
+    ToggleGroupCollapse(SessionKey),
     CloseGroup(SessionKey),
     CloseOtherGroups(SessionKey),
 }
 
 pub struct TabBarContext<'a> {
     pub connections: &'a [ConnectionConfig],
+    pub group_meta: &'a HashMap<String, ConnectionGroupMeta>,
     pub selected_db: Option<&'a SessionKey>,
     pub show_only_tabs_from_selected_db: bool,
     pub show_server_name_in_tab_group: bool,
@@ -63,7 +68,7 @@ pub fn visible_tab_indices(
     };
     tabs.iter()
         .enumerate()
-        .filter(|(_, t)| t.target().key == *sel)
+        .filter(|(_, t)| t.target().is_none_or(|tg| tg.key == *sel))
         .map(|(i, _)| i)
         .collect()
 }
@@ -78,12 +83,18 @@ struct TabGroup {
 fn group_tab_indices(tabs: &[WorkspaceTab], indices: &[usize]) -> Vec<TabGroup> {
     let mut groups: Vec<TabGroup> = Vec::new();
     for &idx in indices {
-        let key = &tabs[idx].target().key;
-        if let Some(g) = groups.iter_mut().find(|g| &g.key == key) {
+        let key = tabs[idx]
+            .target()
+            .map(|tg| tg.key.clone())
+            .unwrap_or_else(|| SessionKey {
+                conn_id: "__mcp__".to_string(),
+                database: String::new(),
+            });
+        if let Some(g) = groups.iter_mut().find(|g| g.key == key) {
             g.tab_indices.push(idx);
         } else {
             groups.push(TabGroup {
-                key: key.clone(),
+                key,
                 tab_indices: vec![idx],
             });
         }
@@ -115,13 +126,15 @@ pub fn contrasting_fg(bg: Color32) -> Color32 {
 
 fn connection_meta(
     connections: &[ConnectionConfig],
+    group_meta: &HashMap<String, ConnectionGroupMeta>,
     key: &SessionKey,
     show_server_name: bool,
 ) -> (String, Option<Color32>, Option<DbKind>) {
+    if key.conn_id == "__mcp__" {
+        return ("AI · MCP".to_string(), None, None);
+    }
     let conn = connections.iter().find(|c| c.id == key.conn_id);
-    let color = conn
-        .and_then(|c| TabColor::ALL.get(c.color as usize))
-        .and_then(|tc| tc.rgb());
+    let color = conn.and_then(|c| effective_connection_color(c, group_meta));
     let kind = conn.map(|c| c.kind);
     let name = if key.database.is_empty() {
         conn.map(|c| c.name.clone())
@@ -141,6 +154,8 @@ pub struct TabManager {
     pub scroll_to_active_tab: bool,
     /// A tab with unsaved changes the user asked to close.
     pub confirm_close: Option<u64>,
+    /// Database groups currently collapsed in Chrome-style grouped tab mode.
+    pub collapsed_groups: HashSet<SessionKey>,
 }
 
 impl Default for TabManager {
@@ -150,6 +165,7 @@ impl Default for TabManager {
             tab_drag: None,
             scroll_to_active_tab: false,
             confirm_close: None,
+            collapsed_groups: HashSet::new(),
         }
     }
 }
@@ -355,7 +371,7 @@ impl TabManager {
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for t in tabs.drain(..) {
-            if &t.target().key != key || t.pinned() || t.pending_edits_count() > 0 {
+            if t.target().is_none_or(|tg| &tg.key != key) || t.pinned() || t.pending_edits_count() > 0 {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -381,7 +397,7 @@ impl TabManager {
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for t in tabs.drain(..) {
-            if &t.target().key == keep_key || t.pinned() || t.pending_edits_count() > 0 {
+            if t.target().is_some_and(|tg| &tg.key == keep_key) || t.pinned() || t.pending_edits_count() > 0 {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -396,7 +412,7 @@ impl TabManager {
         {
             *active_tab = tabs
                 .iter()
-                .find(|t| &t.target().key == keep_key)
+                .find(|t| t.target().is_some_and(|tg| &tg.key == keep_key))
                 .or_else(|| tabs.first())
                 .map(|t| t.id());
         }
@@ -536,13 +552,8 @@ impl TabManager {
         self.scroll_to_active_tab = false;
 
         let grouped_mode = !tab_ctx.show_only_tabs_from_selected_db;
-        let group_hdr_h = 20.0;
-        let single_tab_h = if grouped_mode { 32.0 } else { 34.0 };
-        let tab_h = if grouped_mode {
-            group_hdr_h + single_tab_h
-        } else {
-            single_tab_h
-        };
+        let single_tab_h = 34.0;
+        let tab_h = single_tab_h;
         let bar_radius = CornerRadius::same(Radius::LG as u8);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
@@ -554,216 +565,144 @@ impl TabManager {
             .x;
         let list_btn_w = (26.0 + count_w).max(44.0);
         let add_btn_w = 32.0;
-        let right_controls_w = list_btn_w + 6.0 + add_btn_w;
+        let right_controls_w = Space::SM + list_btn_w + Space::SM + add_btn_w + Space::SM;
 
         let total_tabs = tabs.len();
         let pinned_count = Self::pinned_tab_count(tabs);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let bar_w = (ui.available_width() - right_controls_w - 8.0).max(140.0);
+            let bar_w = (ui.available_width() - right_controls_w).max(140.0);
             tab_bar_rect = tab_strip(ui, "workspace-tabs-scroll", bar_w, tab_h, |ui| {
                 if grouped_mode {
                     let groups = group_tab_indices(tabs, &visible_indices);
                     let num_groups = groups.len();
-                    for group in groups {
-                        let (db_label, conn_rgb, conn_kind) = connection_meta(
+                    for (g_pos, group) in groups.into_iter().enumerate() {
+                        if g_pos > 0 {
+                            let (sep_rect, _) =
+                                ui.allocate_exact_size(vec2(10.0, tab_h), Sense::hover());
+                            ui.painter().vline(
+                                sep_rect.center().x,
+                                (sep_rect.top() + 8.0)..=(sep_rect.bottom() - 8.0),
+                                Stroke::new(1.0, p.border),
+                            );
+                        }
+
+                        let is_mcp_group = group.key.conn_id == "__mcp__";
+                        let is_collapsed = !is_mcp_group && self.collapsed_groups.contains(&group.key);
+                        let (db_label, conn_rgb, _conn_kind) = connection_meta(
                             tab_ctx.connections,
+                            tab_ctx.group_meta,
                             &group.key,
                             tab_ctx.show_server_name_in_tab_group,
                         );
-                        let is_active_group = tab_ctx
-                            .selected_db
-                            .is_some_and(|sel| sel == &group.key);
+                        let group_col = conn_rgb.unwrap_or(p.accent);
+                        let mut group_start_x: Option<f32> = None;
+                        let mut group_end_x: Option<f32> = None;
+                        let mut group_bottom_y: f32 = 0.0;
+                        let mut group_active_rect: Option<Rect> = None;
 
-                        // Precompute tab widths in this group so header & tab row align flush.
-                        let mut tab_widths: Vec<f32> = group
-                            .tab_indices
-                            .iter()
-                            .map(|&idx| measure_tab_width(ui, &tabs[idx], selected == Some(tabs[idx].id())))
-                            .collect();
-                        let tabs_total_w: f32 = tab_widths.iter().sum();
-
-                        let hdr_font = if is_active_group {
-                            semibold(TextSize::XS)
-                        } else {
-                            FontId::proportional(TextSize::XS)
-                        };
-                        let hdr_text_w = ui
-                            .painter()
-                            .layout_no_wrap(db_label.clone(), hdr_font.clone(), p.text)
-                            .size()
-                            .x;
-                        // icon (16) + text + close btn (18) + padding (16)
-                        let hdr_ideal_w = hdr_text_w + 50.0;
-                        let group_w = tabs_total_w.max(hdr_ideal_w.min(200.0));
-                        if group_w > tabs_total_w && !tab_widths.is_empty() {
-                            let extra = (group_w - tabs_total_w) / (tab_widths.len() as f32);
-                            for w in &mut tab_widths {
-                                *w += extra;
-                            }
-                        }
-
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-                            // 1) Group header bar
-                            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
-                                vec2(group_w, group_hdr_h),
-                                Sense::click(),
-                            );
-                            let base_hdr_bg = if let Some(rgb) = conn_rgb {
-                                blend_color(
-                                    p.panel_bg,
-                                    rgb,
-                                    if is_active_group { 0.36 } else { 0.22 },
-                                )
-                            } else if is_active_group {
-                                p.bg
+                        if !is_mcp_group {
+                            let is_active_group = tab_ctx
+                                .selected_db
+                                .is_some_and(|sel| sel == &group.key);
+                            let fg = contrasting_fg(group_col);
+                            let hdr_font = semibold(TextSize::XS);
+                            let chip_text = if is_collapsed {
+                                format!("{db_label} ({})", group.tab_indices.len())
                             } else {
-                                p.control
+                                db_label.clone()
                             };
-                            let hdr_bg = if hdr_resp.hovered() && !is_active_group {
-                                blend_color(base_hdr_bg, p.hover, 0.25)
-                            } else {
-                                base_hdr_bg
-                            };
-                            ui.painter().rect_filled(hdr_rect, CornerRadius::ZERO, hdr_bg);
-
-                            if is_active_group {
-                                let bar_col = conn_rgb.unwrap_or(p.accent);
-                                let top_bar = Rect::from_min_max(
-                                    hdr_rect.min,
-                                    pos2(hdr_rect.right(), hdr_rect.top() + 2.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(top_bar, CornerRadius::ZERO, bar_col);
-                            }
-
-                            // Bottom and right borders for group header
-                            ui.painter().hline(
-                                hdr_rect.x_range(),
-                                hdr_rect.bottom() - 0.5,
-                                Stroke::new(1.0, p.border),
+                            let mut hdr_galley = ui.painter().layout_no_wrap(
+                                chip_text.clone(),
+                                hdr_font.clone(),
+                                fg,
                             );
-                            ui.painter().vline(
-                                hdr_rect.right() - 0.5,
-                                hdr_rect.y_range(),
-                                Stroke::new(1.0, p.border),
-                            );
-
-                            let hdr_fg = if is_active_group || hdr_resp.hovered() {
-                                p.text
-                            } else {
-                                p.text_dim
-                            };
-
-                            // Close-group button on the right of the header
-                            let has_closable_in_group = group
-                                .tab_indices
-                                .iter()
-                                .any(|&i| !tabs[i].pinned());
-                            let mut close_group_clicked = false;
-                            let close_btn_area_w = if has_closable_in_group { 18.0 } else { 4.0 };
-                            if has_closable_in_group {
-                                let close_rect = Rect::from_center_size(
-                                    pos2(hdr_rect.right() - 10.0, hdr_rect.center().y),
-                                    vec2(14.0, 14.0),
-                                );
-                                let close_resp = ui
-                                    .interact(
-                                        close_rect,
-                                        ui.scope_id().with(("group-close", &group.key)),
-                                        Sense::click(),
-                                    )
-                                    .pointer()
-                                    .on_hover_text("Close all unpinned tabs in this database");
-                                if close_resp.hovered() {
-                                    ui.painter().rect_filled(close_rect, Radius::SM, p.hover);
-                                }
-                                let ccol = if close_resp.hovered() {
-                                    p.text
-                                } else {
-                                    p.text_dim.gamma_multiply(0.75)
-                                };
-                                paint_icon(ui.painter(), close_rect, Icon::Close, ccol);
-                                if close_resp.clicked() {
-                                    close_group_clicked = true;
-                                    action = Some(TabAction::CloseGroup(group.key.clone()));
-                                }
-                            }
-
-                            // Centered DB icon + DB name
-                            let content_max_w = (group_w - close_btn_area_w - 10.0).max(16.0);
-                            let text_max_w = (content_max_w - 16.0).max(8.0);
-                            let mut hdr_galley = ui.painter().layout(
-                                db_label.clone(),
-                                hdr_font,
-                                hdr_fg,
-                                f32::INFINITY,
-                            );
-                            if hdr_galley.size().x > text_max_w {
-                                // Truncate cleanly with ellipsis
-                                let mut truncated = db_label.clone();
+                            let max_chip_text_w = 140.0;
+                            if hdr_galley.size().x > max_chip_text_w {
+                                let mut truncated = chip_text;
                                 while truncated.chars().count() > 1 {
                                     truncated.pop();
                                     let candidate = format!("{truncated}…");
-                                    let g = ui.painter().layout_no_wrap(
+                                    hdr_galley = ui.painter().layout_no_wrap(
                                         candidate,
-                                        if is_active_group {
-                                            semibold(TextSize::XS)
-                                        } else {
-                                            FontId::proportional(TextSize::XS)
-                                        },
-                                        hdr_fg,
+                                        hdr_font.clone(),
+                                        fg,
                                     );
-                                    if g.size().x <= text_max_w {
-                                        hdr_galley = g;
+                                    if hdr_galley.size().x <= max_chip_text_w {
                                         break;
                                     }
-                                    hdr_galley = g;
                                 }
                             }
-                            let total_content_w = 15.0 + hdr_galley.size().x;
-                            let start_x = (hdr_rect.left() + 6.0)
-                                .max(hdr_rect.left() + (group_w - close_btn_area_w - total_content_w) * 0.5);
-                            let icon_rect = Rect::from_center_size(
-                                pos2(start_x + 6.0, hdr_rect.center().y),
-                                vec2(12.0, 12.0),
+                            let chip_w = (16.0 + hdr_galley.size().x).min(164.0);
+                            let (slot_rect, _) =
+                                ui.allocate_exact_size(vec2(chip_w + 8.0, tab_h), Sense::hover());
+                            let chip_rect = Rect::from_center_size(
+                                pos2(slot_rect.center().x, slot_rect.center().y),
+                                vec2(chip_w, 22.0),
                             );
-                            if let Some(kind) = conn_kind {
-                                crate::widgets::paint_engine_icon(
-                                    ui.painter(),
-                                    icon_rect,
-                                    kind,
-                                );
+                            group_start_x = Some(chip_rect.left() + 2.0);
+                            group_end_x = Some(chip_rect.right() - 2.0);
+                            group_bottom_y = slot_rect.bottom();
+
+                            let tip = if is_collapsed {
+                                format!(
+                                    "{db_label} ({} tabs hidden) — click to expand, right-click for actions",
+                                    group.tab_indices.len()
+                                )
                             } else {
-                                paint_icon(
-                                    ui.painter(),
-                                    icon_rect,
-                                    Icon::Database,
-                                    conn_rgb.unwrap_or(hdr_fg),
-                                );
-                            }
+                                format!("{db_label} — click to collapse, right-click for actions")
+                            };
+                            let chip_resp = ui
+                                .interact(
+                                    chip_rect,
+                                    ui.scope_id().with(("group-chip", &group.key)),
+                                    Sense::click(),
+                                )
+                                .pointer()
+                                .on_hover_text(tip);
+
+                            let chip_bg = if chip_resp.hovered() {
+                                blend_color(group_col, Color32::WHITE, 0.14)
+                            } else if is_active_group || !is_collapsed {
+                                group_col
+                            } else {
+                                blend_color(p.panel_bg, group_col, 0.78)
+                            };
+                            ui.painter().rect_filled(
+                                chip_rect,
+                                CornerRadius::same(6),
+                                chip_bg,
+                            );
                             ui.painter().galley(
                                 pos2(
-                                    start_x + 15.0,
-                                    hdr_rect.center().y - hdr_galley.size().y * 0.5 - 0.5,
+                                    chip_rect.center().x - hdr_galley.size().x * 0.5,
+                                    chip_rect.center().y - hdr_galley.size().y * 0.5 - 0.5,
                                 ),
                                 hdr_galley,
                                 Color32::TRANSPARENT,
                             );
 
-                            if !close_group_clicked {
-                                if hdr_resp.middle_clicked() && has_closable_in_group {
-                                    action = Some(TabAction::CloseGroup(group.key.clone()));
-                                } else if hdr_resp.clicked() {
-                                    action = Some(TabAction::SelectDb(group.key.clone()));
-                                }
+                            let has_closable_in_group = group
+                                .tab_indices
+                                .iter()
+                                .any(|&i| !tabs[i].pinned());
+                            if chip_resp.middle_clicked() && has_closable_in_group {
+                                action = Some(TabAction::CloseGroup(group.key.clone()));
+                            } else if chip_resp.clicked() {
+                                action = Some(TabAction::ToggleGroupCollapse(group.key.clone()));
                             }
-                            hdr_resp.clone().on_hover_cursor(CursorIcon::PointingHand);
-                            hdr_resp.context_menu(|ui| {
+                            chip_resp.context_menu(|ui| {
                                 ui.set_min_width(175.0);
+                                let toggle_lbl = if is_collapsed {
+                                    "Expand Group"
+                                } else {
+                                    "Collapse Group"
+                                };
+                                if ui.button(toggle_lbl).clicked() {
+                                    action = Some(TabAction::ToggleGroupCollapse(group.key.clone()));
+                                    ui.close();
+                                }
                                 if ui.button("Switch to Database").clicked() {
                                     action = Some(TabAction::SelectDb(group.key.clone()));
                                     ui.close();
@@ -790,35 +729,76 @@ impl TabManager {
                                     ui.close();
                                 }
                             });
+                        }
 
-                            // 2) Tabs row for this group
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                                for (&idx, &w) in group.tab_indices.iter().zip(tab_widths.iter()) {
-                                    let rect = render_single_tab(
-                                        ui,
-                                        &p,
-                                        tabs,
-                                        idx,
-                                        w,
-                                        single_tab_h,
-                                        selected,
-                                        self.tab_drag,
-                                        scroll_to_active,
-                                        total_tabs,
-                                        pinned_count,
-                                        &last_closed_title,
-                                        &mut self.tab_drag,
-                                        &mut action,
-                                    );
-                                    rendered.push(RenderedTab {
-                                        idx,
-                                        pinned: tabs[idx].pinned(),
-                                        rect,
-                                    });
+                        if !is_collapsed {
+                            for &idx in &group.tab_indices {
+                                let is_tab_active = selected == Some(tabs[idx].id());
+                                let w = measure_tab_width(ui, &tabs[idx], is_tab_active);
+                                let rect = render_single_tab(
+                                    ui,
+                                    &p,
+                                    tabs,
+                                    idx,
+                                    w,
+                                    single_tab_h,
+                                    selected,
+                                    (!is_mcp_group).then_some(group_col),
+                                    (!is_mcp_group).then_some(conn_rgb).flatten(),
+                                    self.tab_drag,
+                                    scroll_to_active,
+                                    total_tabs,
+                                    pinned_count,
+                                    &last_closed_title,
+                                    &mut self.tab_drag,
+                                    &mut action,
+                                );
+                                if group_start_x.is_none() {
+                                    group_start_x = Some(rect.left() + 2.0);
                                 }
-                            });
-                        });
+                                group_end_x = Some(rect.right());
+                                group_bottom_y = rect.bottom();
+                                if is_tab_active {
+                                    group_active_rect = Some(rect);
+                                }
+                                rendered.push(RenderedTab {
+                                    idx,
+                                    pinned: tabs[idx].pinned(),
+                                    rect,
+                                });
+                            }
+
+                            // Chrome-style continuous 2px colored underline across the entire group
+                            // (drawn as an exact 2px rect above tab_strip's 1px outer border so thickness matches the active tab stroke).
+                            if !is_mcp_group
+                                && let (Some(gx0), Some(gx1)) = (group_start_x, group_end_x)
+                            {
+                                let line_top = group_bottom_y - 3.0;
+                                let line_bot = group_bottom_y - 1.0;
+                                if let Some(act) = group_active_rect {
+                                    if act.left() + 2.0 > gx0 {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(pos2(gx0, line_top), pos2(act.left() + 2.0, line_bot)),
+                                            CornerRadius::ZERO,
+                                            group_col,
+                                        );
+                                    }
+                                    if gx1 - 2.0 > act.right() - 2.0 {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(pos2(act.right() - 2.0, line_top), pos2(gx1 - 2.0, line_bot)),
+                                            CornerRadius::ZERO,
+                                            group_col,
+                                        );
+                                    }
+                                } else {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(pos2(gx0, line_top), pos2(gx1 - 2.0, line_bot)),
+                                        CornerRadius::ZERO,
+                                        group_col,
+                                    );
+                                }
+                            }
+                        }
                     }
                 } else {
                     for (vis_pos, &idx) in visible_indices.iter().enumerate() {
@@ -835,6 +815,10 @@ impl TabManager {
                                 Stroke::new(1.5, p.accent.gamma_multiply(0.45)),
                             );
                         }
+                        let conn_rgb = tab.target().and_then(|tg| {
+                            connection_meta(tab_ctx.connections, tab_ctx.group_meta, &tg.key, false)
+                                .1
+                        });
                         let w = measure_tab_width(ui, tab, selected == Some(tab.id()));
                         let rect = render_single_tab(
                             ui,
@@ -844,6 +828,8 @@ impl TabManager {
                             w,
                             single_tab_h,
                             selected,
+                            None,
+                            conn_rgb,
                             self.tab_drag,
                             scroll_to_active,
                             total_tabs,
@@ -939,33 +925,75 @@ impl TabManager {
             });
 
             egui::Popup::menu(&list_resp).show(|ui| {
-                ui.set_min_width(220.0);
-                for &idx in &visible_indices {
-                    let tab = &tabs[idx];
-                    let id = tab.id();
-                    let is_active = selected == Some(id);
-                    let prefix = if is_active {
-                        "● "
-                    } else if tab.pinned() {
-                        "◆ "
+                ui.set_min_width(240.0);
+                let groups = group_tab_indices(tabs, &visible_indices);
+                for (g_pos, group) in groups.iter().enumerate() {
+                    if g_pos > 0 {
+                        ui.separator();
+                    }
+                    let is_mcp = group.key.conn_id == "__mcp__";
+                    let (db_label, conn_rgb, _) = connection_meta(
+                        tab_ctx.connections,
+                        tab_ctx.group_meta,
+                        &group.key,
+                        tab_ctx.show_server_name_in_tab_group,
+                    );
+                    let group_col = if is_mcp {
+                        p.text_dim
                     } else {
-                        "   "
+                        conn_rgb.unwrap_or(p.accent)
                     };
-                    let edits = tab.pending_edits_count();
-                    let suffix = if edits > 0 {
-                        format!("  ({edits})")
-                    } else {
-                        String::new()
-                    };
-                    let label = format!("{prefix}{}{suffix}", tab.title());
-                    let rt = if is_active {
-                        egui::RichText::new(label).strong().color(p.accent)
-                    } else {
-                        egui::RichText::new(label)
-                    };
-                    if ui.button(rt).clicked() {
-                        action = Some(TabAction::Select(id));
-                        ui.close();
+                    let is_collapsed = !is_mcp && self.collapsed_groups.contains(&group.key);
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(dot_rect.center(), vec2(8.0, 8.0)),
+                            CornerRadius::same(2),
+                            group_col,
+                        );
+                        ui.label(
+                            egui::RichText::new(&db_label)
+                                .font(semibold(TextSize::XS))
+                                .color(if is_mcp { p.text_dim } else { p.text }),
+                        );
+                        if is_collapsed {
+                            ui.label(
+                                egui::RichText::new("• hidden")
+                                    .size(TextSize::XS)
+                                    .color(p.text_dim),
+                            );
+                        }
+                    });
+
+                    for &idx in &group.tab_indices {
+                        let tab = &tabs[idx];
+                        let id = tab.id();
+                        let is_active = selected == Some(id);
+                        let prefix = if is_active {
+                            "● "
+                        } else if tab.pinned() {
+                            "◆ "
+                        } else {
+                            "   "
+                        };
+                        let edits = tab.pending_edits_count();
+                        let suffix = if edits > 0 {
+                            format!("  ({edits})")
+                        } else {
+                            String::new()
+                        };
+                        let label = format!("  {prefix}{}{suffix}", tab.title());
+                        let rt = if is_active {
+                            egui::RichText::new(label).strong().color(group_col)
+                        } else {
+                            egui::RichText::new(label)
+                        };
+                        if ui.button(rt).clicked() {
+                            action = Some(TabAction::Select(id));
+                            ui.close();
+                        }
                     }
                 }
                 if last_closed_title.is_some() || total_tabs > 1 {
@@ -1072,10 +1100,15 @@ impl TabManager {
                 TabAction::Select(id) => {
                     *active_tab = Some(id);
                     self.scroll_to_active_tab = true;
-                    output.select_db = tabs
+                    if let Some(key) = tabs
                         .iter()
                         .find(|t| t.id() == id)
-                        .map(|t| t.target().key.clone());
+                        .and_then(|t| t.target())
+                        .map(|tg| tg.key.clone())
+                    {
+                        self.collapsed_groups.remove(&key);
+                        output.select_db = Some(key);
+                    }
                 }
                 TabAction::Close(id) => self.close_tab(tabs, active_tab, id),
                 TabAction::TogglePin(id) => Self::toggle_pin_tab(tabs, id),
@@ -1091,15 +1124,39 @@ impl TabManager {
                 TabAction::NewQuery => output.new_query = true,
                 TabAction::NewConnection => output.new_connection = true,
                 TabAction::SelectDb(key) => {
+                    self.collapsed_groups.remove(&key);
                     output.select_db = Some(key.clone());
                     if !active_tab.is_some_and(|id| {
                         tabs.iter()
-                            .any(|t| t.id() == id && t.target().key == key)
+                            .any(|t| t.id() == id && t.target().is_some_and(|tg| tg.key == key))
                     }) {
                         *active_tab = tabs
                             .iter()
-                            .find(|t| t.target().key == key)
+                            .find(|t| t.target().is_some_and(|tg| tg.key == key))
                             .map(|t| t.id());
+                    }
+                }
+                TabAction::ToggleGroupCollapse(key) => {
+                    if !self.collapsed_groups.remove(&key) {
+                        self.collapsed_groups.insert(key.clone());
+                        // If the active tab belongs to the newly collapsed group,
+                        // switch focus to a visible tab outside it (like Chrome).
+                        let active_in_group = active_tab.is_some_and(|id| {
+                            tabs.iter()
+                                .any(|t| t.id() == id && t.target().is_some_and(|tg| tg.key == key))
+                        });
+                        if active_in_group
+                            && let Some(other) = tabs.iter().find(|t| {
+                                t.target().is_none_or(|tg| {
+                                    tg.key != key && !self.collapsed_groups.contains(&tg.key)
+                                })
+                            })
+                        {
+                            *active_tab = Some(other.id());
+                            output.select_db = other.target().map(|tg| tg.key.clone());
+                        }
+                    } else {
+                        output.select_db = Some(key);
                     }
                 }
                 TabAction::CloseGroup(key) => self.close_group_tabs(tabs, active_tab, &key),
@@ -1152,6 +1209,8 @@ fn render_single_tab(
     w: f32,
     tab_h: f32,
     selected: Option<u64>,
+    group_col: Option<Color32>,
+    conn_rgb: Option<Color32>,
     current_drag: Option<u64>,
     scroll_to_active: bool,
     total_tabs: usize,
@@ -1196,41 +1255,66 @@ fn render_single_tab(
         resp.scroll_to_me(Some(Align::Center));
     }
 
-    let bg = if is_active {
-        p.bg
-    } else if resp.hovered() && current_drag.is_none() {
-        p.hover
-    } else {
-        Color32::TRANSPARENT
+    let tab_shape = CornerRadius {
+        nw: 8,
+        ne: 8,
+        sw: 0,
+        se: 0,
     };
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    let tab_bottom = if group_col.is_some() {
+        rect.bottom() - 1.0
+    } else {
+        rect.bottom()
+    };
+    let tab_rect = Rect::from_min_max(pos2(rect.left(), rect.top() + 3.0), pos2(rect.right(), tab_bottom));
 
-    // Top accent bar on active tab, or custom TabColor stripe.
+    let effective_tab_rgb = tab_color.rgb().or(conn_rgb);
+
     if is_active {
-        let accent_col = tab_color.rgb().unwrap_or(p.accent);
-        let top_bar = Rect::from_min_max(
-            pos2(rect.left(), rect.top()),
-            pos2(rect.right(), rect.top() + 2.5),
+        ui.painter().rect_filled(tab_rect, tab_shape, p.bg);
+        let outline_col = effective_tab_rgb.or(group_col).unwrap_or(p.accent);
+        ui.painter().rect_stroke(
+            tab_rect,
+            tab_shape,
+            Stroke::new(if group_col.is_some() { 2.0 } else { 1.5 }, outline_col),
+            egui::StrokeKind::Inside,
         );
-        ui.painter()
-            .rect_filled(top_bar, CornerRadius::ZERO, accent_col);
-    } else if let Some(rgb) = tab_color.rgb() {
+        // Erase the bottom stroke so the active tab merges into the workspace below
+        let bottom_cover = Rect::from_min_max(
+            pos2(tab_rect.left() + 2.0, tab_rect.bottom() - 2.5),
+            pos2(tab_rect.right() - 2.0, tab_rect.bottom() + 1.5),
+        );
+        ui.painter().rect_filled(bottom_cover, CornerRadius::ZERO, p.bg);
+    } else if resp.hovered() && current_drag.is_none() {
+        ui.painter().rect_filled(tab_rect, tab_shape, p.hover);
+    }
+
+    // In grouped mode the group chip + bottom underline already show the connection color,
+    // so only draw an inactive top stripe for an explicit per-tab color override.
+    let stripe_rgb = if group_col.is_some() {
+        tab_color.rgb()
+    } else {
+        effective_tab_rgb
+    };
+    if !is_active && let Some(rgb) = stripe_rgb {
         let stripe = Rect::from_min_max(
-            pos2(rect.left() + 4.0, rect.top() + 1.0),
-            pos2(rect.right() - 4.0, rect.top() + 3.0),
+            pos2(tab_rect.left() + 6.0, tab_rect.top() + 1.0),
+            pos2(tab_rect.right() - 6.0, tab_rect.top() + 3.0),
         );
         ui.painter().rect_filled(stripe, 1.0, rgb);
     }
 
-    // Crisp full-height vertical divider on the right edge of each tab.
-    ui.painter().vline(
-        rect.right() - 0.5,
-        rect.top()..=rect.bottom(),
-        Stroke::new(1.0, p.border),
-    );
+    // Subtle inset vertical divider on the right edge of inactive tabs.
+    if !is_active {
+        ui.painter().vline(
+            rect.right() - 0.5,
+            (tab_rect.top() + 6.0)..=(tab_rect.bottom() - 6.0),
+            Stroke::new(1.0, p.border.gamma_multiply(0.65)),
+        );
+    }
 
     let mut x = rect.left() + 12.0;
-    let cy = rect.center().y;
+    let cy = tab_rect.center().y;
     let icon_col = if is_active {
         p.accent
     } else if resp.hovered() {
@@ -1242,7 +1326,9 @@ fn render_single_tab(
     if pinned {
         paint_pin_icon(ui.painter(), pos2(x + 4.0, cy), icon_col);
     } else {
-        let icon = if !is_table {
+        let icon = if matches!(tab, WorkspaceTab::Mcp(_)) {
+            Icon::Terminal
+        } else if !is_table {
             Icon::Sql
         } else if is_view {
             Icon::View
@@ -1347,7 +1433,7 @@ fn render_single_tab(
                 ("Copy SELECT SQL", format!("SELECT * FROM {name} LIMIT 100;"))
             }
         }),
-        WorkspaceTab::Query(_) | WorkspaceTab::ErDiagram(_) => None,
+        WorkspaceTab::Query(_) | WorkspaceTab::ErDiagram(_) | WorkspaceTab::Mcp(_) => None,
         WorkspaceTab::QueryDesigner(d) => {
             let sql = d.generated_sql();
             if sql.is_empty() {
@@ -1497,6 +1583,7 @@ fn render_single_tab(
                     WorkspaceTab::Query(_) => "SQL Query tab",
                     WorkspaceTab::QueryDesigner(_) => "Query Designer tab",
                     WorkspaceTab::ErDiagram(_) => "ER Diagram tab",
+                    WorkspaceTab::Mcp(_) => "MCP Server tab",
                     WorkspaceTab::Table(_) => unreachable!(),
                 };
                 ui.label(egui::RichText::new(subtitle).small().color(p.text_dim));

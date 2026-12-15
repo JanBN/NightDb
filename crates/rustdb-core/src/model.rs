@@ -40,6 +40,13 @@ impl DbKind {
             DbKind::Mongo => 27017,
         }
     }
+
+    pub fn is_sql(&self) -> bool {
+        matches!(
+            self,
+            DbKind::Sqlite | DbKind::Postgres | DbKind::Mysql | DbKind::Mssql
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

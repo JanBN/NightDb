@@ -5,6 +5,7 @@ pub mod driver;
 pub mod er_diagram;
 pub mod export;
 pub mod filter;
+pub mod mcp;
 pub mod model;
 pub mod mongo;
 pub mod query_designer;

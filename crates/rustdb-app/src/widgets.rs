@@ -832,6 +832,11 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, items: &[(T, &str
 }
 
 /// Signature brand colour for a database engine.
+/// Default neutral monochrome colour for database engine icons.
+pub const NEUTRAL_ENGINE_COLOR: Color32 = Color32::from_rgb(128, 138, 154);
+
+/// Brand colour associated with a database engine (for explicit accents when desired).
+#[allow(dead_code)]
 pub fn engine_color(kind: DbKind) -> Color32 {
     match kind {
         DbKind::Sqlite => Color32::from_rgb(56, 139, 253),
@@ -842,9 +847,9 @@ pub fn engine_color(kind: DbKind) -> Color32 {
     }
 }
 
-/// Paint a crisp, engine-specific vector icon centered in `rect` using its brand colour.
+/// Paint a crisp, engine-specific vector icon centered in `rect` using a neutral monochrome colour.
 pub fn paint_engine_icon(painter: &Painter, rect: Rect, kind: DbKind) {
-    paint_engine_icon_with_color(painter, rect, kind, engine_color(kind));
+    paint_engine_icon_with_color(painter, rect, kind, NEUTRAL_ENGINE_COLOR);
 }
 
 /// Paint a crisp, engine-specific vector icon centered in `rect` with an explicit colour.
@@ -944,20 +949,36 @@ pub fn paint_engine_icon_with_color(
     }
 }
 
-/// Small coloured engine mark used for connections.
+/// Neutral monochrome engine mark used for connections without an environment/accent colour.
 pub fn engine_badge(ui: &Ui, rect: Rect, kind: DbKind) {
-    let color = engine_color(kind);
-    ui.painter()
-        .rect_filled(rect, Radius::SM, color.gamma_multiply(0.14));
+    engine_badge_with_color(ui, rect, kind, None);
+}
+
+/// Engine mark tinted by `color` (e.g. Prod = red, Staging = amber, Test = green), or neutral when `None`.
+pub fn engine_badge_with_color(ui: &Ui, rect: Rect, kind: DbKind, color: Option<Color32>) {
+    let p = Palette::of(ui);
+    let (fill, stroke, icon_color) = match color {
+        Some(c) => (
+            c.gamma_multiply(0.14),
+            c.gamma_multiply(0.36),
+            c,
+        ),
+        None => (
+            p.text_dim.gamma_multiply(0.08),
+            p.border,
+            p.text_dim,
+        ),
+    };
+    ui.painter().rect_filled(rect, Radius::SM, fill);
     ui.painter().rect_stroke(
         rect,
         Radius::SM,
-        Stroke::new(1.0, color.gamma_multiply(0.32)),
+        Stroke::new(1.0, stroke),
         StrokeKind::Inside,
     );
     let icon_size = (rect.size().min_elem() - 2.0).clamp(10.0, 18.0);
     let icon_rect = Rect::from_center_size(rect.center(), vec2(icon_size, icon_size));
-    paint_engine_icon_with_color(ui.painter(), icon_rect, kind, color);
+    paint_engine_icon_with_color(ui.painter(), icon_rect, kind, icon_color);
 }
 
 /// Single-line `TextEdit` with an inline clear (`×`) button on the right whenever `text` is non-empty.

@@ -2,6 +2,7 @@
 
 mod backend;
 mod catalog;
+mod command_palette;
 mod config;
 mod conn_transfer_dialog;
 mod dialogs;
@@ -11,6 +12,8 @@ mod fonts;
 mod grid;
 mod inspector;
 mod markdown;
+mod mcp_server;
+mod mcp_view;
 mod mongo_copy_dialog;
 mod mongo_doc_dialog;
 mod mongo_query_builder;
@@ -27,6 +30,7 @@ mod table_panel;
 mod table_view;
 mod tabs;
 mod theme;
+mod theme_picker;
 mod theme_store;
 mod vscode_theme;
 mod widgets;
@@ -45,6 +49,7 @@ use rustdb_core::model::{ConnectionConfig, DbKind};
 use rustdb_drivers::sample::ensure_sample_sqlite;
 
 use crate::catalog::CatalogCache;
+use crate::command_palette::CommandPalette;
 use crate::config::History;
 use crate::dialogs::{ConnectionForm, GroupDialog};
 use crate::inspector::Inspector;
@@ -53,6 +58,7 @@ use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
 use crate::sidebar::SidebarState;
 use crate::state::{AppEvent, PendingAction, Session, SessionKey, SqlLogEntry, WorkspaceTab};
 use crate::tabs::TabManager;
+use crate::theme_picker::ThemePicker;
 use crate::theme_store::ThemeBrowserState;
 
 /// A question that must be answered before something is thrown away.
@@ -113,12 +119,16 @@ pub struct RustDbApp {
     pub show_sql_log: bool,
     pub settings: AppSettings,
     pub settings_modal: SettingsModal,
+    pub mcp: mcp_view::McpState,
     pub theme_browser: ThemeBrowserState,
     pub form: Option<ConnectionForm>,
     pub group_dialog: Option<GroupDialog>,
     pub review: Option<Review>,
     pub confirm: Option<Confirm>,
     pub quick_open: Option<QuickOpen>,
+    pub command_palette: Option<CommandPalette>,
+    pub theme_picker: Option<ThemePicker>,
+    pub chord_k_until: Option<Instant>,
     pub toasts: Vec<(Instant, bool, String)>,
     pub quitting: bool,
     pub brand_icon: Option<egui::TextureHandle>,
@@ -171,6 +181,7 @@ impl RustDbApp {
             rt.spawn_blocking(move || catalog::save_connection_meta(&cfg));
         }
 
+        let mcp = mcp_view::McpState::new(settings.mcp_port);
         let mut app = Self {
             ctx: ctx.clone(),
             rt,
@@ -195,12 +206,16 @@ impl RustDbApp {
             show_sql_log: false,
             settings,
             settings_modal: SettingsModal::default(),
+            mcp,
             theme_browser: ThemeBrowserState::new(),
             form: None,
             group_dialog: None,
             review: None,
             confirm: None,
             quick_open: None,
+            command_palette: None,
+            theme_picker: None,
+            chord_k_until: None,
             toasts,
             quitting: false,
             brand_icon: load_brand_texture(ctx),
@@ -256,6 +271,8 @@ impl RustDbApp {
             || self.export_modal.open
             || self.import_modal.open
             || self.quick_open.is_some()
+            || self.command_palette.is_some()
+            || self.theme_picker.is_some()
             || self.settings_modal.open
             || self.mongo_vqb.open
             || self.mongo_copy_dlg.open
@@ -264,6 +281,10 @@ impl RustDbApp {
 }
 
 impl eframe::App for RustDbApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }

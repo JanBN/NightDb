@@ -264,7 +264,7 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                     p.control
                 };
                 let border = if active {
-                    widgets::engine_color(kind).gamma_multiply(0.55)
+                    p.accent.gamma_multiply(0.65)
                 } else {
                     p.border
                 };

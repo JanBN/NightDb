@@ -194,7 +194,7 @@ fn window_walkthrough() {
     shot(&mut h, "03-lazy");
 
     // Clicking a header sorts: ascending, then descending.
-    let header = pos2(795.0, 167.0);
+    let header = pos2(795.0, 149.0);
     click(&mut h, header);
     wait(&mut h, "sort asc", loaded);
     assert_eq!(table(&mut h).sorts.len(), 1);
@@ -208,13 +208,13 @@ fn window_walkthrough() {
     shot(&mut h, "04-sorted");
 
     // The filter menu opens next to the button that was clicked.
-    click(&mut h, pos2(643.0, 197.0));
+    click(&mut h, pos2(643.0, 179.0));
     shot(&mut h, "05-filter-menu");
     key(&mut h, Key::Escape, Modifiers::NONE);
     h.step();
 
     // Typing into a filter box and pressing Enter filters on the server.
-    click(&mut h, pos2(589.0, 197.0));
+    click(&mut h, pos2(589.0, 179.0));
     h.event(Event::Text("^log".into()));
     h.step();
     key(&mut h, Key::Enter, Modifiers::NONE);
@@ -224,7 +224,7 @@ fn window_walkthrough() {
     shot(&mut h, "06-filtered");
 
     // Dragging a header moves the column.
-    drag(&mut h, pos2(581.0, 167.0), pos2(374.0, 167.0));
+    drag(&mut h, pos2(581.0, 149.0), pos2(374.0, 149.0));
     assert_eq!(table(&mut h).grid.ordered()[0], 2);
     shot(&mut h, "07-reordered");
 
@@ -324,7 +324,7 @@ fn window_walkthrough() {
     table(&mut h).discard_changes();
 
     // Ctrl+Del stages row deletion and review shows DELETE SQL.
-    click(&mut h, pos2(386.0, 229.0));
+    click(&mut h, pos2(386.0, 211.0));
     key(&mut h, Key::Delete, Modifiers::COMMAND);
     h.step();
     assert!(table(&mut h).deleted.contains(&0));
@@ -364,7 +364,7 @@ fn window_walkthrough() {
     );
     shot(&mut h, "17-detail");
     // Several selected rows show the related rows of all of them.
-    click(&mut h, pos2(386.0, 229.0));
+    click(&mut h, pos2(386.0, 211.0));
     key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
     wait(&mut h, "multi-row detail", |app| {
         app.table_mut(id)
@@ -381,7 +381,7 @@ fn window_walkthrough() {
     table(&mut h).detail = None;
 
     // Keyboard navigation and copy work on the grid.
-    click(&mut h, pos2(386.0, 229.0));
+    click(&mut h, pos2(386.0, 211.0));
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
     key(&mut h, Key::ArrowRight, Modifiers::NONE);
     assert_eq!(table(&mut h).grid.selected_cell(), Some((1, 1)));
@@ -491,13 +491,13 @@ fn window_walkthrough() {
 
     // Grid header: Ctrl+click, then Shift+click for a range, then drag the block.
     ctrl(&mut h, true);
-    click(&mut h, pos2(710.0, 167.0));
+    click(&mut h, pos2(710.0, 149.0));
     ctrl(&mut h, false);
     h.event(Event::ModifiersChanged(Modifiers::SHIFT));
-    click(&mut h, pos2(900.0, 167.0));
+    click(&mut h, pos2(900.0, 149.0));
     ctrl(&mut h, false);
     shot(&mut h, "23-header-selected");
-    drag(&mut h, pos2(800.0, 167.0), pos2(600.0, 167.0));
+    drag(&mut h, pos2(800.0, 149.0), pos2(600.0, 149.0));
     assert_eq!(table(&mut h).grid.ordered(), [3, 4, 5, 0, 6, 7, 1, 2]);
     assert!(table(&mut h).sorts.is_empty(), "selecting must not sort");
     shot(&mut h, "24-header-moved");

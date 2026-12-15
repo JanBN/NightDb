@@ -4,6 +4,7 @@ use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode, apply_palettes};
 use crate::vscode_theme::{load_theme_by_id, themes_dir};
 use crate::widgets::Pointer as _;
 use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, RichText, Stroke, vec2};
+use rustdb_core::mcp::McpApprovalPolicy;
 use rustdb_core::model::{ConnectionConfig, DbKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -137,6 +138,8 @@ pub struct ConnectionViewSettings {
     pub group_order: Vec<String>,
     /// Custom engine sub-group order (empty = default order).
     pub engine_order: Vec<DbKind>,
+    /// Render ungrouped connections directly at the parent level instead of inside an "Ungrouped" folder.
+    pub inline_ungrouped: bool,
 }
 
 impl Default for ConnectionViewSettings {
@@ -154,6 +157,7 @@ impl Default for ConnectionViewSettings {
             group_meta: HashMap::new(),
             group_order: Vec::new(),
             engine_order: Vec::new(),
+            inline_ungrouped: false,
         }
     }
 }
@@ -200,11 +204,11 @@ pub struct AppSettings {
     pub light_theme_id: String,
     pub dark_theme_id: String,
     pub ui_scale: f32,
-    pub show_only_tabs_from_selected_db: bool,
-    pub show_server_name_in_tab_group: bool,
     pub connection_view: ConnectionViewSettings,
     pub mongo_view_mode: String,
     pub mongo_page_size: usize,
+    pub mcp_port: u16,
+    pub mcp_policy: McpApprovalPolicy,
 }
 
 impl Default for AppSettings {
@@ -214,11 +218,11 @@ impl Default for AppSettings {
             light_theme_id: "builtin:light".to_string(),
             dark_theme_id: "builtin:dark".to_string(),
             ui_scale: 1.0,
-            show_only_tabs_from_selected_db: false,
-            show_server_name_in_tab_group: false,
             connection_view: ConnectionViewSettings::default(),
             mongo_view_mode: "tree".to_string(),
             mongo_page_size: 50,
+            mcp_port: 5242,
+            mcp_policy: McpApprovalPolicy::DbOnly,
         }
     }
 }
@@ -268,16 +272,6 @@ impl AppSettings {
     pub fn set_ui_scale(&mut self, scale: f32) {
         let clamped = (scale.clamp(0.80, 1.50) * 200.0).round() / 200.0;
         self.ui_scale = clamped;
-        self.save();
-    }
-
-    pub fn set_show_only_tabs_from_selected_db(&mut self, value: bool) {
-        self.show_only_tabs_from_selected_db = value;
-        self.save();
-    }
-
-    pub fn set_show_server_name_in_tab_group(&mut self, value: bool) {
-        self.show_server_name_in_tab_group = value;
         self.save();
     }
 }
@@ -395,40 +389,6 @@ pub fn render_settings_modal(
                         }
                     });
                 });
-            });
-
-            ui.add_space(Space::MD);
-            section_card(ui, &p, "TABS & DATABASE", |ui| {
-                let mut only_selected = settings.show_only_tabs_from_selected_db;
-                if ui
-                    .checkbox(
-                        &mut only_selected,
-                        "Show only tabs from selected database",
-                    )
-                    .pointer()
-                    .on_hover_text(
-                        "When enabled, switching databases hides tabs from other databases instead of grouping all tabs by database.",
-                    )
-                    .changed()
-                {
-                    settings.set_show_only_tabs_from_selected_db(only_selected);
-                }
-
-                ui.add_space(Space::XS);
-                let mut show_server = settings.show_server_name_in_tab_group;
-                if ui
-                    .add_enabled(
-                        !settings.show_only_tabs_from_selected_db,
-                        egui::Checkbox::new(
-                            &mut show_server,
-                            "Show server name alongside database name in title of the tab group",
-                        ),
-                    )
-                    .pointer()
-                    .changed()
-                {
-                    settings.set_show_server_name_in_tab_group(show_server);
-                }
             });
 
             ui.add_space(Space::MD);

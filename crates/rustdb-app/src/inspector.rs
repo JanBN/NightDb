@@ -58,7 +58,7 @@ fn selected(tab: &WorkspaceTab) -> Option<Selected> {
                 editable: false,
             })
         }
-        WorkspaceTab::ErDiagram(_) => None,
+        WorkspaceTab::ErDiagram(_) | WorkspaceTab::Mcp(_) => None,
     }
 }
 

@@ -168,8 +168,8 @@ impl RustDbApp {
         let tabs: Vec<SavedTab> = self
             .tabs
             .iter()
-            .map(|tab| match tab {
-                WorkspaceTab::Table(t) => SavedTab::Table {
+            .filter_map(|tab| match tab {
+                WorkspaceTab::Table(t) => Some(SavedTab::Table {
                     key: t.target.key.clone(),
                     table: t.table.clone(),
                     view: t.view,
@@ -182,8 +182,8 @@ impl RustDbApp {
                     grid_layout: Some(t.grid.snapshot_layout()),
                     mongo_mode: Some(t.mongo_view.mode.as_pref().to_string()),
                     mongo_page_size: Some(t.mongo_view.page_size),
-                },
-                WorkspaceTab::Query(q) => SavedTab::Query {
+                }),
+                WorkspaceTab::Query(q) => Some(SavedTab::Query {
                     key: q.target.key.clone(),
                     title: q.title.clone(),
                     sql: q.sql.clone(),
@@ -195,8 +195,8 @@ impl RustDbApp {
                     console_pretty: q.console_pretty,
                     mongo_mode: Some(q.mongo_view.mode.as_pref().to_string()),
                     mongo_page_size: Some(q.mongo_view.page_size),
-                },
-                WorkspaceTab::QueryDesigner(d) => SavedTab::QueryDesigner {
+                }),
+                WorkspaceTab::QueryDesigner(d) => Some(SavedTab::QueryDesigner {
                     key: d.target.key.clone(),
                     title: d.title.clone(),
                     pinned: d.pinned,
@@ -207,8 +207,8 @@ impl RustDbApp {
                     canvas_pan: [d.canvas_pan.x, d.canvas_pan.y],
                     zoom: d.zoom,
                     split_ratio: d.split_ratio,
-                },
-                WorkspaceTab::ErDiagram(e) => SavedTab::ErDiagram {
+                }),
+                WorkspaceTab::ErDiagram(e) => Some(SavedTab::ErDiagram {
                     key: e.target.key.clone(),
                     title: e.title.clone(),
                     pinned: e.pinned,
@@ -216,7 +216,8 @@ impl RustDbApp {
                     diagram: e.diagram.clone(),
                     canvas_pan: [e.canvas_pan.x, e.canvas_pan.y],
                     zoom: e.zoom,
-                },
+                }),
+                WorkspaceTab::Mcp(_) => None,
             })
             .collect();
 

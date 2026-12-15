@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use rustdb_core::changes::RowChange;
 use rustdb_core::driver::DbDriver;
+use rustdb_core::mcp::McpLogEntry;
 use rustdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, QueryResult, SortDir, SortSpec, TableInfo,
     TableQuery,
@@ -111,6 +112,20 @@ pub enum AppEvent {
     },
     /// Result of updating a single MongoDB document via `replaceOne`.
     MongoDocUpdated(Result<String, String>),
+    /// MCP server started listening on the given port.
+    McpServerStarted(u16),
+    /// MCP server failed to bind / start.
+    McpServerFailed(String),
+    /// An AI agent requested human approval for a query or server discovery.
+    McpApprovalRequested(crate::mcp_server::PendingMcpRequest),
+    /// A pending MCP approval request timed out or was cancelled.
+    McpRequestExpired(u64),
+    /// An approved/auto-approved MCP query started executing.
+    McpExecutionStarted(crate::mcp_server::ActiveMcpExecution),
+    /// An active MCP query finished executing.
+    McpExecutionFinished(u64),
+    /// A completed/rejected MCP call to append to the activity log.
+    McpLogAdded(McpLogEntry),
 }
 
 /// Action deferred until an offline connection/database finishes connecting.
@@ -817,11 +832,19 @@ impl ErDiagramTab {
     }
 }
 
+pub struct McpTab {
+    pub id: u64,
+    pub title: String,
+    pub pinned: bool,
+    pub color: TabColor,
+}
+
 pub enum WorkspaceTab {
     Table(Box<TableTab>),
     Query(Box<QueryTab>),
     QueryDesigner(Box<QueryDesignerTab>),
     ErDiagram(Box<ErDiagramTab>),
+    Mcp(Box<McpTab>),
 }
 
 impl WorkspaceTab {
@@ -831,6 +854,7 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.id,
             WorkspaceTab::QueryDesigner(d) => d.id,
             WorkspaceTab::ErDiagram(e) => e.id,
+            WorkspaceTab::Mcp(m) => m.id,
         }
     }
 
@@ -840,15 +864,17 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.title.clone(),
             WorkspaceTab::QueryDesigner(d) => d.title.clone(),
             WorkspaceTab::ErDiagram(e) => e.title.clone(),
+            WorkspaceTab::Mcp(m) => m.title.clone(),
         }
     }
 
-    pub fn target(&self) -> &Target {
+    pub fn target(&self) -> Option<&Target> {
         match self {
-            WorkspaceTab::Table(t) => &t.target,
-            WorkspaceTab::Query(q) => &q.target,
-            WorkspaceTab::QueryDesigner(d) => &d.target,
-            WorkspaceTab::ErDiagram(e) => &e.target,
+            WorkspaceTab::Table(t) => Some(&t.target),
+            WorkspaceTab::Query(q) => Some(&q.target),
+            WorkspaceTab::QueryDesigner(d) => Some(&d.target),
+            WorkspaceTab::ErDiagram(e) => Some(&e.target),
+            WorkspaceTab::Mcp(_) => None,
         }
     }
 
@@ -858,6 +884,7 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.pinned,
             WorkspaceTab::QueryDesigner(d) => d.pinned,
             WorkspaceTab::ErDiagram(e) => e.pinned,
+            WorkspaceTab::Mcp(m) => m.pinned,
         }
     }
 
@@ -867,6 +894,7 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.pinned = pinned,
             WorkspaceTab::QueryDesigner(d) => d.pinned = pinned,
             WorkspaceTab::ErDiagram(e) => e.pinned = pinned,
+            WorkspaceTab::Mcp(m) => m.pinned = pinned,
         }
     }
 
@@ -876,6 +904,7 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.color,
             WorkspaceTab::QueryDesigner(d) => d.color,
             WorkspaceTab::ErDiagram(e) => e.color,
+            WorkspaceTab::Mcp(m) => m.color,
         }
     }
 
@@ -885,6 +914,7 @@ impl WorkspaceTab {
             WorkspaceTab::Query(q) => q.color = color,
             WorkspaceTab::QueryDesigner(d) => d.color = color,
             WorkspaceTab::ErDiagram(e) => e.color = color,
+            WorkspaceTab::Mcp(m) => m.color = color,
         }
     }
 
@@ -893,7 +923,8 @@ impl WorkspaceTab {
             WorkspaceTab::Table(t) => t.total_change_count(),
             WorkspaceTab::Query(_)
             | WorkspaceTab::QueryDesigner(_)
-            | WorkspaceTab::ErDiagram(_) => 0,
+            | WorkspaceTab::ErDiagram(_)
+            | WorkspaceTab::Mcp(_) => 0,
         }
     }
 }

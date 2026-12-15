@@ -598,7 +598,7 @@ impl RustDbApp {
         );
     }
 
-    fn apply_live_preview_parts(
+    pub(crate) fn apply_live_preview_parts(
         &mut self,
         ctx: &egui::Context,
         kind: ThemeKind,

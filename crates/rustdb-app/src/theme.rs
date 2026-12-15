@@ -116,6 +116,57 @@ impl TabColor {
     }
 }
 
+/// Default semantic color for an environment label (`Prod`, `Staging`, `Test`, `Dev`, `Local`).
+pub fn env_tab_color(env: &str) -> Option<TabColor> {
+    let lower = env.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "prod" | "production" | "live") {
+        Some(TabColor::Red)
+    } else if matches!(lower.as_str(), "staging" | "stage" | "stg" | "uat" | "preprod") {
+        Some(TabColor::Amber)
+    } else if matches!(lower.as_str(), "test" | "testing" | "qa") {
+        Some(TabColor::Green)
+    } else if matches!(lower.as_str(), "dev" | "devel" | "development") {
+        Some(TabColor::Blue)
+    } else if matches!(lower.as_str(), "local" | "localhost") {
+        Some(TabColor::Teal)
+    } else {
+        None
+    }
+}
+
+/// Resolves the effective `TabColor` for a connection:
+/// 1. Explicit connection color (`conn.color != 0`)
+/// 2. Explicit folder/group color (`group_meta[conn.group].color != 0`)
+/// 3. Environment default (`Prod` -> Red, `Staging` -> Amber, `Test` -> Green, `Dev` -> Blue, `Local` -> Teal)
+pub fn effective_connection_tab_color(
+    conn: &rustdb_core::model::ConnectionConfig,
+    group_meta: &std::collections::HashMap<String, crate::settings::ConnectionGroupMeta>,
+) -> Option<TabColor> {
+    if conn.color != 0
+        && let Some(&tc) = TabColor::ALL.get(conn.color as usize)
+        && tc != TabColor::None
+    {
+        return Some(tc);
+    }
+    if !conn.group.is_empty()
+        && let Some(meta) = group_meta.get(&conn.group)
+        && meta.color != 0
+        && let Some(&tc) = TabColor::ALL.get(meta.color as usize)
+        && tc != TabColor::None
+    {
+        return Some(tc);
+    }
+    env_tab_color(conn.effective_environment())
+}
+
+/// Resolves the effective RGB accent color for a connection.
+pub fn effective_connection_color(
+    conn: &rustdb_core::model::ConnectionConfig,
+    group_meta: &std::collections::HashMap<String, crate::settings::ConnectionGroupMeta>,
+) -> Option<Color32> {
+    effective_connection_tab_color(conn, group_meta).and_then(|tc| tc.rgb())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     /// Surface 1: content (editor, data grid rows).
@@ -384,4 +435,62 @@ pub fn setup(ctx: &egui::Context) {
         });
     }
     apply_palettes(ctx, LIGHT, DARK);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::ConnectionGroupMeta;
+    use rustdb_core::model::ConnectionConfig;
+    use std::collections::HashMap;
+
+    #[test]
+    fn effective_color_defaults_to_red_for_prod_and_allows_override() {
+        let mut conn = ConnectionConfig::new_sqlite("OLO2G prod", "");
+        conn.group = "Prod".to_string();
+        let meta = HashMap::new();
+
+        assert_eq!(
+            effective_connection_tab_color(&conn, &meta),
+            Some(TabColor::Red)
+        );
+
+        // Explicit connection color overrides Prod default.
+        conn.color = 5; // Purple
+        assert_eq!(
+            effective_connection_tab_color(&conn, &meta),
+            Some(TabColor::Purple)
+        );
+    }
+
+    #[test]
+    fn effective_color_inherits_group_meta_before_env() {
+        let mut conn = ConnectionConfig::new_sqlite("custom", "");
+        conn.group = "TeamA".to_string();
+        let mut meta = HashMap::new();
+        meta.insert(
+            "TeamA".to_string(),
+            ConnectionGroupMeta {
+                color: 1, // Blue
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            effective_connection_tab_color(&conn, &meta),
+            Some(TabColor::Blue)
+        );
+
+        // Neutral when no color, no group color, and no known environment.
+        conn.group.clear();
+        assert_eq!(effective_connection_tab_color(&conn, &meta), None);
+    }
+
+    #[test]
+    fn env_tab_color_maps_staging_and_test() {
+        assert_eq!(env_tab_color("Staging"), Some(TabColor::Amber));
+        assert_eq!(env_tab_color("Test"), Some(TabColor::Green));
+        assert_eq!(env_tab_color("Dev"), Some(TabColor::Blue));
+        assert_eq!(env_tab_color("Local"), Some(TabColor::Teal));
+        assert_eq!(env_tab_color("Other"), None);
+    }
 }

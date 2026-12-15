@@ -9,6 +9,7 @@ use rustdb_core::filter::parse_filter;
 use rustdb_core::model::{CellValue, ConnectionConfig, DbKind, new_connection_id};
 use rustdb_core::sql::split_statements;
 
+use crate::command_palette::{self, CommandAction, CommandPalette, PaletteResult};
 use crate::dialogs::{self, ConnectionForm, FormResult, GroupDialog, GroupDialogTarget};
 use crate::er_diagram_view;
 use crate::fonts::semibold;
@@ -21,7 +22,8 @@ use crate::sidebar::{self, SidebarAction};
 use crate::state::*;
 use crate::table_view::{self, TableAction};
 use crate::tabs::{TabBarContext, contrasting_fg};
-use crate::theme::{Palette, Radius, Space, TabColor, TextSize, ThemeMode};
+use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode};
+use crate::theme_picker::{self, ThemePicker, ThemePickerAction};
 use crate::widgets::{self, Icon};
 use crate::{Confirm, RustDbApp, config, inspector};
 
@@ -39,6 +41,20 @@ impl RustDbApp {
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.process_events();
+        if self.mcp.attention_requested {
+            let focused = ctx.input(|i| {
+                i.viewport().focused == Some(true)
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+            });
+            if focused {
+                self.mcp.attention_requested = false;
+                if !self.mcp.pending_requests.is_empty() {
+                    self.open_mcp_tab();
+                }
+            }
+        }
         self.guard_quit();
         self.handle_wheel_zoom(&ctx);
         self.shortcuts(&ctx);
@@ -48,8 +64,12 @@ impl RustDbApp {
         let status_conn_rgb = status_key
             .as_ref()
             .and_then(|k| self.config(&k.conn_id))
-            .and_then(|c| TabColor::ALL.get(c.color as usize))
-            .and_then(|tc| tc.rgb());
+            .and_then(|c| {
+                crate::theme::effective_connection_color(
+                    c,
+                    &self.settings.connection_view.group_meta,
+                )
+            });
         let (status_frame, status_fg, status_fg_dim, status_colored) =
             if let Some(rgb) = status_conn_rgb {
                 let fg = contrasting_fg(rgb);
@@ -133,22 +153,6 @@ impl RustDbApp {
             for action in actions {
                 self.sidebar_action(action);
             }
-            if self.settings.show_only_tabs_from_selected_db
-                && let Some(sel) = &self.sidebar.selected_source
-            {
-                let active_matches = self.active_tab.is_some_and(|id| {
-                    self.tabs
-                        .iter()
-                        .any(|t| t.id() == id && &t.target().key == sel)
-                });
-                if !active_matches {
-                    self.active_tab = self
-                        .tabs
-                        .iter()
-                        .rfind(|t| &t.target().key == sel)
-                        .map(|t| t.id());
-                }
-            }
             self.handle_explorer_file_drop(&ctx, explorer.response.rect, p);
         }
         if self.inspector.open {
@@ -206,18 +210,14 @@ impl RustDbApp {
     }
 
     pub(crate) fn new_query_designer(&mut self) {
-        match self.current_key() {
-            Some(key) => self.open_query_designer(&key, None),
-            None => match self.connections.first() {
-                Some(c) => {
-                    let key = SessionKey {
-                        conn_id: c.id.clone(),
-                        database: String::new(),
-                    };
-                    self.open_query_designer(&key, None);
-                }
-                None => self.form = Some(ConnectionForm::new_connection()),
-            },
+        let Some(key) = self.current_key() else {
+            return;
+        };
+        if self
+            .config(&key.conn_id)
+            .is_some_and(|c| c.kind.is_sql())
+        {
+            self.open_query_designer(&key, None);
         }
     }
 
@@ -249,12 +249,138 @@ impl RustDbApp {
         }
     }
 
+    fn open_theme_picker(&mut self, ctx: &egui::Context) {
+        self.theme_browser.refresh_installed();
+        let active_id = if ctx.theme() == egui::Theme::Dark {
+            self.settings.dark_theme_id.clone()
+        } else {
+            self.settings.light_theme_id.clone()
+        };
+        self.theme_picker = Some(ThemePicker::open(&self.theme_browser.installed, active_id));
+    }
+
+    fn execute_command(&mut self, ctx: &egui::Context, action: CommandAction) {
+        match action {
+            CommandAction::SelectColorTheme => self.open_theme_picker(ctx),
+            CommandAction::OpenThemeBrowser => {
+                self.theme_browser.open = true;
+            }
+            CommandAction::ToggleThemeMode => {
+                let next = self.settings.theme_mode.next();
+                self.settings.set_theme_mode(next);
+                self.apply_theme(ctx);
+            }
+            CommandAction::OpenSettings => {
+                self.settings_modal.open = true;
+            }
+            CommandAction::QuickOpen => {
+                self.quick_open = Some(QuickOpen::default());
+            }
+            CommandAction::NewQuery => self.new_query(),
+            CommandAction::NewConnection => {
+                self.form = Some(ConnectionForm::new_connection());
+            }
+            CommandAction::NewQueryDesigner => self.new_query_designer(),
+            CommandAction::ToggleExplorer => {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            CommandAction::ToggleTablePanel => {
+                self.show_table_panel = !self.show_table_panel;
+            }
+            CommandAction::ToggleBothSidebars => {
+                let show = !(self.show_sidebar && self.show_table_panel);
+                self.show_sidebar = show;
+                self.show_table_panel = show;
+            }
+            CommandAction::ToggleSqlLog => {
+                self.show_sql_log = !self.show_sql_log;
+            }
+            CommandAction::ToggleInspector => {
+                self.inspector.open = !self.inspector.open;
+            }
+            CommandAction::FocusExplorerSearch => {
+                self.show_sidebar = true;
+                self.sidebar.focus_search = true;
+            }
+            CommandAction::ZoomIn => {
+                let next = (self.settings.ui_scale + 0.05).clamp(0.80, 1.50);
+                self.settings.set_ui_scale(next);
+                ctx.set_zoom_factor(self.settings.ui_scale);
+            }
+            CommandAction::ZoomOut => {
+                let next = (self.settings.ui_scale - 0.05).clamp(0.80, 1.50);
+                self.settings.set_ui_scale(next);
+                ctx.set_zoom_factor(self.settings.ui_scale);
+            }
+            CommandAction::ZoomReset => {
+                self.settings.set_ui_scale(1.0);
+                ctx.set_zoom_factor(self.settings.ui_scale);
+            }
+            CommandAction::ReloadActiveTable => {
+                if let Some(id) = self.active_table() {
+                    self.reload(id, false);
+                }
+            }
+            CommandAction::ReviewActiveChanges => {
+                if let Some(id) = self.active_table() {
+                    self.review_changes(id);
+                }
+            }
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.modal_open() {
+            self.chord_k_until = None;
             return;
         }
         let pressed = |mods: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(mods, key));
-        if pressed(Modifiers::COMMAND, Key::P) || pressed(Modifiers::COMMAND, Key::K) {
+
+        if let Some(deadline) = self.chord_k_until {
+            if Instant::now() > deadline {
+                self.chord_k_until = None;
+            } else {
+                if pressed(Modifiers::NONE, Key::T) || pressed(Modifiers::COMMAND, Key::T) {
+                    self.chord_k_until = None;
+                    self.open_theme_picker(ctx);
+                    return;
+                }
+                if pressed(Modifiers::NONE, Key::Escape) {
+                    self.chord_k_until = None;
+                    return;
+                }
+                let other_key = ctx.input(|i| {
+                    i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key {
+                                pressed: true,
+                                key,
+                                ..
+                            } if !matches!(key, Key::K | Key::T)
+                        )
+                    })
+                });
+                if other_key {
+                    self.chord_k_until = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+            }
+        }
+
+        if pressed(Modifiers::NONE, Key::F1)
+            || pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+        {
+            self.command_palette = Some(CommandPalette::default());
+            return;
+        }
+        if pressed(Modifiers::COMMAND, Key::K) {
+            self.chord_k_until = Some(Instant::now() + Duration::from_secs(3));
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        if pressed(Modifiers::COMMAND, Key::P) {
             self.quick_open = Some(QuickOpen::default());
         }
         if pressed(Modifiers::COMMAND, Key::Num1) {
@@ -324,17 +450,17 @@ impl RustDbApp {
             {
                 self.form = Some(ConnectionForm::new_connection());
             }
-            let active_is_mongo = self
+            let active_is_sql = self
                 .current_key()
                 .and_then(|k| self.config(&k.conn_id))
-                .is_some_and(|c| c.kind == DbKind::Mongo);
+                .is_some_and(|c| c.kind.is_sql());
             if widgets::primary_button(ui, Some(Icon::Sql), "New query")
                 .on_hover_text("Ctrl+T")
                 .clicked()
             {
                 self.new_query();
             }
-            if !active_is_mongo
+            if active_is_sql
                 && widgets::icon_text_button(ui, Icon::Columns, "Query designer", false, None)
                     .on_hover_text("Visual Query Designer")
                     .clicked()
@@ -343,7 +469,7 @@ impl RustDbApp {
             }
 
             // Search field in the middle of the bar.
-            let right_btn_w = 24.0 + Space::SM;
+            let right_btn_w = 220.0;
             let avail_for_search = (ui.available_width() - right_btn_w).max(0.0);
             let width = 340.0_f32.min(avail_for_search);
             if width > 140.0 {
@@ -390,6 +516,68 @@ impl RustDbApp {
                     let next = self.settings.theme_mode.next();
                     self.settings.set_theme_mode(next);
                     self.apply_theme(ui.ctx());
+                }
+
+                // MCP Tab button
+                let pending_cnt = self.mcp.pending_requests.len();
+                let tab_label = if pending_cnt > 0 {
+                    format!("MCP Tab ({pending_cnt})")
+                } else {
+                    "MCP Tab".to_string()
+                };
+                let tab_btn = egui::Button::new(
+                    RichText::new(&tab_label)
+                        .font(semibold(TextSize::XS))
+                        .color(if pending_cnt > 0 { p.modified } else { p.text }),
+                )
+                .fill(p.control)
+                .stroke(Stroke::new(
+                    1.0,
+                    if pending_cnt > 0 { p.modified.gamma_multiply(0.6) } else { p.border },
+                ))
+                .corner_radius(Radius::MD)
+                .min_size(vec2(72.0, 26.0));
+                if ui
+                    .add(tab_btn)
+                    .on_hover_text("Otvoriť MCP Server tab (dopyty a schvaľovanie)")
+                    .clicked()
+                {
+                    self.open_mcp_tab();
+                }
+
+                // MCP ON / OFF toggle pill
+                let (mcp_text, mcp_bg, mcp_stroke, mcp_fg) = if self.mcp.enabled {
+                    (
+                        "MCP ON",
+                        p.added.gamma_multiply(0.15),
+                        p.added.gamma_multiply(0.55),
+                        p.added,
+                    )
+                } else {
+                    ("MCP OFF", p.control, p.border, p.text_dim)
+                };
+                let mcp_btn = egui::Button::new(
+                    RichText::new(format!("● {mcp_text}"))
+                        .font(semibold(TextSize::XS))
+                        .color(mcp_fg),
+                )
+                .fill(mcp_bg)
+                .stroke(Stroke::new(1.0, mcp_stroke))
+                .corner_radius(Radius::MD)
+                .min_size(vec2(78.0, 26.0));
+                let mcp_toggle = ui
+                    .add(mcp_btn)
+                    .on_hover_text(if self.mcp.enabled {
+                        "Vypnúť MCP Server"
+                    } else {
+                        "Zapnúť MCP Server"
+                    });
+                if mcp_toggle.clicked() {
+                    let was_off = !self.mcp.enabled;
+                    self.toggle_mcp_server();
+                    if was_off {
+                        self.open_mcp_tab();
+                    }
                 }
             });
         });
@@ -476,18 +664,12 @@ impl RustDbApp {
     }
 
     fn status_bar_key(&self) -> Option<SessionKey> {
-        if self.settings.show_only_tabs_from_selected_db {
-            self.sidebar
-                .selected_source
-                .clone()
-                .or_else(|| self.current_key())
-        } else {
-            self.active_tab
-                .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
-                .map(|t| t.target().key.clone())
-                .or_else(|| self.sidebar.selected_source.clone())
-                .or_else(|| self.current_key())
-        }
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
+            .or_else(|| self.sidebar.selected_source.clone())
+            .or_else(|| self.current_key())
     }
 
     fn status_bar(
@@ -555,9 +737,17 @@ impl RustDbApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(small(concat!("v", env!("CARGO_PKG_VERSION")).into()));
-                ui.label(small(
-                    "Ctrl+P go to · Ctrl+T query · F4 value · F5 refresh".into(),
-                ));
+                if self.chord_k_until.is_some() {
+                    ui.label(
+                        RichText::new("(Ctrl+K) was pressed. Waiting for second key of chord…")
+                            .size(TextSize::XS)
+                            .color(if is_colored { fg } else { p.accent }),
+                    );
+                } else {
+                    ui.label(small(
+                        "F1 commands · Ctrl+K T theme · Ctrl+P go to · Ctrl+T query · F4 value · F5 refresh".into(),
+                    ));
+                }
             });
         });
     }
@@ -629,9 +819,10 @@ impl RustDbApp {
             &mut self.active_tab,
             &TabBarContext {
                 connections: &self.connections,
+                group_meta: &self.settings.connection_view.group_meta,
                 selected_db: selected_db.as_ref(),
-                show_only_tabs_from_selected_db: self.settings.show_only_tabs_from_selected_db,
-                show_server_name_in_tab_group: self.settings.show_server_name_in_tab_group,
+                show_only_tabs_from_selected_db: false,
+                show_server_name_in_tab_group: false,
             },
         );
         if let Some(db) = tab_out.select_db {
@@ -652,22 +843,26 @@ impl RustDbApp {
             self.confirm = Some(Confirm::CloseTab { tab, count });
         }
         let Some(id) = self.active_tab else {
-            if self.settings.show_only_tabs_from_selected_db {
-                self.welcome(ui);
-            }
             return;
         };
         let Some(index) = self.tabs.iter().position(|t| t.id() == id) else {
             return;
         };
-        if self.settings.show_only_tabs_from_selected_db
-            && let Some(sel) = &self.sidebar.selected_source
-            && &self.tabs[index].target().key != sel
-        {
-            self.welcome(ui);
+        if matches!(self.tabs[index], WorkspaceTab::Mcp(_)) {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let actions = crate::mcp_view::render_mcp_tab(
+                ui,
+                &mut self.mcp,
+                self.settings.mcp_port,
+                self.settings.mcp_policy,
+                &self.connections,
+            );
+            self.handle_mcp_actions(actions);
             return;
         }
-        let key = self.tabs[index].target().key.clone();
+        let Some(key) = self.tabs[index].target().map(|tg| tg.key.clone()) else {
+            return;
+        };
         let schema = self
             .sessions
             .get(&key)
@@ -726,6 +921,7 @@ impl RustDbApp {
                     er_diagram_view::show(ui, e, &schema, &mut er_actions);
                 });
             }
+            WorkspaceTab::Mcp(_) => {}
         }
         for action in table_actions {
             self.table_action(id, action);
@@ -771,7 +967,11 @@ impl RustDbApp {
                     egui::pos2(rect.left() + 24.0, rect.center().y),
                     vec2(26.0, 20.0),
                 );
-                widgets::engine_badge(ui, badge, config.kind);
+                let conn_color = crate::theme::effective_connection_color(
+                    config,
+                    &self.settings.connection_view.group_meta,
+                );
+                widgets::engine_badge_with_color(ui, badge, config.kind, conn_color);
                 ui.painter().text(
                     egui::pos2(rect.left() + 46.0, rect.center().y),
                     Align2::LEFT_CENTER,
@@ -1910,6 +2110,7 @@ impl RustDbApp {
     }
 
     pub(crate) fn save_connections(&mut self) {
+        self.sync_mcp_connections();
         if let Err(e) = config::save_connections(&self.connections) {
             self.toast(true, e);
         }
@@ -2218,6 +2419,51 @@ impl RustDbApp {
                 Some(Pick::Open(action)) => {
                     self.quick_open = None;
                     self.sidebar_action(action);
+                }
+                None => {}
+            }
+        }
+        let has_active_table = self.active_table().is_some();
+        if let Some(state) = &mut self.command_palette {
+            match command_palette::show(ctx, state, has_active_table) {
+                Some(PaletteResult::Close) => self.command_palette = None,
+                Some(PaletteResult::Run(action)) => {
+                    self.command_palette = None;
+                    self.execute_command(ctx, action);
+                }
+                None => {}
+            }
+        }
+        if let Some(state) = &mut self.theme_picker {
+            match theme_picker::show(ctx, state, &self.theme_browser.installed) {
+                Some(ThemePickerAction::Preview(idx)) => {
+                    if let Some(item) = self.theme_browser.installed.get(idx) {
+                        let (kind, palette, syntect_theme) =
+                            (item.kind, item.palette, item.syntect_theme.clone());
+                        self.apply_live_preview_parts(ctx, kind, palette, syntect_theme);
+                    }
+                }
+                Some(ThemePickerAction::Confirm(idx)) => {
+                    let chosen = self
+                        .theme_browser
+                        .installed
+                        .get(idx)
+                        .map(|i| (i.id.clone(), i.kind));
+                    self.theme_picker = None;
+                    if let Some((id, kind)) = chosen {
+                        self.apply_theme_now(ctx, id, kind);
+                    }
+                }
+                Some(ThemePickerAction::Cancel) => {
+                    self.theme_picker = None;
+                    self.theme_browser.live_preview_dirty = false;
+                    self.apply_theme(ctx);
+                }
+                Some(ThemePickerAction::OpenMarketplace) => {
+                    self.theme_picker = None;
+                    self.theme_browser.live_preview_dirty = false;
+                    self.apply_theme(ctx);
+                    self.theme_browser.open = true;
                 }
                 None => {}
             }
