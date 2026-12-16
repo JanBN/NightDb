@@ -7,6 +7,7 @@ use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, Tab
 use nightdb_drivers::create_driver;
 
 use crate::state::*;
+use crate::tabs::TabGroupSide;
 use crate::{Confirm, Review, NightDbApp};
 
 const LOG_LIMIT: usize = 500;
@@ -213,12 +214,22 @@ impl NightDbApp {
 
     fn push_tab_or_replace_preview(&mut self, mut tab: WorkspaceTab, preview: bool) {
         tab.set_preview(preview);
+        let new_id = tab.id();
+        let focused = self.tab_manager.focused_group;
         if preview
-            && let Some(idx) = self.tabs.iter().position(|t| t.preview() && !t.pinned())
+            && let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.preview() && !t.pinned() && self.tab_manager.group_of(t.id()) == focused)
         {
+            let old_id = self.tabs[idx].id();
+            self.tab_manager.right_tabs.remove(&old_id);
             self.tabs[idx] = tab;
         } else {
             self.tabs.push(tab);
+        }
+        if self.tab_manager.split_open && focused == TabGroupSide::Right {
+            self.tab_manager.right_tabs.insert(new_id);
         }
     }
 
@@ -229,6 +240,18 @@ impl NightDbApp {
     }
 
     pub fn duplicate_tab(&mut self, id: u64) {
+        self.duplicate_tab_in_side(id, None);
+    }
+
+    pub fn split_tab_right(&mut self, id: u64) {
+        self.duplicate_tab_to_side(id, TabGroupSide::Right);
+    }
+
+    pub fn duplicate_tab_to_side(&mut self, id: u64, target_side: TabGroupSide) {
+        self.duplicate_tab_in_side(id, Some(target_side));
+    }
+
+    fn duplicate_tab_in_side(&mut self, id: u64, target_side: Option<TabGroupSide>) {
         let Some(idx) = self.tabs.iter().position(|t| t.id() == id) else {
             return;
         };
@@ -318,8 +341,18 @@ impl NightDbApp {
         };
         let pinned_count = self.tabs.iter().filter(|t| t.pinned()).count();
         let insert_idx = (idx + 1).max(pinned_count);
+        let side = target_side.unwrap_or_else(|| self.tab_manager.group_of(id));
         self.tabs.insert(insert_idx, dup);
+        if side == TabGroupSide::Right {
+            if !self.tab_manager.split_open {
+                self.tab_manager.split_open = true;
+            }
+            self.tab_manager.right_tabs.insert(new_id);
+        }
+        self.tab_manager.focus_group(side, &mut self.active_tab);
         self.activate(new_id);
+        self.tab_manager
+            .reconcile_groups(&self.tabs, &mut self.active_tab);
     }
 
     /// Focus the tab of a table, opening it if needed. Returns its id.
@@ -422,6 +455,8 @@ impl NightDbApp {
     }
 
     pub fn activate(&mut self, id: u64) {
+        let side = self.tab_manager.group_of(id);
+        self.tab_manager.focus_group(side, &mut self.active_tab);
         self.active_tab = Some(id);
         self.tab_manager.scroll_to_active_tab = true;
         if let Some(key) = self
@@ -1299,9 +1334,8 @@ impl NightDbApp {
                             };
                             self.sessions.remove(&drop_key);
                             self.tabs.retain(|t| t.session_key() != Some(&drop_key));
-                            if !self.tabs.iter().any(|t| Some(t.id()) == self.active_tab) {
-                                self.active_tab = self.tabs.first().map(|t| t.id());
-                            }
+                            self.tab_manager
+                                .reconcile_groups(&self.tabs, &mut self.active_tab);
                         }
                         if refresh_server {
                             let server_key = SessionKey {

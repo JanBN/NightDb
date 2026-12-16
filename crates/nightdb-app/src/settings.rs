@@ -2,7 +2,7 @@
 use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode, apply_palettes};
 use crate::vscode_theme::{load_theme_by_id, themes_dir};
-use crate::widgets::Pointer as _;
+use crate::widgets::{self, Pointer as _};
 use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, RichText, Stroke, vec2};
 use nightdb_core::mcp::McpApprovalPolicy;
 use nightdb_core::model::{ConnectionConfig, DbKind};
@@ -366,7 +366,9 @@ pub fn render_settings_modal(
                         if (scale - 1.0).abs() > 0.001 && ui.small_button("Reset").clicked() {
                             scale = 1.0;
                         }
-                        if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                        if widgets::icon_button_bordered(ui, widgets::Icon::Plus, "Zoom in", 20.0)
+                            .clicked()
+                        {
                             scale = (scale + 0.05).min(1.50);
                         }
                         let pct = (scale * 200.0).round() / 2.0;
@@ -376,7 +378,9 @@ pub fn render_settings_modal(
                             format!("{pct:.1}%")
                         };
                         ui.label(RichText::new(label).monospace().color(p.text));
-                        if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                        if widgets::icon_button_bordered(ui, widgets::Icon::Minus, "Zoom out", 20.0)
+                            .clicked()
+                        {
                             scale = (scale - 0.05).max(0.80);
                         }
                         let slider = egui::Slider::new(&mut scale, 0.80..=1.50)
@@ -555,19 +559,39 @@ pub fn render_connection_organizer_modal(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("×").on_hover_text("Remove level").clicked() {
+                                    if widgets::icon_button(
+                                        ui,
+                                        widgets::Icon::Close,
+                                        "Remove level",
+                                    )
+                                    .clicked()
+                                    {
                                         remove_idx = Some(idx);
                                     }
                                     if ui
-                                        .add_enabled(idx + 1 < len, egui::Button::new("↓").small())
-                                        .on_hover_text("Move level down")
+                                        .add_enabled_ui(idx + 1 < len, |ui| {
+                                            widgets::icon_button_bordered(
+                                                ui,
+                                                widgets::Icon::ArrowDown,
+                                                "Move level down",
+                                                20.0,
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         swap_pair = Some((idx, idx + 1));
                                     }
                                     if ui
-                                        .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                        .on_hover_text("Move level up")
+                                        .add_enabled_ui(idx > 0, |ui| {
+                                            widgets::icon_button_bordered(
+                                                ui,
+                                                widgets::Icon::ArrowUp,
+                                                "Move level up",
+                                                20.0,
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         swap_pair = Some((idx - 1, idx));

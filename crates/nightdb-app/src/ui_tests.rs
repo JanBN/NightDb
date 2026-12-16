@@ -974,3 +974,56 @@ fn duplicate_tab_copies_query_and_inserts_next_to_original() {
         _ => panic!("expected duplicated tab to be Query"),
     }
 }
+
+#[test]
+fn split_pane_renders_two_tables_side_by_side_and_merges() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+
+    let (t1_id, t2_id) = {
+        let a = app(&mut h);
+        let key = a.current_key().expect("active demo key");
+        let tables = a.sessions.get(&key).unwrap().schema.tables.clone();
+        assert!(tables.len() >= 2, "demo db needs at least 2 tables");
+        let id1 = a.open_table(&key, tables[0].clone()).unwrap();
+        a.promote_tab(id1);
+        let id2 = a.open_table(&key, tables[1].clone()).unwrap();
+        a.promote_tab(id2);
+        (id1, id2)
+    };
+    h.step();
+
+    // Move second table to Right split and render several frames side-by-side.
+    {
+        let a = app(&mut h);
+        a.tab_manager.move_tab_to_group(
+            &mut a.tabs,
+            &mut a.active_tab,
+            t2_id,
+            crate::tabs::TabGroupSide::Right,
+            None,
+        );
+        assert!(a.tab_manager.split_open);
+        assert_eq!(a.tab_manager.focused_group, crate::tabs::TabGroupSide::Right);
+        assert_eq!(a.active_tab, Some(t2_id));
+        assert_eq!(a.tab_manager.secondary_active_tab, Some(t1_id));
+    }
+    h.step();
+    h.step();
+
+    // Split Right (duplicate) into a 3rd tab and merge back to single pane.
+    {
+        let a = app(&mut h);
+        a.split_tab_right(t1_id);
+        assert!(a.tab_manager.split_open);
+        a.tab_manager.merge_split(&a.tabs, &mut a.active_tab);
+        assert!(!a.tab_manager.split_open);
+        assert_eq!(a.tab_manager.focused_group, crate::tabs::TabGroupSide::Left);
+    }
+    h.step();
+}

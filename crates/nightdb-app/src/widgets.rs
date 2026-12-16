@@ -31,6 +31,10 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
+    ChevronsLeft,
+    ChevronsRight,
+    Minus,
     Terminal,
     Link,
     Play,
@@ -220,7 +224,19 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronLeft => line(&[(2.0, -4.0), (-2.0, 0.0), (2.0, 4.0)]),
         Icon::ChevronRight => line(&[(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]),
-        Icon::ChevronDown => line(&[(-4.0, -1.8), (0.0, 2.2), (4.0, -1.8)]),
+        Icon::ChevronDown => line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
+        Icon::ChevronUp => line(&[(-4.0, 2.0), (0.0, -2.0), (4.0, 2.0)]),
+        Icon::ChevronsLeft => {
+            line(&[(0.0, -3.5), (-3.5, 0.0), (0.0, 3.5)]);
+            line(&[(3.5, -3.5), (0.0, 0.0), (3.5, 3.5)]);
+        }
+        Icon::ChevronsRight => {
+            line(&[(-3.5, -3.5), (0.0, 0.0), (-3.5, 3.5)]);
+            line(&[(0.0, -3.5), (3.5, 0.0), (0.0, 3.5)]);
+        }
+        Icon::Minus => {
+            line(&[(-4.5, 0.0), (4.5, 0.0)]);
+        }
         Icon::Terminal => {
             painter.add(Shape::closed_line(
                 vec![at(-5.2, -3.8), at(5.2, -3.8), at(5.2, 3.8), at(-5.2, 3.8)],
@@ -402,6 +418,70 @@ pub fn icon_button_tinted(
     };
     paint_icon(ui.painter(), rect, icon, color);
     if !tooltip.is_empty() {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+        response.clone().on_hover_text(tooltip);
+    }
+    if enabled {
+        response.pointer()
+    } else {
+        response
+    }
+}
+
+/// Frameless square icon button of custom `size`.
+pub fn icon_button_sized(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let p = Palette::of(ui);
+    let enabled = ui.is_enabled();
+    if enabled && response.hovered() {
+        ui.painter().rect_filled(rect, Radius::MD, p.hover);
+        ui.painter()
+            .rect_stroke(rect, Radius::MD, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    }
+    let color = if !enabled {
+        p.text_dim.gamma_multiply(0.45)
+    } else {
+        p.text_dim
+    };
+    paint_icon(ui.painter(), rect, icon, color);
+    if !tooltip.is_empty() {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
+        response.clone().on_hover_text(tooltip);
+    }
+    if enabled {
+        response.pointer()
+    } else {
+        response
+    }
+}
+
+/// Compact bordered square icon button with a crisply centered vector icon.
+pub fn icon_button_bordered(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let p = Palette::of(ui);
+    let enabled = ui.is_enabled();
+    let (fill, stroke) = if !enabled {
+        (
+            p.control.gamma_multiply(0.55),
+            Stroke::new(1.0, p.border.gamma_multiply(0.6)),
+        )
+    } else if response.hovered() {
+        (p.hover, Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
+    } else {
+        (p.control, Stroke::new(1.0, p.border))
+    };
+    ui.painter()
+        .rect(rect, Radius::SM, fill, stroke, StrokeKind::Inside);
+    let color = if !enabled {
+        p.text_dim.gamma_multiply(0.45)
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.text_dim
+    };
+    paint_icon(ui.painter(), rect, icon, color);
+    if !tooltip.is_empty() {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
         response.clone().on_hover_text(tooltip);
     }
     if enabled {
@@ -729,6 +809,27 @@ pub fn paint_list_icon(painter: &Painter, c: Pos2, color: Color32) {
             stroke,
         );
     }
+}
+
+/// VS Code-style split-editor icon: rounded frame with a vertical divider.
+pub fn paint_split_icon(painter: &Painter, c: Pos2, color: Color32, split_active: bool) {
+    let stroke = Stroke::new(1.25, color);
+    let r = Rect::from_center_size(c, vec2(12.0, 10.0));
+    if split_active {
+        let right_half = Rect::from_min_max(pos2(c.x, r.top()), r.max);
+        painter.rect_filled(
+            right_half,
+            egui::CornerRadius::same(1),
+            color.gamma_multiply(0.28),
+        );
+    }
+    painter.rect_stroke(
+        r,
+        egui::CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment([pos2(c.x, r.top() + 1.0), pos2(c.x, r.bottom() - 1.0)], stroke);
 }
 
 /// Operator menu of a column filter. Returns the new filter expression when one was chosen.

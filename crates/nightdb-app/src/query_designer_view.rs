@@ -196,7 +196,7 @@ fn toolbar(
             .on_hover_text("Show column data types in diagram");
 
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+            if widgets::icon_button_bordered(ui, widgets::Icon::Plus, "Zoom in", 20.0).clicked() {
                 tab.zoom = (tab.zoom + 0.1).min(1.8);
             }
             if ui
@@ -207,7 +207,7 @@ fn toolbar(
                 tab.zoom = 1.0;
                 tab.canvas_pan = Vec2::ZERO;
             }
-            if ui.small_button("-").on_hover_text("Zoom out").clicked() {
+            if widgets::icon_button_bordered(ui, widgets::Icon::Minus, "Zoom out", 20.0).clicked() {
                 tab.zoom = (tab.zoom - 0.1).max(0.5);
             }
         });
@@ -1037,19 +1037,35 @@ fn columns_grid(ui: &mut Ui, tab: &mut QueryDesignerTab) {
 
                                 // Row actions: delete, move up, move down
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("🗑").on_hover_text("Remove row").clicked() {
+                                    if widgets::icon_button(ui, widgets::Icon::Trash, "Remove row")
+                                        .clicked()
+                                    {
                                         remove_idx = Some(i);
                                     }
                                     if ui
-                                        .add_enabled(i > 0, egui::Button::new("↑").small())
-                                        .on_hover_text("Move up")
+                                        .add_enabled_ui(i > 0, |ui| {
+                                            widgets::icon_button_bordered(
+                                                ui,
+                                                widgets::Icon::ArrowUp,
+                                                "Move up",
+                                                20.0,
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         swap_indices = Some((i, i - 1));
                                     }
                                     if ui
-                                        .add_enabled(i + 1 < col_len, egui::Button::new("↓").small())
-                                        .on_hover_text("Move down")
+                                        .add_enabled_ui(i + 1 < col_len, |ui| {
+                                            widgets::icon_button_bordered(
+                                                ui,
+                                                widgets::Icon::ArrowDown,
+                                                "Move down",
+                                                20.0,
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         swap_indices = Some((i, i + 1));
@@ -1412,7 +1428,8 @@ fn reference_editor_window(ui: &mut Ui, tab: &mut QueryDesignerTab) {
                                 ui.selectable_value(&mut pair.target, c.clone(), c);
                             }
                         });
-                    if ui.small_button("🗑").clicked() {
+                    if widgets::icon_button(ui, widgets::Icon::Trash, "Remove column pair").clicked()
+                    {
                         remove_pair = Some(pi);
                     }
                 });

@@ -2069,10 +2069,24 @@ fn render_inspect_modal(
                                     .color(if count == 0 { p.deleted } else { p.text_dim }),
                             );
                             if count > 0 {
-                                if ui.small_button("▲").pointer().clicked() {
+                                if widgets::icon_button_bordered(
+                                    ui,
+                                    Icon::ChevronUp,
+                                    "Previous match",
+                                    20.0,
+                                )
+                                .clicked()
+                                {
                                     modal.search_match_idx = (modal.search_match_idx + count - 1) % count;
                                 }
-                                if ui.small_button("▼").pointer().clicked() {
+                                if widgets::icon_button_bordered(
+                                    ui,
+                                    Icon::ChevronDown,
+                                    "Next match",
+                                    20.0,
+                                )
+                                .clicked()
+                                {
                                     modal.search_match_idx = (modal.search_match_idx + 1) % count;
                                 }
                             }

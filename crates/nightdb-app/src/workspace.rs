@@ -17,6 +17,7 @@ use crate::state::{
     DesignerSubTab, ErDiagramTab, QueryDesignerTab, QueryTab, SessionKey, TableTab, TableView,
     WorkspaceTab,
 };
+use crate::tabs::TabGroupSide;
 use crate::theme::TabColor;
 
 const WORKSPACE_FILE: &str = "workspace.json";
@@ -43,6 +44,20 @@ pub struct WorkspaceSnapshot {
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
     pub window_maximized: bool,
+    #[serde(default)]
+    pub split_open: bool,
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
+    #[serde(default)]
+    pub focused_right: bool,
+    #[serde(default)]
+    pub right_tab_indices: Vec<usize>,
+    #[serde(default)]
+    pub secondary_active_tab: Option<usize>,
+}
+
+fn default_split_ratio() -> f32 {
+    0.5
 }
 
 impl Default for WorkspaceSnapshot {
@@ -67,6 +82,11 @@ impl Default for WorkspaceSnapshot {
             window_size: None,
             window_pos: None,
             window_maximized: false,
+            split_open: false,
+            split_ratio: 0.5,
+            focused_right: false,
+            right_tab_indices: Vec::new(),
+            secondary_active_tab: None,
         }
     }
 }
@@ -240,6 +260,17 @@ impl NightDbApp {
         let active_tab = self
             .active_tab
             .and_then(|id| self.tabs.iter().position(|t| t.id() == id));
+        let secondary_active_tab = self
+            .tab_manager
+            .secondary_active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id() == id));
+        let right_tab_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.tab_manager.right_tabs.contains(&t.id()))
+            .map(|(i, _)| i)
+            .collect();
 
         WorkspaceSnapshot {
             version: 1,
@@ -261,6 +292,11 @@ impl NightDbApp {
             window_size,
             window_pos,
             window_maximized,
+            split_open: self.tab_manager.split_open,
+            split_ratio: self.tab_manager.split_ratio,
+            focused_right: self.tab_manager.focused_group == TabGroupSide::Right,
+            right_tab_indices,
+            secondary_active_tab,
         }
     }
 
@@ -496,6 +532,23 @@ impl NightDbApp {
             .active_tab
             .and_then(|idx| restored_ids.get(idx).copied().flatten())
             .or_else(|| self.tabs.last().map(|t| t.id()));
+        self.tab_manager.split_open = snapshot.split_open;
+        self.tab_manager.split_ratio = snapshot.split_ratio.clamp(0.2, 0.8);
+        self.tab_manager.focused_group = if snapshot.focused_right {
+            TabGroupSide::Right
+        } else {
+            TabGroupSide::Left
+        };
+        self.tab_manager.right_tabs = snapshot
+            .right_tab_indices
+            .iter()
+            .filter_map(|&idx| restored_ids.get(idx).copied().flatten())
+            .collect();
+        self.tab_manager.secondary_active_tab = snapshot
+            .secondary_active_tab
+            .and_then(|idx| restored_ids.get(idx).copied().flatten());
+        self.tab_manager
+            .reconcile_groups(&self.tabs, &mut self.active_tab);
         if self.active_tab.is_some() {
             self.tab_manager.scroll_to_active_tab = true;
         }
@@ -600,6 +653,7 @@ mod tests {
             window_size: Some([1280.0, 800.0]),
             window_pos: Some([100.0, 50.0]),
             window_maximized: false,
+            ..Default::default()
         };
 
         let json = serde_json::to_string_pretty(&snap).expect("serialize");

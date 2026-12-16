@@ -774,11 +774,12 @@ impl NightDbApp {
                     .color(p.text_dim),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Close Themes sidebar")
-                    .pointer()
-                    .clicked()
+                if crate::widgets::icon_button(
+                    ui,
+                    crate::widgets::Icon::Close,
+                    "Close Themes sidebar",
+                )
+                .clicked()
                 {
                     self.close_themes_browser(&ctx);
                 }

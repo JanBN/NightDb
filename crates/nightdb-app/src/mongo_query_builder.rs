@@ -396,9 +396,8 @@ fn show_field_spec_autocomplete(
     let mut toggle_clicked = false;
     let mut toggle_rect = resp.rect;
     if !fields.is_empty() {
-        let btn_resp = ui
-            .add_sized(vec2(20.0, 22.0), egui::Button::new("▾"))
-            .on_hover_text("Show fields");
+        let btn_resp =
+            crate::widgets::icon_button_bordered(ui, crate::widgets::Icon::ChevronDown, "Show fields", 20.0);
         toggle_rect = btn_resp.rect;
         if btn_resp.clicked() {
             toggle_clicked = true;
@@ -616,7 +615,8 @@ fn show_inline_autocomplete(
     let mut toggle_clicked = false;
     let mut toggle_rect = resp.rect;
     if has_cands {
-        let btn_resp = ui.add_sized(vec2(18.0, 22.0), egui::Button::new("▾"));
+        let btn_resp =
+            crate::widgets::icon_button_bordered(ui, crate::widgets::Icon::ChevronDown, "Show fields", 20.0);
         toggle_rect = btn_resp.rect;
         if btn_resp.clicked() {
             toggle_clicked = true;
@@ -1279,7 +1279,7 @@ mod tests {
         }
 
         // Click the Field dropdown toggle button "▾" (first one is rule 0 field)
-        let toggle = h.get_all_by_label("▾").next().expect("field toggle");
+        let toggle = h.get_all_by_label("Show fields").next().expect("field toggle");
         toggle.click();
         for _ in 0..3 {
             h.step();
@@ -1385,7 +1385,7 @@ mod tests {
         }
 
         // Click the Projection "▾" button (3rd "▾": rule field, rule value? no, value has 0 or 1, proj, sort)
-        let toggles: Vec<_> = h.get_all_by_label("▾").collect();
+        let toggles: Vec<_> = h.get_all_by_label("Show fields").collect();
         // rule 0 has field "▾" (index 0), projection has "▾" (index 1), sort has "▾" (index 2)
         toggles[1].click();
         for _ in 0..3 {
@@ -1481,7 +1481,7 @@ mod tests {
             h.step();
         }
 
-        let toggles: Vec<_> = h.get_all_by_label("▾").collect();
+        let toggles: Vec<_> = h.get_all_by_label("Show fields").collect();
         toggles[1].click();
         for _ in 0..3 {
             h.step();

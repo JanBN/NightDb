@@ -203,25 +203,37 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoDocDialog) -> Option<MongoDocAct
 
                             // Search controls (right-to-left order: Clear, Next, Prev, Counter, Input)
                             if !dlg.search.is_empty() {
-                                if ui
-                                    .small_button("×")
-                                    .on_hover_text("Clear search (Esc)")
+                                if widgets::icon_button(ui, widgets::Icon::Close, "Clear search (Esc)")
                                     .clicked()
                                 {
                                     dlg.search.clear();
                                     dlg.search_match_idx = 0;
                                 }
                                 if ui
-                                    .add_enabled(match_count > 0, egui::Button::new("▼").small())
-                                    .on_hover_text("Next match (Enter)")
+                                    .add_enabled_ui(match_count > 0, |ui| {
+                                        widgets::icon_button_bordered(
+                                            ui,
+                                            widgets::Icon::ChevronDown,
+                                            "Next match (Enter)",
+                                            20.0,
+                                        )
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     dlg.search_match_idx = (dlg.search_match_idx + 1) % match_count;
                                     dlg.scroll_to_match = true;
                                 }
                                 if ui
-                                    .add_enabled(match_count > 0, egui::Button::new("▲").small())
-                                    .on_hover_text("Previous match (Shift+Enter)")
+                                    .add_enabled_ui(match_count > 0, |ui| {
+                                        widgets::icon_button_bordered(
+                                            ui,
+                                            widgets::Icon::ChevronUp,
+                                            "Previous match (Shift+Enter)",
+                                            20.0,
+                                        )
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     dlg.search_match_idx = if dlg.search_match_idx == 0 {

@@ -2738,13 +2738,27 @@ impl Grid<'_> {
                                         .color(p.text_dim),
                                 );
                             }
-                            if ui.small_button("▲").on_hover_text("Previous (Shift+F3)").clicked() {
+                            if widgets::icon_button_bordered(
+                                ui,
+                                Icon::ChevronUp,
+                                "Previous (Shift+F3)",
+                                20.0,
+                            )
+                            .clicked()
+                            {
                                 step_dir = Some(-1);
                             }
-                            if ui.small_button("▼").on_hover_text("Next (F3)").clicked() {
+                            if widgets::icon_button_bordered(
+                                ui,
+                                Icon::ChevronDown,
+                                "Next (F3)",
+                                20.0,
+                            )
+                            .clicked()
+                            {
                                 step_dir = Some(1);
                             }
-                            if ui.small_button("✕").on_hover_text("Close (Esc)").clicked() {
+                            if widgets::icon_button(ui, Icon::Close, "Close (Esc)").clicked() {
                                 close = true;
                             }
                         });

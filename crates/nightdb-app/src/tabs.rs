@@ -9,7 +9,9 @@ use crate::fonts::semibold;
 use crate::settings::ConnectionGroupMeta;
 use crate::state::{SessionKey, WorkspaceTab};
 use crate::theme::{Palette, Radius, Space, TabColor, TextSize, effective_connection_color};
-use crate::widgets::{Icon, Pointer as _, paint_icon, paint_list_icon, paint_pin_icon, tab_strip};
+use crate::widgets::{
+    Icon, Pointer as _, paint_icon, paint_list_icon, paint_pin_icon, paint_split_icon, tab_strip,
+};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Order, Rect, Sense, Stroke,
     pos2, vec2,
@@ -17,6 +19,20 @@ use egui::{
 
 const MAX_CLOSED_TABS: usize = 20;
 const TEXT_NUDGE_Y: f32 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TabGroupSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderedTabInfo {
+    pub id: u64,
+    pub idx: usize,
+    pub pinned: bool,
+    pub rect: Rect,
+}
 
 enum TabAction {
     Select(u64),
@@ -31,6 +47,10 @@ enum TabAction {
     ReopenClosed,
     MoveBy(u64, isize),
     Duplicate(u64),
+    SplitRight(u64),
+    MoveToSide(u64, TabGroupSide),
+    DuplicateToSide(u64, TabGroupSide),
+    MergeSplit,
     CopyTitle(String),
     CopySelectSql(String),
     NewQuery,
@@ -46,13 +66,37 @@ pub struct TabBarContext<'a> {
     pub selected_db: Option<&'a SessionKey>,
     pub show_only_tabs_from_selected_db: bool,
     pub show_server_name_in_tab_group: bool,
+    pub pane_side: TabGroupSide,
+    pub is_split: bool,
+    pub is_focused: bool,
 }
 
-#[derive(Default)]
 pub struct TabBarOutput {
     pub new_query: bool,
     pub duplicate_tab: Option<u64>,
     pub select_db: Option<SessionKey>,
+    pub split_tab_right: Option<u64>,
+    pub duplicate_to_side: Option<(u64, TabGroupSide)>,
+    pub move_to_side: Option<(u64, TabGroupSide)>,
+    pub merge_split: bool,
+    pub tab_bar_rect: Rect,
+    pub rendered_tabs: Vec<RenderedTabInfo>,
+}
+
+impl Default for TabBarOutput {
+    fn default() -> Self {
+        Self {
+            new_query: false,
+            duplicate_tab: None,
+            select_db: None,
+            split_tab_right: None,
+            duplicate_to_side: None,
+            move_to_side: None,
+            merge_split: false,
+            tab_bar_rect: Rect::NOTHING,
+            rendered_tabs: Vec::new(),
+        }
+    }
 }
 
 /// Returns indices of tabs visible under the current filter mode.
@@ -157,6 +201,16 @@ pub struct TabManager {
     pub confirm_close: Option<u64>,
     /// Database groups currently collapsed in Chrome-style grouped tab mode.
     pub collapsed_groups: HashSet<SessionKey>,
+    /// Whether the main workspace is split into Left and Right tab groups.
+    pub split_open: bool,
+    /// Fraction of workspace width given to the Left group (`0.2..=0.8`).
+    pub split_ratio: f32,
+    /// Which tab group currently has focus (its active tab is `NightDbApp::active_tab`).
+    pub focused_group: TabGroupSide,
+    /// IDs of tabs assigned to the Right group when `split_open` is true.
+    pub right_tabs: HashSet<u64>,
+    /// Active tab ID of the unfocused group when `split_open` is true.
+    pub secondary_active_tab: Option<u64>,
 }
 
 impl Default for TabManager {
@@ -167,11 +221,192 @@ impl Default for TabManager {
             scroll_to_active_tab: false,
             confirm_close: None,
             collapsed_groups: HashSet::new(),
+            split_open: false,
+            split_ratio: 0.5,
+            focused_group: TabGroupSide::Left,
+            right_tabs: HashSet::new(),
+            secondary_active_tab: None,
         }
     }
 }
 
 impl TabManager {
+    pub fn group_of(&self, id: u64) -> TabGroupSide {
+        if self.split_open && self.right_tabs.contains(&id) {
+            TabGroupSide::Right
+        } else {
+            TabGroupSide::Left
+        }
+    }
+
+    pub fn active_for(&self, side: TabGroupSide, active_tab: Option<u64>) -> Option<u64> {
+        if !self.split_open || side == self.focused_group {
+            active_tab
+        } else {
+            self.secondary_active_tab
+        }
+    }
+
+    pub fn set_active_for(
+        &mut self,
+        side: TabGroupSide,
+        active_tab: &mut Option<u64>,
+        id: Option<u64>,
+    ) {
+        if !self.split_open || side == self.focused_group {
+            *active_tab = id;
+        } else {
+            self.secondary_active_tab = id;
+        }
+    }
+
+    pub fn focus_group(&mut self, side: TabGroupSide, active_tab: &mut Option<u64>) {
+        if self.split_open && self.focused_group != side {
+            std::mem::swap(active_tab, &mut self.secondary_active_tab);
+            self.focused_group = side;
+        }
+    }
+
+    /// Keeps `right_tabs`, `split_open`, `focused_group`, `active_tab`, and `secondary_active_tab`
+    /// consistent after any tab addition, removal, or move.
+    pub fn reconcile_groups(&mut self, tabs: &[WorkspaceTab], active_tab: &mut Option<u64>) {
+        let valid_ids: HashSet<u64> = tabs.iter().map(|t| t.id()).collect();
+        self.right_tabs.retain(|id| valid_ids.contains(id));
+
+        if !self.split_open {
+            self.right_tabs.clear();
+            self.focused_group = TabGroupSide::Left;
+            self.secondary_active_tab = None;
+            if active_tab.is_none_or(|id| !valid_ids.contains(&id)) {
+                *active_tab = tabs.first().map(|t| t.id());
+            }
+            return;
+        }
+
+        let left_count = tabs
+            .iter()
+            .filter(|t| !self.right_tabs.contains(&t.id()))
+            .count();
+        let right_count = tabs
+            .iter()
+            .filter(|t| self.right_tabs.contains(&t.id()))
+            .count();
+
+        if left_count == 0 || right_count == 0 {
+            if left_count == 0 && right_count > 0 && self.focused_group == TabGroupSide::Left {
+                std::mem::swap(active_tab, &mut self.secondary_active_tab);
+            } else if right_count == 0 && self.focused_group == TabGroupSide::Right {
+                std::mem::swap(active_tab, &mut self.secondary_active_tab);
+            }
+            self.right_tabs.clear();
+            self.split_open = false;
+            self.focused_group = TabGroupSide::Left;
+            self.secondary_active_tab = None;
+            if active_tab.is_none_or(|id| !valid_ids.contains(&id)) {
+                *active_tab = tabs.first().map(|t| t.id());
+            }
+            return;
+        }
+
+        let focused = self.focused_group;
+        let other = match focused {
+            TabGroupSide::Left => TabGroupSide::Right,
+            TabGroupSide::Right => TabGroupSide::Left,
+        };
+        if active_tab.is_none_or(|id| !valid_ids.contains(&id) || self.group_of(id) != focused) {
+            *active_tab = tabs
+                .iter()
+                .find(|t| self.group_of(t.id()) == focused)
+                .map(|t| t.id());
+        }
+        if self
+            .secondary_active_tab
+            .is_none_or(|id| !valid_ids.contains(&id) || self.group_of(id) != other)
+        {
+            self.secondary_active_tab = tabs
+                .iter()
+                .find(|t| self.group_of(t.id()) == other)
+                .map(|t| t.id());
+        }
+    }
+
+    pub fn move_tab_to_group(
+        &mut self,
+        tabs: &mut Vec<WorkspaceTab>,
+        active_tab: &mut Option<u64>,
+        id: u64,
+        target: TabGroupSide,
+        insert_at: Option<usize>,
+    ) {
+        if Self::tab_index(tabs, id).is_none() {
+            return;
+        }
+        if target == TabGroupSide::Right && !self.split_open {
+            if tabs.len() <= 1 {
+                return;
+            }
+            self.split_open = true;
+            self.right_tabs.insert(id);
+            if let Some(t) = tabs.iter_mut().find(|t| t.id() == id) {
+                t.set_preview(false);
+            }
+            if *active_tab == Some(id) {
+                *active_tab = tabs
+                    .iter()
+                    .find(|t| t.id() != id && !self.right_tabs.contains(&t.id()))
+                    .map(|t| t.id());
+            }
+            self.secondary_active_tab = Some(id);
+            self.focus_group(TabGroupSide::Right, active_tab);
+            if let Some(ins) = insert_at {
+                Self::move_tab(tabs, id, ins);
+            }
+            self.reconcile_groups(tabs, active_tab);
+            self.scroll_to_active_tab = true;
+            return;
+        }
+
+        if self.split_open {
+            let src = self.group_of(id);
+            if src != target {
+                if target == TabGroupSide::Right {
+                    self.right_tabs.insert(id);
+                } else {
+                    self.right_tabs.remove(&id);
+                }
+                if let Some(t) = tabs.iter_mut().find(|t| t.id() == id) {
+                    t.set_preview(false);
+                }
+                if self.active_for(src, *active_tab) == Some(id) {
+                    let fallback = tabs
+                        .iter()
+                        .find(|t| self.group_of(t.id()) == src)
+                        .map(|t| t.id());
+                    self.set_active_for(src, active_tab, fallback);
+                }
+                self.set_active_for(target, active_tab, Some(id));
+                self.focus_group(target, active_tab);
+            }
+            if let Some(ins) = insert_at {
+                Self::move_tab(tabs, id, ins);
+            }
+            self.reconcile_groups(tabs, active_tab);
+            self.scroll_to_active_tab = true;
+        }
+    }
+
+    pub fn merge_split(&mut self, tabs: &[WorkspaceTab], active_tab: &mut Option<u64>) {
+        if !self.split_open {
+            return;
+        }
+        self.right_tabs.clear();
+        self.split_open = false;
+        self.focused_group = TabGroupSide::Left;
+        self.secondary_active_tab = None;
+        self.reconcile_groups(tabs, active_tab);
+        self.scroll_to_active_tab = true;
+    }
+
     pub fn tab_index(tabs: &[WorkspaceTab], id: u64) -> Option<usize> {
         tabs.iter().position(|t| t.id() == id)
     }
@@ -207,8 +442,12 @@ impl TabManager {
                 tabs.len()
             };
             tabs.insert(boundary, tab);
+            if self.split_open && self.focused_group == TabGroupSide::Right {
+                self.right_tabs.insert(id);
+            }
             *active_tab = Some(id);
             self.scroll_to_active_tab = true;
+            self.reconcile_groups(tabs, active_tab);
         }
     }
 
@@ -228,13 +467,25 @@ impl TabManager {
             self.confirm_close = Some(id);
             return;
         }
-        let was_selected = *active_tab == Some(id);
+        let side = self.group_of(id);
+        let was_selected = self.active_for(side, *active_tab) == Some(id);
         let removed = tabs.remove(idx);
+        self.right_tabs.remove(&id);
         self.push_closed_tab(removed);
         if was_selected {
-            let next_idx = idx.min(tabs.len().saturating_sub(1));
-            *active_tab = tabs.get(next_idx).map(|t| t.id());
+            let next = tabs[idx..]
+                .iter()
+                .find(|t| self.group_of(t.id()) == side)
+                .or_else(|| {
+                    tabs[..idx]
+                        .iter()
+                        .rev()
+                        .find(|t| self.group_of(t.id()) == side)
+                })
+                .map(|t| t.id());
+            self.set_active_for(side, active_tab, next);
         }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn set_tab_color(tabs: &mut [WorkspaceTab], id: u64, color: TabColor) {
@@ -260,10 +511,15 @@ impl TabManager {
         active_tab: &mut Option<u64>,
         keep_id: u64,
     ) {
+        let side = self.group_of(keep_id);
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for t in tabs.drain(..) {
-            if t.pinned() || t.id() == keep_id || t.pending_edits_count() > 0 {
+            if self.group_of(t.id()) != side
+                || t.pinned()
+                || t.id() == keep_id
+                || t.pending_edits_count() > 0
+            {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -271,13 +527,15 @@ impl TabManager {
         }
         *tabs = kept;
         for c in closed {
+            self.right_tabs.remove(&c.id());
             self.push_closed_tab(c);
         }
-        if let Some(sel) = *active_tab
+        if let Some(sel) = self.active_for(side, *active_tab)
             && !tabs.iter().any(|t| t.id() == sel)
         {
-            *active_tab = Some(keep_id);
+            self.set_active_for(side, active_tab, Some(keep_id));
         }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn close_tabs_to_left(
@@ -289,10 +547,15 @@ impl TabManager {
         let Some(idx) = Self::tab_index(tabs, target_id) else {
             return;
         };
+        let side = self.group_of(target_id);
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for (i, t) in tabs.drain(..).enumerate() {
-            if i >= idx || t.pinned() || t.pending_edits_count() > 0 {
+            if self.group_of(t.id()) != side
+                || i >= idx
+                || t.pinned()
+                || t.pending_edits_count() > 0
+            {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -300,13 +563,15 @@ impl TabManager {
         }
         *tabs = kept;
         for c in closed {
+            self.right_tabs.remove(&c.id());
             self.push_closed_tab(c);
         }
-        if let Some(sel) = *active_tab
+        if let Some(sel) = self.active_for(side, *active_tab)
             && !tabs.iter().any(|t| t.id() == sel)
         {
-            *active_tab = Some(target_id);
+            self.set_active_for(side, active_tab, Some(target_id));
         }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn close_tabs_to_right(
@@ -318,10 +583,15 @@ impl TabManager {
         let Some(idx) = Self::tab_index(tabs, target_id) else {
             return;
         };
+        let side = self.group_of(target_id);
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for (i, t) in tabs.drain(..).enumerate() {
-            if i <= idx || t.pinned() || t.pending_edits_count() > 0 {
+            if self.group_of(t.id()) != side
+                || i <= idx
+                || t.pinned()
+                || t.pending_edits_count() > 0
+            {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -329,13 +599,38 @@ impl TabManager {
         }
         *tabs = kept;
         for c in closed {
+            self.right_tabs.remove(&c.id());
             self.push_closed_tab(c);
         }
-        if let Some(sel) = *active_tab
+        if let Some(sel) = self.active_for(side, *active_tab)
             && !tabs.iter().any(|t| t.id() == sel)
         {
-            *active_tab = Some(target_id);
+            self.set_active_for(side, active_tab, Some(target_id));
         }
+        self.reconcile_groups(tabs, active_tab);
+    }
+
+    pub fn close_unpinned_tabs_in_side(
+        &mut self,
+        tabs: &mut Vec<WorkspaceTab>,
+        active_tab: &mut Option<u64>,
+        side: TabGroupSide,
+    ) {
+        let mut kept = Vec::with_capacity(tabs.len());
+        let mut closed = Vec::new();
+        for t in tabs.drain(..) {
+            if self.group_of(t.id()) != side || t.pinned() || t.pending_edits_count() > 0 {
+                kept.push(t);
+            } else {
+                closed.push(t);
+            }
+        }
+        *tabs = kept;
+        for c in closed {
+            self.right_tabs.remove(&c.id());
+            self.push_closed_tab(c);
+        }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn close_unpinned_tabs(
@@ -343,10 +638,25 @@ impl TabManager {
         tabs: &mut Vec<WorkspaceTab>,
         active_tab: &mut Option<u64>,
     ) {
+        let side = self.focused_group;
+        self.close_unpinned_tabs_in_side(tabs, active_tab, side);
+    }
+
+    pub fn close_group_tabs_in_side(
+        &mut self,
+        tabs: &mut Vec<WorkspaceTab>,
+        active_tab: &mut Option<u64>,
+        key: &SessionKey,
+        side: TabGroupSide,
+    ) {
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for t in tabs.drain(..) {
-            if t.pinned() || t.pending_edits_count() > 0 {
+            if self.group_of(t.id()) != side
+                || t.target().is_none_or(|tg| &tg.key != key)
+                || t.pinned()
+                || t.pending_edits_count() > 0
+            {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -354,13 +664,10 @@ impl TabManager {
         }
         *tabs = kept;
         for c in closed {
+            self.right_tabs.remove(&c.id());
             self.push_closed_tab(c);
         }
-        if let Some(sel) = *active_tab
-            && !tabs.iter().any(|t| t.id() == sel)
-        {
-            *active_tab = tabs.first().map(|t| t.id());
-        }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn close_group_tabs(
@@ -369,36 +676,25 @@ impl TabManager {
         active_tab: &mut Option<u64>,
         key: &SessionKey,
     ) {
-        let mut kept = Vec::with_capacity(tabs.len());
-        let mut closed = Vec::new();
-        for t in tabs.drain(..) {
-            if t.target().is_none_or(|tg| &tg.key != key) || t.pinned() || t.pending_edits_count() > 0 {
-                kept.push(t);
-            } else {
-                closed.push(t);
-            }
-        }
-        *tabs = kept;
-        for c in closed {
-            self.push_closed_tab(c);
-        }
-        if let Some(sel) = *active_tab
-            && !tabs.iter().any(|t| t.id() == sel)
-        {
-            *active_tab = tabs.first().map(|t| t.id());
-        }
+        let side = self.focused_group;
+        self.close_group_tabs_in_side(tabs, active_tab, key, side);
     }
 
-    pub fn close_other_group_tabs(
+    pub fn close_other_group_tabs_in_side(
         &mut self,
         tabs: &mut Vec<WorkspaceTab>,
         active_tab: &mut Option<u64>,
         keep_key: &SessionKey,
+        side: TabGroupSide,
     ) {
         let mut kept = Vec::with_capacity(tabs.len());
         let mut closed = Vec::new();
         for t in tabs.drain(..) {
-            if t.target().is_some_and(|tg| &tg.key == keep_key) || t.pinned() || t.pending_edits_count() > 0 {
+            if self.group_of(t.id()) != side
+                || t.target().is_some_and(|tg| &tg.key == keep_key)
+                || t.pinned()
+                || t.pending_edits_count() > 0
+            {
                 kept.push(t);
             } else {
                 closed.push(t);
@@ -406,17 +702,10 @@ impl TabManager {
         }
         *tabs = kept;
         for c in closed {
+            self.right_tabs.remove(&c.id());
             self.push_closed_tab(c);
         }
-        if let Some(sel) = *active_tab
-            && !tabs.iter().any(|t| t.id() == sel)
-        {
-            *active_tab = tabs
-                .iter()
-                .find(|t| t.target().is_some_and(|tg| &tg.key == keep_key))
-                .or_else(|| tabs.first())
-                .map(|t| t.id());
-        }
+        self.reconcile_groups(tabs, active_tab);
     }
 
     pub fn move_tab(tabs: &mut Vec<WorkspaceTab>, id: u64, insert_idx: usize) {
@@ -466,28 +755,61 @@ impl TabManager {
         tabs.insert(next, item);
     }
 
+    pub fn move_tab_by_in_side(
+        &self,
+        tabs: &mut Vec<WorkspaceTab>,
+        id: u64,
+        delta: isize,
+        side: TabGroupSide,
+    ) {
+        let Some(idx) = Self::tab_index(tabs, id) else {
+            return;
+        };
+        let pinned = tabs[idx].pinned();
+        let same_side_indices: Vec<usize> = tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.group_of(t.id()) == side && t.pinned() == pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = same_side_indices.iter().position(|&i| i == idx) else {
+            return;
+        };
+        let next_pos = (pos as isize + delta).clamp(0, (same_side_indices.len() - 1) as isize) as usize;
+        if next_pos == pos {
+            return;
+        }
+        let target_idx = same_side_indices[next_pos];
+        let item = tabs.remove(idx);
+        tabs.insert(target_idx, item);
+    }
+
     pub fn cycle_tab(
         &mut self,
         tabs: &[WorkspaceTab],
         active_tab: &mut Option<u64>,
         reverse: bool,
     ) {
-        if tabs.len() <= 1 {
+        let side = self.focused_group;
+        let side_ids: Vec<u64> = tabs
+            .iter()
+            .filter(|t| self.group_of(t.id()) == side)
+            .map(|t| t.id())
+            .collect();
+        if side_ids.len() <= 1 {
             return;
         }
         let cur = active_tab
-            .and_then(|s| Self::tab_index(tabs, s))
+            .and_then(|s| side_ids.iter().position(|&id| id == s))
             .unwrap_or(0);
-        let len = tabs.len();
+        let len = side_ids.len();
         let next = if reverse {
             (cur + len - 1) % len
         } else {
             (cur + 1) % len
         };
-        if let Some(id) = tabs.get(next).map(|t| t.id()) {
-            *active_tab = Some(id);
-            self.scroll_to_active_tab = true;
-        }
+        *active_tab = Some(side_ids[next]);
+        self.scroll_to_active_tab = true;
     }
 
     pub fn handle_shortcuts(
@@ -522,7 +844,7 @@ impl TabManager {
         }
     }
 
-    /// Render the tab strip with optional DB grouping, `[≡ N]` list, and `+` new tab buttons.
+    /// Render the tab strip with optional DB grouping, `[≡ N]` list, `+` new tab, and split buttons.
     pub fn render_tab_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -532,25 +854,32 @@ impl TabManager {
     ) -> TabBarOutput {
         let p = Palette::of(ui);
         let ctx = ui.ctx().clone();
-        let selected = *active_tab;
-        let visible_indices = visible_tab_indices(
+        let pane_side = tab_ctx.pane_side;
+        let selected = self.active_for(pane_side, *active_tab);
+        let pane_indices: Vec<usize> = tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.group_of(t.id()) == pane_side)
+            .map(|(i, _)| i)
+            .collect();
+        let visible_indices: Vec<usize> = visible_tab_indices(
             tabs,
             tab_ctx.selected_db,
             tab_ctx.show_only_tabs_from_selected_db,
-        );
+        )
+        .into_iter()
+        .filter(|&i| self.group_of(tabs[i].id()) == pane_side)
+        .collect();
         let total_visible = visible_indices.len();
         let last_closed_title = self.closed_tabs.last().map(|t| t.title());
         let mut action: Option<TabAction> = None;
 
-        struct RenderedTab {
-            idx: usize,
-            pinned: bool,
-            rect: Rect,
-        }
-        let mut rendered: Vec<RenderedTab> = Vec::with_capacity(total_visible);
+        let mut rendered: Vec<RenderedTabInfo> = Vec::with_capacity(total_visible);
         let mut tab_bar_rect = Rect::NOTHING;
-        let scroll_to_active = self.scroll_to_active_tab;
-        self.scroll_to_active_tab = false;
+        let scroll_to_active = self.scroll_to_active_tab && tab_ctx.is_focused;
+        if tab_ctx.is_focused {
+            self.scroll_to_active_tab = false;
+        }
 
         let grouped_mode = !tab_ctx.show_only_tabs_from_selected_db;
         let single_tab_h = 34.0;
@@ -566,15 +895,22 @@ impl TabManager {
             .x;
         let list_btn_w = (26.0 + count_w).max(44.0);
         let add_btn_w = 32.0;
-        let right_controls_w = Space::SM + list_btn_w + Space::SM + add_btn_w + Space::SM;
+        let show_split_btn = !tab_ctx.is_split || pane_side == TabGroupSide::Right;
+        let split_btn_w = if show_split_btn { 32.0 } else { 0.0 };
+        let split_gap = if show_split_btn { Space::SM } else { 0.0 };
+        let right_controls_w =
+            Space::SM + list_btn_w + Space::SM + add_btn_w + split_gap + split_btn_w + Space::SM;
 
-        let total_tabs = tabs.len();
-        let pinned_count = Self::pinned_tab_count(tabs);
+        let total_tabs = pane_indices.len();
+        let strip_salt = match pane_side {
+            TabGroupSide::Left => "workspace-tabs-scroll-left",
+            TabGroupSide::Right => "workspace-tabs-scroll-right",
+        };
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let bar_w = (ui.available_width() - right_controls_w).max(140.0);
-            tab_bar_rect = tab_strip(ui, "workspace-tabs-scroll", bar_w, tab_h, |ui| {
+            let bar_w = (ui.available_width() - right_controls_w).max(80.0);
+            tab_bar_rect = tab_strip(ui, strip_salt, bar_w, tab_h, |ui| {
                 if grouped_mode {
                     let groups = group_tab_indices(tabs, &visible_indices);
                     let num_groups = groups.len();
@@ -740,6 +1076,7 @@ impl TabManager {
                                     ui,
                                     &p,
                                     tabs,
+                                    &pane_indices,
                                     idx,
                                     w,
                                     single_tab_h,
@@ -748,8 +1085,9 @@ impl TabManager {
                                     (!is_mcp_group).then_some(conn_rgb).flatten(),
                                     self.tab_drag,
                                     scroll_to_active,
-                                    total_tabs,
-                                    pinned_count,
+                                    pane_side,
+                                    tab_ctx.is_split,
+                                    tab_ctx.is_focused,
                                     &last_closed_title,
                                     &mut self.tab_drag,
                                     &mut action,
@@ -762,7 +1100,8 @@ impl TabManager {
                                 if is_tab_active {
                                     group_active_rect = Some(rect);
                                 }
-                                rendered.push(RenderedTab {
+                                rendered.push(RenderedTabInfo {
+                                    id: tabs[idx].id(),
                                     idx,
                                     pinned: tabs[idx].pinned(),
                                     rect,
@@ -825,6 +1164,7 @@ impl TabManager {
                             ui,
                             &p,
                             tabs,
+                            &pane_indices,
                             idx,
                             w,
                             single_tab_h,
@@ -833,13 +1173,15 @@ impl TabManager {
                             conn_rgb,
                             self.tab_drag,
                             scroll_to_active,
-                            total_tabs,
-                            pinned_count,
+                            pane_side,
+                            tab_ctx.is_split,
+                            tab_ctx.is_focused,
                             &last_closed_title,
                             &mut self.tab_drag,
                             &mut action,
                         );
-                        rendered.push(RenderedTab {
+                        rendered.push(RenderedTabInfo {
+                            id: tabs[idx].id(),
                             idx,
                             pinned: tabs[idx].pinned(),
                             rect,
@@ -901,11 +1243,10 @@ impl TabManager {
                 Stroke::new(1.0, p.border),
                 egui::StrokeKind::Inside,
             );
-            ui.painter().text(
-                add_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "+",
-                FontId::proportional(TextSize::LG),
+            paint_icon(
+                ui.painter(),
+                add_rect,
+                Icon::Plus,
                 if add_resp.hovered() {
                     p.text
                 } else {
@@ -915,6 +1256,53 @@ impl TabManager {
 
             if add_resp.clicked() {
                 action = Some(TabAction::NewQuery);
+            }
+
+            if show_split_btn {
+                ui.add_space(Space::SM);
+                let (split_rect, split_resp) =
+                    ui.allocate_exact_size(vec2(split_btn_w, tab_h), Sense::click());
+                let tip = if tab_ctx.is_split {
+                    "Merge Split Panes"
+                } else {
+                    "Split Right (Ctrl+\\)"
+                };
+                let split_resp = split_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                ui.painter().rect_filled(
+                    split_rect,
+                    bar_radius,
+                    if split_resp.hovered() { p.hover } else { p.bg },
+                );
+                ui.painter().rect_stroke(
+                    split_rect,
+                    bar_radius,
+                    Stroke::new(
+                        1.0,
+                        if tab_ctx.is_split {
+                            p.accent.gamma_multiply(0.55)
+                        } else {
+                            p.border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                let split_col = if tab_ctx.is_split {
+                    p.accent
+                } else if split_resp.hovered() {
+                    p.text
+                } else {
+                    p.text_dim
+                };
+                paint_split_icon(ui.painter(), split_rect.center(), split_col, tab_ctx.is_split);
+                if split_resp.clicked() {
+                    if tab_ctx.is_split {
+                        action = Some(TabAction::MergeSplit);
+                    } else if let Some(sel) = selected {
+                        action = Some(TabAction::SplitRight(sel));
+                    }
+                }
             }
 
             egui::Popup::menu(&list_resp).show(|ui| {
@@ -998,100 +1386,25 @@ impl TabManager {
                     action = Some(TabAction::ReopenClosed);
                     ui.close();
                 }
-                if tabs.iter().any(|t| !t.pinned()) && ui.button("Close All Unpinned").clicked() {
+                if pane_indices.iter().any(|&i| !tabs[i].pinned())
+                    && ui.button("Close All Unpinned").clicked()
+                {
                     action = Some(TabAction::CloseUnpinned);
                     ui.close();
                 }
             });
         });
 
-        // Drag-and-drop reordering & visual drop indicator.
-        if let Some(drag_id) = self.tab_drag {
-            let drag_pinned = Self::is_tab_pinned(tabs, drag_id);
-            let group_tabs: Vec<&RenderedTab> = rendered
-                .iter()
-                .filter(|t| t.pinned == drag_pinned)
-                .collect();
-
-            let pointer_pos = ctx.pointer_interact_pos();
-            let mut insert_idx = Self::tab_index(tabs, drag_id).unwrap_or(0);
-            let mut indicator_x: Option<f32> = None;
-
-            if let (Some(pos), false) = (pointer_pos, group_tabs.is_empty()) {
-                let mut found = false;
-                for t in &group_tabs {
-                    if pos.x < t.rect.center().x {
-                        insert_idx = t.idx;
-                        indicator_x = Some(t.rect.left() - 1.0);
-                        found = true;
-                        break;
-                    }
-                }
-                if !found && let Some(last) = group_tabs.last() {
-                    insert_idx = last.idx + 1;
-                    indicator_x = Some(last.rect.right() + 1.0);
-                }
-            }
-
-            if ctx.input(|i| i.pointer.any_down()) {
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
-                if let Some(ix) = indicator_x {
-                    let top = tab_bar_rect.top() + 2.0;
-                    let bot = tab_bar_rect.bottom() - 2.0;
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        Order::Foreground,
-                        egui::Id::unique("tab-drop-indicator"),
-                    ));
-                    painter.vline(ix, top..=bot, Stroke::new(2.0, p.accent));
-                    painter.circle_filled(pos2(ix, top), 2.5, p.accent);
-                    painter.circle_filled(pos2(ix, bot), 2.5, p.accent);
-                }
-                if let Some(pos) = pointer_pos {
-                    let label = tabs
-                        .iter()
-                        .find(|t| t.id() == drag_id)
-                        .map(|t| t.title())
-                        .unwrap_or_default();
-                    egui::Area::new(egui::Id::unique("tab-drag-ghost"))
-                        .order(Order::Tooltip)
-                        .interactable(false)
-                        .fixed_pos(pos + vec2(12.0, 10.0))
-                        .show(&ctx, |ui| {
-                            egui::Frame::NONE
-                                .fill(p.panel_bg)
-                                .stroke(Stroke::new(1.0, p.accent))
-                                .corner_radius(Radius::MD)
-                                .inner_margin(egui::Margin::symmetric(10, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if drag_pinned {
-                                            let (r, _) = ui.allocate_exact_size(
-                                                vec2(10.0, 12.0),
-                                                Sense::hover(),
-                                            );
-                                            paint_pin_icon(ui.painter(), r.center(), p.accent);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(label)
-                                                .strong()
-                                                .size(TextSize::SM)
-                                                .color(p.text),
-                                        );
-                                    });
-                                });
-                        });
-                }
-            } else {
-                Self::move_tab(tabs, drag_id, insert_idx);
-                self.tab_drag = None;
-            }
-        }
-
-        let mut output = TabBarOutput::default();
+        let mut output = TabBarOutput {
+            tab_bar_rect,
+            rendered_tabs: rendered,
+            ..Default::default()
+        };
         if let Some(act) = action {
             match act {
                 TabAction::Select(id) => {
-                    *active_tab = Some(id);
+                    self.focus_group(pane_side, active_tab);
+                    self.set_active_for(pane_side, active_tab, Some(id));
                     self.scroll_to_active_tab = true;
                     if let Some(key) = tabs
                         .iter()
@@ -1114,56 +1427,315 @@ impl TabManager {
                 TabAction::CloseOthers(id) => self.close_other_tabs(tabs, active_tab, id),
                 TabAction::CloseLeft(id) => self.close_tabs_to_left(tabs, active_tab, id),
                 TabAction::CloseRight(id) => self.close_tabs_to_right(tabs, active_tab, id),
-                TabAction::CloseUnpinned => self.close_unpinned_tabs(tabs, active_tab),
-                TabAction::ReopenClosed => self.reopen_closed_tab(tabs, active_tab),
-                TabAction::MoveBy(id, delta) => Self::move_tab_by(tabs, id, delta),
-                TabAction::Duplicate(id) => output.duplicate_tab = Some(id),
+                TabAction::CloseUnpinned => {
+                    self.close_unpinned_tabs_in_side(tabs, active_tab, pane_side)
+                }
+                TabAction::ReopenClosed => {
+                    self.focus_group(pane_side, active_tab);
+                    self.reopen_closed_tab(tabs, active_tab);
+                }
+                TabAction::MoveBy(id, delta) => {
+                    self.move_tab_by_in_side(tabs, id, delta, pane_side)
+                }
+                TabAction::Duplicate(id) => {
+                    self.focus_group(pane_side, active_tab);
+                    output.duplicate_tab = Some(id);
+                }
+                TabAction::SplitRight(id) => output.split_tab_right = Some(id),
+                TabAction::MoveToSide(id, side) => output.move_to_side = Some((id, side)),
+                TabAction::DuplicateToSide(id, side) => {
+                    output.duplicate_to_side = Some((id, side))
+                }
+                TabAction::MergeSplit => output.merge_split = true,
                 TabAction::CopyTitle(title) => ctx.copy_text(title),
                 TabAction::CopySelectSql(sql) => ctx.copy_text(sql),
-                TabAction::NewQuery => output.new_query = true,
+                TabAction::NewQuery => {
+                    self.focus_group(pane_side, active_tab);
+                    output.new_query = true;
+                }
                 TabAction::SelectDb(key) => {
+                    self.focus_group(pane_side, active_tab);
                     self.collapsed_groups.remove(&key);
                     output.select_db = Some(key.clone());
-                    if !active_tab.is_some_and(|id| {
+                    if !self.active_for(pane_side, *active_tab).is_some_and(|id| {
                         tabs.iter()
                             .any(|t| t.id() == id && t.target().is_some_and(|tg| tg.key == key))
                     }) {
-                        *active_tab = tabs
+                        let first_in_group = tabs
                             .iter()
-                            .find(|t| t.target().is_some_and(|tg| tg.key == key))
+                            .find(|t| {
+                                self.group_of(t.id()) == pane_side
+                                    && t.target().is_some_and(|tg| tg.key == key)
+                            })
                             .map(|t| t.id());
+                        self.set_active_for(pane_side, active_tab, first_in_group);
                     }
                 }
                 TabAction::ToggleGroupCollapse(key) => {
                     if !self.collapsed_groups.remove(&key) {
                         self.collapsed_groups.insert(key.clone());
-                        // If the active tab belongs to the newly collapsed group,
-                        // switch focus to a visible tab outside it (like Chrome).
-                        let active_in_group = active_tab.is_some_and(|id| {
+                        let active_in_group = self.active_for(pane_side, *active_tab).is_some_and(|id| {
                             tabs.iter()
                                 .any(|t| t.id() == id && t.target().is_some_and(|tg| tg.key == key))
                         });
                         if active_in_group
                             && let Some(other) = tabs.iter().find(|t| {
-                                t.target().is_none_or(|tg| {
-                                    tg.key != key && !self.collapsed_groups.contains(&tg.key)
-                                })
+                                self.group_of(t.id()) == pane_side
+                                    && t.target().is_none_or(|tg| {
+                                        tg.key != key && !self.collapsed_groups.contains(&tg.key)
+                                    })
                             })
                         {
-                            *active_tab = Some(other.id());
+                            self.set_active_for(pane_side, active_tab, Some(other.id()));
                             output.select_db = other.target().map(|tg| tg.key.clone());
                         }
                     } else {
                         output.select_db = Some(key);
                     }
                 }
-                TabAction::CloseGroup(key) => self.close_group_tabs(tabs, active_tab, &key),
+                TabAction::CloseGroup(key) => {
+                    self.close_group_tabs_in_side(tabs, active_tab, &key, pane_side)
+                }
                 TabAction::CloseOtherGroups(key) => {
-                    self.close_other_group_tabs(tabs, active_tab, &key)
+                    self.close_other_group_tabs_in_side(tabs, active_tab, &key, pane_side)
                 }
             }
         }
         output
+    }
+
+    /// Handles active tab drag visuals (drop line, VS Code-style split/move overlay, ghost)
+    /// and commits the reorder/move/split when the pointer is released.
+    pub fn finish_tab_drag(
+        &mut self,
+        ctx: &egui::Context,
+        tabs: &mut Vec<WorkspaceTab>,
+        active_tab: &mut Option<u64>,
+        left_bar: Rect,
+        left_tabs: &[RenderedTabInfo],
+        left_pane: Rect,
+        right_pane_info: Option<(Rect, &[RenderedTabInfo], Rect)>,
+    ) {
+        let Some(drag_id) = self.tab_drag else {
+            return;
+        };
+        let p = Palette::for_ctx(ctx);
+        let drag_pinned = Self::is_tab_pinned(tabs, drag_id);
+        let src_side = self.group_of(drag_id);
+        let pointer_pos = ctx.pointer_interact_pos();
+
+        enum DropTarget {
+            ReorderBar {
+                side: TabGroupSide,
+                bar_rect: Rect,
+                insert_idx: usize,
+                indicator_x: Option<f32>,
+            },
+            MovePane {
+                side: TabGroupSide,
+                overlay_rect: Rect,
+                label: &'static str,
+            },
+        }
+
+        let compute_bar_insert = |bar_tabs: &[RenderedTabInfo], pos: egui::Pos2| -> (usize, Option<f32>) {
+            let group_tabs: Vec<&RenderedTabInfo> =
+                bar_tabs.iter().filter(|t| t.pinned == drag_pinned).collect();
+            if group_tabs.is_empty() {
+                let fallback_idx = if drag_pinned {
+                    Self::pinned_tab_count(tabs)
+                } else {
+                    tabs.len()
+                };
+                return (fallback_idx, None);
+            }
+            for t in &group_tabs {
+                if pos.x < t.rect.center().x {
+                    return (t.idx, Some(t.rect.left() - 1.0));
+                }
+            }
+            let last = group_tabs.last().unwrap();
+            (last.idx + 1, Some(last.rect.right() + 1.0))
+        };
+
+        let drop_target = pointer_pos.and_then(|pos| {
+            if let Some((right_bar, right_tabs, right_pane)) = right_pane_info {
+                if right_bar.expand(4.0).contains(pos) {
+                    let (insert_idx, indicator_x) = compute_bar_insert(right_tabs, pos);
+                    return Some(DropTarget::ReorderBar {
+                        side: TabGroupSide::Right,
+                        bar_rect: right_bar,
+                        insert_idx,
+                        indicator_x,
+                    });
+                }
+                if left_bar.expand(4.0).contains(pos) {
+                    let (insert_idx, indicator_x) = compute_bar_insert(left_tabs, pos);
+                    return Some(DropTarget::ReorderBar {
+                        side: TabGroupSide::Left,
+                        bar_rect: left_bar,
+                        insert_idx,
+                        indicator_x,
+                    });
+                }
+                if src_side == TabGroupSide::Left && right_pane.contains(pos) {
+                    return Some(DropTarget::MovePane {
+                        side: TabGroupSide::Right,
+                        overlay_rect: right_pane,
+                        label: "Move to Right",
+                    });
+                }
+                if src_side == TabGroupSide::Right && left_pane.contains(pos) {
+                    return Some(DropTarget::MovePane {
+                        side: TabGroupSide::Left,
+                        overlay_rect: left_pane,
+                        label: "Move to Left",
+                    });
+                }
+                None
+            } else {
+                // Single-pane mode: dragging over the right 40% of the content area offers Split Right.
+                let split_zone = Rect::from_min_max(
+                    pos2(
+                        left_pane.left() + left_pane.width() * 0.6,
+                        left_bar.bottom(),
+                    ),
+                    left_pane.max,
+                );
+                if tabs.len() > 1 && split_zone.contains(pos) {
+                    let overlay = Rect::from_min_max(
+                        pos2(left_pane.center().x, left_bar.bottom()),
+                        left_pane.max,
+                    );
+                    return Some(DropTarget::MovePane {
+                        side: TabGroupSide::Right,
+                        overlay_rect: overlay,
+                        label: "Split Right",
+                    });
+                }
+                if left_bar.expand(8.0).contains(pos) || left_pane.contains(pos) {
+                    let (insert_idx, indicator_x) = compute_bar_insert(left_tabs, pos);
+                    return Some(DropTarget::ReorderBar {
+                        side: TabGroupSide::Left,
+                        bar_rect: left_bar,
+                        insert_idx,
+                        indicator_x,
+                    });
+                }
+                None
+            }
+        });
+
+        if ctx.input(|i| i.pointer.any_down()) {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            match &drop_target {
+                Some(DropTarget::ReorderBar {
+                    bar_rect,
+                    indicator_x: Some(ix),
+                    ..
+                }) => {
+                    let top = bar_rect.top() + 2.0;
+                    let bot = bar_rect.bottom() - 2.0;
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        Order::Foreground,
+                        egui::Id::unique("tab-drop-indicator"),
+                    ));
+                    painter.vline(*ix, top..=bot, Stroke::new(2.0, p.accent));
+                    painter.circle_filled(pos2(*ix, top), 2.5, p.accent);
+                    painter.circle_filled(pos2(*ix, bot), 2.5, p.accent);
+                }
+                Some(DropTarget::MovePane {
+                    overlay_rect,
+                    label,
+                    ..
+                }) => {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        Order::Foreground,
+                        egui::Id::unique("tab-split-drop-overlay"),
+                    ));
+                    let r = overlay_rect.shrink(4.0);
+                    painter.rect_filled(r, Radius::MD, p.accent.gamma_multiply(0.14));
+                    painter.rect_stroke(
+                        r,
+                        Radius::MD,
+                        Stroke::new(2.0, p.accent.gamma_multiply(0.8)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let galley = painter.layout_no_wrap(
+                        (*label).to_string(),
+                        semibold(TextSize::SM),
+                        p.accent,
+                    );
+                    let pill_rect =
+                        Rect::from_center_size(r.center(), galley.size() + vec2(24.0, 14.0));
+                    painter.rect_filled(pill_rect, Radius::LG, p.panel_bg.gamma_multiply(0.95));
+                    painter.rect_stroke(
+                        pill_rect,
+                        Radius::LG,
+                        Stroke::new(1.0, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        pill_rect.center() - galley.size() * 0.5,
+                        galley,
+                        Color32::TRANSPARENT,
+                    );
+                }
+                _ => {}
+            }
+            if let Some(pos) = pointer_pos {
+                let label = tabs
+                    .iter()
+                    .find(|t| t.id() == drag_id)
+                    .map(|t| t.title())
+                    .unwrap_or_default();
+                egui::Area::new(egui::Id::unique("tab-drag-ghost"))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(pos + vec2(12.0, 10.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(p.panel_bg)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(Radius::MD)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if drag_pinned {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            vec2(10.0, 12.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_pin_icon(ui.painter(), r.center(), p.accent);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(label)
+                                            .strong()
+                                            .size(TextSize::SM)
+                                            .color(p.text),
+                                    );
+                                });
+                            });
+                    });
+            }
+        } else {
+            match drop_target {
+                Some(DropTarget::ReorderBar {
+                    side, insert_idx, ..
+                }) => {
+                    if side != src_side {
+                        self.move_tab_to_group(tabs, active_tab, drag_id, side, Some(insert_idx));
+                    } else {
+                        Self::move_tab(tabs, drag_id, insert_idx);
+                    }
+                }
+                Some(DropTarget::MovePane { side, .. }) => {
+                    self.move_tab_to_group(tabs, active_tab, drag_id, side, None);
+                }
+                None => {}
+            }
+            self.tab_drag = None;
+        }
     }
 }
 
@@ -1221,6 +1793,7 @@ fn render_single_tab(
     ui: &mut egui::Ui,
     p: &Palette,
     tabs: &[WorkspaceTab],
+    pane_indices: &[usize],
     idx: usize,
     w: f32,
     tab_h: f32,
@@ -1229,8 +1802,9 @@ fn render_single_tab(
     conn_rgb: Option<Color32>,
     current_drag: Option<u64>,
     scroll_to_active: bool,
-    total_tabs: usize,
-    pinned_count: usize,
+    pane_side: TabGroupSide,
+    is_split: bool,
+    is_focused: bool,
     last_closed_title: &Option<String>,
     tab_drag_out: &mut Option<u64>,
     action: &mut Option<TabAction>,
@@ -1256,7 +1830,11 @@ fn render_single_tab(
     let text_col = if is_dragging_this {
         p.text_dim.gamma_multiply(0.45)
     } else if is_active {
-        p.accent
+        if is_split && !is_focused {
+            p.text
+        } else {
+            p.accent
+        }
     } else {
         p.text_dim
     };
@@ -1289,7 +1867,10 @@ fn render_single_tab(
 
     if is_active {
         ui.painter().rect_filled(tab_rect, tab_shape, p.bg);
-        let outline_col = effective_tab_rgb.or(group_col).unwrap_or(p.accent);
+        let mut outline_col = effective_tab_rgb.or(group_col).unwrap_or(p.accent);
+        if is_split && !is_focused {
+            outline_col = outline_col.gamma_multiply(0.5);
+        }
         ui.painter().rect_stroke(
             tab_rect,
             tab_shape,
@@ -1423,17 +2004,25 @@ fn render_single_tab(
         }
     }
 
-    let has_other_unpinned = tabs.iter().any(|t| !t.pinned() && t.id() != id);
-    let has_unpinned_left = tabs[..idx].iter().any(|t| !t.pinned());
-    let has_unpinned_right = tabs[idx + 1..].iter().any(|t| !t.pinned());
-    let has_closable_unpinned = tabs.iter().any(|t| !t.pinned());
-    let (group_start, group_end) = if pinned {
-        (0, pinned_count)
-    } else {
-        (pinned_count, total_tabs)
-    };
-    let can_move_left = idx > group_start;
-    let can_move_right = idx + 1 < group_end;
+    let pane_pos = pane_indices.iter().position(|&i| i == idx).unwrap_or(0);
+    let has_other_unpinned = pane_indices
+        .iter()
+        .any(|&i| !tabs[i].pinned() && tabs[i].id() != id);
+    let has_unpinned_left = pane_indices[..pane_pos]
+        .iter()
+        .any(|&i| !tabs[i].pinned());
+    let has_unpinned_right = pane_indices[pane_pos + 1..]
+        .iter()
+        .any(|&i| !tabs[i].pinned());
+    let has_closable_unpinned = pane_indices.iter().any(|&i| !tabs[i].pinned());
+    let same_pin_positions: Vec<usize> = pane_indices
+        .iter()
+        .copied()
+        .filter(|&i| tabs[i].pinned() == pinned)
+        .collect();
+    let pin_pos = same_pin_positions.iter().position(|&i| i == idx).unwrap_or(0);
+    let can_move_left = pin_pos > 0;
+    let can_move_right = pin_pos + 1 < same_pin_positions.len();
     let copy_query: Option<(&'static str, String)> = match tab {
         WorkspaceTab::Table(t) => Some(match t.target.kind {
             DbKind::Mongo => {
@@ -1560,6 +2149,48 @@ fn render_single_tab(
         {
             *action = Some(TabAction::MoveBy(id, 1));
             ui.close();
+        }
+        ui.separator();
+        if !is_split {
+            if ui.button("Split Right").clicked() {
+                *action = Some(TabAction::SplitRight(id));
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    pane_indices.len() > 1,
+                    egui::Button::new("Move to Split Right"),
+                )
+                .clicked()
+            {
+                *action = Some(TabAction::MoveToSide(id, TabGroupSide::Right));
+                ui.close();
+            }
+        } else {
+            let (other_side, move_lbl, dup_lbl) = match pane_side {
+                TabGroupSide::Left => (
+                    TabGroupSide::Right,
+                    "Move to Right Pane",
+                    "Open Copy in Right Pane",
+                ),
+                TabGroupSide::Right => (
+                    TabGroupSide::Left,
+                    "Move to Left Pane",
+                    "Open Copy in Left Pane",
+                ),
+            };
+            if ui.button(move_lbl).clicked() {
+                *action = Some(TabAction::MoveToSide(id, other_side));
+                ui.close();
+            }
+            if ui.button(dup_lbl).clicked() {
+                *action = Some(TabAction::DuplicateToSide(id, other_side));
+                ui.close();
+            }
+            if ui.button("Merge Split Panes").clicked() {
+                *action = Some(TabAction::MergeSplit);
+                ui.close();
+            }
         }
         ui.separator();
         if ui.button("Duplicate Tab").clicked() {
@@ -1744,5 +2375,59 @@ mod tests {
             contrasting_fg(Color32::from_rgb(240, 220, 100)),
             Color32::from_rgb(20, 24, 30)
         );
+    }
+
+    #[test]
+    fn split_move_and_collapse_when_right_emptied() {
+        let mut mgr = TabManager::default();
+        let mut tabs = vec![
+            query_tab(1, "c1", "db_a", false),
+            query_tab(2, "c1", "db_a", false),
+            query_tab(3, "c1", "db_a", false),
+        ];
+        let mut active = Some(1);
+
+        mgr.move_tab_to_group(&mut tabs, &mut active, 2, TabGroupSide::Right, None);
+        assert!(mgr.split_open);
+        assert_eq!(mgr.focused_group, TabGroupSide::Right);
+        assert_eq!(active, Some(2));
+        assert_eq!(mgr.secondary_active_tab, Some(1));
+        assert_eq!(mgr.group_of(2), TabGroupSide::Right);
+        assert_eq!(mgr.group_of(1), TabGroupSide::Left);
+
+        mgr.focus_group(TabGroupSide::Left, &mut active);
+        assert_eq!(mgr.focused_group, TabGroupSide::Left);
+        assert_eq!(active, Some(1));
+        assert_eq!(mgr.secondary_active_tab, Some(2));
+
+        // Closing the only tab in Right collapses split back to Left.
+        mgr.close_tab(&mut tabs, &mut active, 2);
+        assert!(!mgr.split_open);
+        assert_eq!(mgr.focused_group, TabGroupSide::Left);
+        assert_eq!(active, Some(1));
+        assert!(mgr.right_tabs.is_empty());
+    }
+
+    #[test]
+    fn close_other_tabs_only_affects_current_pane() {
+        let mut mgr = TabManager::default();
+        let mut tabs = vec![
+            query_tab(1, "c1", "db_a", false),
+            query_tab(2, "c1", "db_a", false),
+            query_tab(3, "c1", "db_a", false),
+            query_tab(4, "c1", "db_a", false),
+        ];
+        let mut active = Some(1);
+        mgr.move_tab_to_group(&mut tabs, &mut active, 3, TabGroupSide::Right, None);
+        mgr.move_tab_to_group(&mut tabs, &mut active, 4, TabGroupSide::Right, None);
+        assert!(mgr.split_open);
+
+        // Close others in Right keeping tab 4: tab 3 closes, Left tabs 1 & 2 remain untouched.
+        mgr.close_other_tabs(&mut tabs, &mut active, 4);
+        assert_eq!(
+            tabs.iter().map(|t| t.id()).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        assert!(mgr.split_open);
     }
 }

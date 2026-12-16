@@ -411,7 +411,7 @@ pub fn show_export_modal(
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").pointer().clicked() {
+                if widgets::icon_button(ui, widgets::Icon::Close, "Close").clicked() {
                     close = true;
                 }
             });
@@ -582,7 +582,7 @@ pub fn show_export_modal(
         ui.horizontal(|ui| {
             let dest_w = ui.available_width() - 36.0;
             widgets::clearable_text_edit(ui, &mut state.destination, Some(dest_w), |te| te);
-            if ui.button("📁").on_hover_text("Browse…").pointer().clicked() {
+            if widgets::icon_button_bordered(ui, widgets::Icon::Folder, "Browse…", 24.0).clicked() {
                 let (ext, filter_name) = match state.format {
                     ExportFormat::DbGateZip => ("zip", "DbGate Config ZIP"),
                     ExportFormat::RustDbEncrypted => ("json", "NightDB Encrypted Backup"),
@@ -766,7 +766,7 @@ pub fn show_import_modal(
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").pointer().clicked() {
+                if widgets::icon_button(ui, widgets::Icon::Close, "Close").clicked() {
                     close = true;
                 }
                 if state.bundle.is_some() || state.needs_passphrase {

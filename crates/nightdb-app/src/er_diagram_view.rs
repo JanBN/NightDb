@@ -530,7 +530,7 @@ fn toolbar(
         }
         ui.separator();
 
-        if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+        if widgets::icon_button_bordered(ui, widgets::Icon::Minus, "Zoom out", 20.0).clicked() {
             tab.zoom = (tab.zoom / 1.15).clamp(0.25, 2.5);
         }
         if ui
@@ -540,7 +540,7 @@ fn toolbar(
         {
             tab.zoom = 1.0;
         }
-        if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+        if widgets::icon_button_bordered(ui, widgets::Icon::Plus, "Zoom in", 20.0).clicked() {
             tab.zoom = (tab.zoom * 1.15).clamp(0.25, 2.5);
         }
         ui.separator();

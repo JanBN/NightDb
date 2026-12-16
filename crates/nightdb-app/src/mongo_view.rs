@@ -298,7 +298,10 @@ pub fn show_mongo_results(
 
                 // Pagination controls
                 if ui
-                    .add_enabled(state.page > 0, egui::Button::new("<"))
+                    .add_enabled_ui(state.page > 0, |ui| {
+                        widgets::icon_button_bordered(ui, Icon::ChevronLeft, "Previous page", 24.0)
+                    })
+                    .inner
                     .clicked()
                 {
                     state.page = state.page.saturating_sub(1);
@@ -309,7 +312,10 @@ pub fn show_mongo_results(
                         .color(p.text),
                 );
                 if ui
-                    .add_enabled(state.page + 1 < total_pages, egui::Button::new(">"))
+                    .add_enabled_ui(state.page + 1 < total_pages, |ui| {
+                        widgets::icon_button_bordered(ui, Icon::ChevronRight, "Next page", 24.0)
+                    })
+                    .inner
                     .clicked()
                 {
                     state.page += 1;
@@ -1223,10 +1229,13 @@ fn show_table_mode(
         if !state.columns_panel_open {
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0);
-                if ui
-                    .small_button("»")
-                    .on_hover_text("Expand Columns panel")
-                    .clicked()
+                if widgets::icon_button_bordered(
+                    ui,
+                    Icon::ChevronsRight,
+                    "Expand Columns panel",
+                    20.0,
+                )
+                .clicked()
                 {
                     state.columns_panel_open = true;
                 }
@@ -1237,10 +1246,13 @@ fn show_table_mode(
         // Header bar
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            if ui
-                .small_button("«")
-                .on_hover_text("Collapse Columns panel")
-                .clicked()
+            if widgets::icon_button_bordered(
+                ui,
+                Icon::ChevronsLeft,
+                "Collapse Columns panel",
+                20.0,
+            )
+            .clicked()
             {
                 state.columns_panel_open = false;
             }
@@ -1270,10 +1282,14 @@ fn show_table_mode(
                 }
             }
             if !col_tree.iter().all(|n| n.is_leaf()) {
-                if ui.small_button("+").on_hover_text("Expand all groups").clicked() {
+                if widgets::icon_button_bordered(ui, Icon::Plus, "Expand all groups", 20.0)
+                    .clicked()
+                {
                     state.collapsed_col_nodes.clear();
                 }
-                if ui.small_button("−").on_hover_text("Collapse all groups").clicked() {
+                if widgets::icon_button_bordered(ui, Icon::Minus, "Collapse all groups", 20.0)
+                    .clicked()
+                {
                     for n in col_tree {
                         if !n.is_leaf() {
                             state.collapsed_col_nodes.insert(n.path_key.clone());
@@ -1318,8 +1334,12 @@ fn show_table_mode(
                         if has_children {
                             let is_collapsed =
                                 needle.is_empty() && state.collapsed_col_nodes.contains(&node.path_key);
-                            let arrow = if is_collapsed { "▸" } else { "▾" };
-                            if ui.small_button(arrow).clicked() {
+                            let icon = if is_collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            };
+                            if widgets::icon_button_sized(ui, icon, "", 18.0).clicked() {
                                 if is_collapsed {
                                     state.collapsed_col_nodes.remove(&node.path_key);
                                 } else {
@@ -1327,7 +1347,7 @@ fn show_table_mode(
                                 }
                             }
                         } else if !col_tree.iter().all(|n| n.is_leaf()) {
-                            ui.add_space(16.0);
+                            ui.add_space(18.0);
                         }
 
                         let mut checked = all_desc_visible || partial_desc;

@@ -21,7 +21,7 @@ use crate::settings::{render_connection_organizer_modal, render_settings_modal};
 use crate::sidebar::{self, SidebarAction};
 use crate::state::*;
 use crate::table_view::{self, TableAction};
-use crate::tabs::{TabBarContext, contrasting_fg};
+use crate::tabs::{TabBarContext, TabBarOutput, TabGroupSide, contrasting_fg};
 use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode};
 use crate::theme_picker::{self, ThemePicker, ThemePickerAction};
 use crate::widgets::{self, Icon};
@@ -600,6 +600,43 @@ impl NightDbApp {
         if pressed(Modifiers::NONE, Key::F4) {
             self.inspector.open = !self.inspector.open;
         }
+        if pressed(Modifiers::COMMAND, Key::Backslash)
+            && let Some(id) = self.active_tab
+        {
+            self.split_tab_right(id);
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowRight)
+            && let Some(id) = self.active_tab
+        {
+            self.tab_manager.move_tab_to_group(
+                &mut self.tabs,
+                &mut self.active_tab,
+                id,
+                TabGroupSide::Right,
+                None,
+            );
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowLeft)
+            && let Some(id) = self.active_tab
+        {
+            self.tab_manager.move_tab_to_group(
+                &mut self.tabs,
+                &mut self.active_tab,
+                id,
+                TabGroupSide::Left,
+                None,
+            );
+        }
+        if self.tab_manager.split_open {
+            if pressed(Modifiers::COMMAND, Key::Num1) {
+                self.tab_manager
+                    .focus_group(TabGroupSide::Left, &mut self.active_tab);
+            }
+            if pressed(Modifiers::COMMAND, Key::Num2) {
+                self.tab_manager
+                    .focus_group(TabGroupSide::Right, &mut self.active_tab);
+            }
+        }
         self.tab_manager
             .handle_shortcuts(ctx, &mut self.tabs, &mut self.active_tab, false);
         // Table tab keys; query tabs handle F5 and Ctrl+S themselves.
@@ -1018,15 +1055,153 @@ impl NightDbApp {
             self.theme_detail_ui(ui);
             return;
         }
+        self.tab_manager
+            .reconcile_groups(&self.tabs, &mut self.active_tab);
         if self.tabs.is_empty() {
             self.welcome(ui);
             return;
         }
+        let ctx = ui.ctx().clone();
+        if !self.tab_manager.split_open {
+            let pane_rect = ui.available_rect_before_wrap();
+            let out = self.render_pane(ui, TabGroupSide::Left);
+            self.tab_manager.finish_tab_drag(
+                &ctx,
+                &mut self.tabs,
+                &mut self.active_tab,
+                out.tab_bar_rect,
+                &out.rendered_tabs,
+                pane_rect,
+                None,
+            );
+            self.apply_deferred_tab_output(&out);
+            return;
+        }
+
+        let p = Palette::of(ui);
+        let total_rect = ui.available_rect_before_wrap();
+        let divider_w = 5.0_f32;
+        let usable_w = (total_rect.width() - divider_w).max(200.0);
+        let left_w = (usable_w * self.tab_manager.split_ratio)
+            .clamp(160.0, (usable_w - 160.0).max(160.0));
+        let left_rect = egui::Rect::from_min_size(total_rect.min, vec2(left_w, total_rect.height()));
+        let div_rect = egui::Rect::from_min_size(
+            egui::pos2(left_rect.right(), total_rect.top()),
+            vec2(divider_w, total_rect.height()),
+        );
+        let right_rect = egui::Rect::from_min_max(
+            egui::pos2(div_rect.right(), total_rect.top()),
+            total_rect.max,
+        );
+
+        // Update focus if the user clicked inside either pane.
+        if ctx.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ctx.pointer_interact_pos()
+        {
+            if left_rect.contains(pos) {
+                self.tab_manager
+                    .focus_group(TabGroupSide::Left, &mut self.active_tab);
+            } else if right_rect.contains(pos) {
+                self.tab_manager
+                    .focus_group(TabGroupSide::Right, &mut self.active_tab);
+            }
+        }
+
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        left_ui.set_clip_rect(left_rect);
+        let left_out = left_ui
+            .push_id("split-pane-left", |ui| self.render_pane(ui, TabGroupSide::Left))
+            .inner;
+
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        right_ui.set_clip_rect(right_rect);
+        let right_out = right_ui
+            .push_id("split-pane-right", |ui| self.render_pane(ui, TabGroupSide::Right))
+            .inner;
+
+        // Interactive split divider.
+        let div_resp = ui
+            .interact(
+                div_rect,
+                ui.scope_id().with("workspace-split-divider"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if div_resp.double_clicked() {
+            self.tab_manager.split_ratio = 0.5;
+        } else if div_resp.dragged()
+            && let Some(pos) = ctx.pointer_interact_pos()
+        {
+            self.tab_manager.split_ratio =
+                ((pos.x - total_rect.left()) / usable_w).clamp(0.2, 0.8);
+        }
+        let div_active = div_resp.hovered() || div_resp.dragged();
+        ui.painter().vline(
+            div_rect.center().x,
+            total_rect.top()..=total_rect.bottom(),
+            Stroke::new(
+                if div_active { 2.0 } else { 1.0 },
+                if div_active { p.accent } else { p.border },
+            ),
+        );
+
+        ui.allocate_rect(total_rect, Sense::hover());
+
+        self.tab_manager.finish_tab_drag(
+            &ctx,
+            &mut self.tabs,
+            &mut self.active_tab,
+            left_out.tab_bar_rect,
+            &left_out.rendered_tabs,
+            left_rect,
+            Some((
+                right_out.tab_bar_rect,
+                &right_out.rendered_tabs,
+                right_rect,
+            )),
+        );
+        self.apply_deferred_tab_output(&left_out);
+        self.apply_deferred_tab_output(&right_out);
+    }
+
+    fn apply_deferred_tab_output(&mut self, out: &TabBarOutput) {
+        if let Some(id) = out.split_tab_right {
+            self.split_tab_right(id);
+        }
+        if let Some((id, side)) = out.duplicate_to_side {
+            self.duplicate_tab_to_side(id, side);
+        }
+        if let Some((id, side)) = out.move_to_side {
+            self.tab_manager.move_tab_to_group(
+                &mut self.tabs,
+                &mut self.active_tab,
+                id,
+                side,
+                None,
+            );
+        }
+        if out.merge_split {
+            self.tab_manager
+                .merge_split(&self.tabs, &mut self.active_tab);
+        }
+    }
+
+    fn render_pane(&mut self, ui: &mut Ui, side: TabGroupSide) -> TabBarOutput {
         let selected_db = self
             .sidebar
             .selected_source
             .clone()
             .or_else(|| self.current_key());
+        let is_split = self.tab_manager.split_open;
+        let is_focused = !is_split || self.tab_manager.focused_group == side;
         let tab_out = self.tab_manager.render_tab_bar(
             ui,
             &mut self.tabs,
@@ -1037,10 +1212,13 @@ impl NightDbApp {
                 selected_db: selected_db.as_ref(),
                 show_only_tabs_from_selected_db: false,
                 show_server_name_in_tab_group: false,
+                pane_side: side,
+                is_split,
+                is_focused,
             },
         );
-        if let Some(db) = tab_out.select_db {
-            self.sidebar.selected_source = Some(db);
+        if let Some(db) = &tab_out.select_db {
+            self.sidebar.selected_source = Some(db.clone());
         }
         if tab_out.new_query {
             self.new_query();
@@ -1056,26 +1234,30 @@ impl NightDbApp {
                 .map_or(0, |t| t.pending_edits_count());
             self.confirm = Some(Confirm::CloseTab { tab, count });
         }
-        let Some(id) = self.active_tab else {
-            return;
+        let Some(id) = self.tab_manager.active_for(side, self.active_tab) else {
+            return tab_out;
         };
         let Some(index) = self.tabs.iter().position(|t| t.id() == id) else {
-            return;
+            return tab_out;
         };
         if matches!(self.tabs[index], WorkspaceTab::Mcp(_)) {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let actions = crate::mcp_view::render_mcp_tab(
-                ui,
-                &mut self.mcp,
-                self.settings.mcp_port,
-                self.settings.mcp_policy,
-                &self.connections,
-            );
+            let actions = ui
+                .push_id(("pane-mcp", side, id), |ui| {
+                    crate::mcp_view::render_mcp_tab(
+                        ui,
+                        &mut self.mcp,
+                        self.settings.mcp_port,
+                        self.settings.mcp_policy,
+                        &self.connections,
+                    )
+                })
+                .inner;
             self.handle_mcp_actions(actions);
-            return;
+            return tab_out;
         }
         let Some(key) = self.tabs[index].target().map(|tg| tg.key.clone()) else {
-            return;
+            return tab_out;
         };
         let schema = self
             .sessions
@@ -1096,7 +1278,12 @@ impl NightDbApp {
         let mut designer_actions = Vec::new();
         let mut er_actions = Vec::new();
         ui.spacing_mut().item_spacing.y = 0.0;
-        match &mut self.tabs[index] {
+        let tab_ref = &mut self.tabs[index];
+        let history = &mut self.history;
+        let show_table_panel = self.show_table_panel;
+        let table_panel_width = &mut self.table_panel_width;
+        ui.push_id(("pane-body", side, id), |ui| {
+        match tab_ref {
             WorkspaceTab::Table(t) => {
                 let prev = t.preview.then(|| {
                     (
@@ -1119,8 +1306,8 @@ impl NightDbApp {
                     table_view::show(
                         ui,
                         t,
-                        self.show_table_panel,
-                        &mut self.table_panel_width,
+                        show_table_panel,
+                        table_panel_width,
                         &schema.tables,
                         &mut table_actions,
                     );
@@ -1178,7 +1365,7 @@ impl NightDbApp {
                         ui,
                         q,
                         &schema,
-                        &mut self.history,
+                        history,
                         &connection,
                         &mut query_actions,
                     );
@@ -1249,6 +1436,7 @@ impl NightDbApp {
             }
             WorkspaceTab::Mcp(_) => {}
         }
+        });
         for action in table_actions {
             self.table_action(id, action);
         }
@@ -1261,6 +1449,7 @@ impl NightDbApp {
         for action in er_actions {
             self.er_diagram_action(id, action);
         }
+        tab_out
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
