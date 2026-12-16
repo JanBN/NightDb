@@ -2183,15 +2183,27 @@ impl NightDbApp {
             }
         };
         let db_names: Vec<String> = keys.iter().map(|k| k.database.clone()).collect();
+        let disconnected_local = self.disconnect_database_sessions(&conn_id, &db_names);
         self.spawn(async move {
             let mut dropped = Vec::new();
             let mut errors = Vec::new();
             for db_name in db_names {
                 match nightdb_core::db_admin::build_drop_database_sql(kind, &db_name, force) {
-                    Ok(sql) => match driver.execute_script(&sql, 100).await {
-                        Ok(_) => dropped.push(db_name),
-                        Err(e) => errors.push((db_name, e.to_string())),
-                    },
+                    Ok(sql) => {
+                        let mut res = driver.execute_script(&sql, 100).await;
+                        if let Err(ref e) = res
+                            && disconnected_local
+                            && e.to_string().contains("is being accessed")
+                        {
+                            // Wait briefly for the server backend to finish tearing down the closed socket.
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            res = driver.execute_script(&sql, 100).await;
+                        }
+                        match res {
+                            Ok(_) => dropped.push(db_name),
+                            Err(e) => errors.push((db_name, e.to_string())),
+                        }
+                    }
                     Err(e) => errors.push((db_name, e)),
                 }
             }
@@ -2257,11 +2269,24 @@ impl NightDbApp {
                 return;
             }
         };
+        let disconnected_local = if use_maintenance_db
+            && let Some(ref db_name) = dropped_database
+        {
+            self.disconnect_database_sessions(&key.conn_id, std::slice::from_ref(db_name))
+        } else {
+            false
+        };
         let desc = description.clone();
         self.spawn(async move {
-            let res = driver
-                .execute_script(&sql, 100)
-                .await
+            let mut exec_res = driver.execute_script(&sql, 100).await;
+            if let Err(ref e) = exec_res
+                && disconnected_local
+                && e.to_string().contains("is being accessed")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                exec_res = driver.execute_script(&sql, 100).await;
+            }
+            let res = exec_res
                 .map(|_| format!("{desc} succeeded."))
                 .map_err(|e| e.to_string());
             AppEvent::AdminSqlDone {
@@ -2474,27 +2499,66 @@ impl NightDbApp {
         create_driver(&cfg).map_err(|e| e.to_string())
     }
 
+    /// Disconnect any open NightDB sessions targeting the given databases so
+    /// server-side DROP/RENAME DATABASE commands are not blocked by our own pool.
+    fn disconnect_database_sessions(&mut self, conn_id: &str, db_names: &[String]) -> bool {
+        let mut removed = false;
+        for db in db_names {
+            let db_key = SessionKey {
+                conn_id: conn_id.to_string(),
+                database: db.clone(),
+            };
+            if self.sessions.remove(&db_key).is_some() {
+                removed = true;
+            }
+        }
+        if let Some(cfg) = self.resolved_config(conn_id) {
+            let default_db = if cfg.database.is_empty() && cfg.kind == DbKind::Postgres {
+                cfg.username.as_str()
+            } else {
+                cfg.database.as_str()
+            };
+            if !default_db.is_empty() && db_names.iter().any(|db| db == default_db) {
+                let server_key = SessionKey {
+                    conn_id: conn_id.to_string(),
+                    database: String::new(),
+                };
+                if self.sessions.remove(&server_key).is_some() {
+                    removed = true;
+                }
+            }
+        }
+        removed
+    }
+
     fn driver_for_admin_db_op(
         &self,
         conn_id: &str,
     ) -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+        let mut cfg = self
+            .resolved_config(conn_id)
+            .ok_or_else(|| "Connection configuration not found.".to_string())?;
+        let maintenance_db = match cfg.kind {
+            DbKind::Postgres => "postgres",
+            DbKind::Mssql => "master",
+            _ => "",
+        };
+        let server_uses_maintenance_db = if maintenance_db.is_empty() {
+            cfg.database.is_empty()
+        } else {
+            cfg.database.eq_ignore_ascii_case(maintenance_db)
+        };
         let server_key = SessionKey {
             conn_id: conn_id.to_string(),
             database: String::new(),
         };
-        if let Some(session) = self.sessions.get(&server_key)
+        if server_uses_maintenance_db
+            && let Some(session) = self.sessions.get(&server_key)
             && matches!(session.status, SessionStatus::Ready)
         {
             return Ok(session.driver.clone());
         }
-        let mut cfg = self
-            .resolved_config(conn_id)
-            .ok_or_else(|| "Connection configuration not found.".to_string())?;
-        cfg.database = match cfg.kind {
-            DbKind::Postgres => "postgres".to_string(),
-            DbKind::Mssql => "master".to_string(),
-            _ => String::new(),
-        };
+        cfg.database = maintenance_db.to_string();
         create_driver(&cfg).map_err(|e| e.to_string())
     }
 
