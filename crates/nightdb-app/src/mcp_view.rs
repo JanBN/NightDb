@@ -609,32 +609,7 @@ pub fn render_mcp_tab(
                                                         });
                                                     });
 
-                                                    if let Some(reason) = &req.reason
-                                                        && !reason.trim().is_empty()
-                                                    {
-                                                        Frame::new()
-                                                            .fill(p.accent.gamma_multiply(0.08))
-                                                            .corner_radius(Radius::SM)
-                                                            .inner_margin(Margin::symmetric(10, 6))
-                                                            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.3)))
-                                                            .show(ui, |ui| {
-                                                                ui.horizontal(|ui| {
-                                                                    ui.label(
-                                                                        RichText::new(t!("mcp.ui.agent_reason").as_ref())
-                                                                            .font(semibold(TextSize::XS))
-                                                                            .color(p.accent),
-                                                                    );
-                                                                    ui.add(
-                                                                        Label::new(
-                                                                            RichText::new(reason)
-                                                                                .size(TextSize::XS)
-                                                                                .color(p.text),
-                                                                        )
-                                                                        .wrap(),
-                                                                    );
-                                                                });
-                                                            });
-                                                    }
+                                                    render_reason_banner(ui, p, req.reason.as_deref(), true);
 
                                                     if let Some(warn) = &req.warning {
                                                         Frame::new()
@@ -912,6 +887,9 @@ pub fn render_mcp_tab(
                                             || e.server_name.to_ascii_lowercase().contains(&q_filter)
                                             || e.database_name.to_ascii_lowercase().contains(&q_filter)
                                             || e.query.to_ascii_lowercase().contains(&q_filter)
+                                            || e.reason
+                                                .as_deref()
+                                                .is_some_and(|r| r.to_ascii_lowercase().contains(&q_filter))
                                     })
                                     .cloned()
                                     .collect();
@@ -948,11 +926,13 @@ pub fn render_mcp_tab(
                                     let w_rows = 52.0;
                                     let w_dur = 56.0;
                                     let w_detail = 42.0;
+                                    let w_reason = 170.0;
                                     let fixed_sum = w_time
                                         + w_caller
                                         + w_status
                                         + w_server
                                         + w_engine
+                                        + w_reason
                                         + w_rows
                                         + w_dur
                                         + w_detail;
@@ -981,6 +961,7 @@ pub fn render_mcp_tab(
                                                     (w_server, t!("mcp.ui.col_server"), Align2::LEFT_CENTER),
                                                     (w_engine, t!("mcp.ui.col_engine"), Align2::LEFT_CENTER),
                                                     (w_query, t!("mcp.ui.col_query"), Align2::LEFT_CENTER),
+                                                    (w_reason, t!("mcp.ui.col_reason"), Align2::LEFT_CENTER),
                                                     (w_rows, t!("mcp.ui.col_rows"), Align2::RIGHT_CENTER),
                                                     (w_dur, t!("mcp.ui.col_duration"), Align2::RIGHT_CENTER),
                                                     (w_detail, t!("mcp.ui.col_detail"), Align2::CENTER_CENTER),
@@ -1172,6 +1153,44 @@ pub fn render_mcp_tab(
                                                     );
                                                     cx += w_query;
 
+                                                    // REASON
+                                                    let reason_clip = egui::Rect::from_min_max(
+                                                        pos2(cx, row_rect.top()),
+                                                        pos2(cx + w_reason - 6.0, row_rect.bottom()),
+                                                    );
+                                                    if let Some(reason_txt) = entry
+                                                        .reason
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        let one_line_r = reason_txt.replace(['\r', '\n'], " ");
+                                                        let max_r_chars = ((w_reason - 10.0) / 6.5).max(10.0) as usize;
+                                                        let r_short = truncate_chars(&one_line_r, max_r_chars);
+                                                        ui.painter().with_clip_rect(reason_clip).text(
+                                                            pos2(cx, ry),
+                                                            Align2::LEFT_CENTER,
+                                                            r_short,
+                                                            egui::FontId::proportional(TextSize::XS),
+                                                            p.text,
+                                                        );
+                                                        ui.interact(
+                                                            reason_clip,
+                                                            ui.scope_id().with(("mcp-reason", entry.id)),
+                                                            Sense::hover(),
+                                                        )
+                                                        .on_hover_text(reason_txt);
+                                                    } else {
+                                                        ui.painter().with_clip_rect(reason_clip).text(
+                                                            pos2(cx, ry),
+                                                            Align2::LEFT_CENTER,
+                                                            "-",
+                                                            egui::FontId::proportional(TextSize::XS),
+                                                            p.text_dim,
+                                                        );
+                                                    }
+                                                    cx += w_reason;
+
                                                     // RIADKOV
                                                     let rows_txt = if entry.row_count > 0 {
                                                         entry.row_count.to_string()
@@ -1276,6 +1295,9 @@ pub fn render_mcp_tab(
                                                                             });
                                                                         }
                                                                     });
+
+                                                                    // Agent Reason banner (if provided)
+                                                                    render_reason_banner(ui, p, entry.reason.as_deref(), false);
 
                                                                     // 2-column detail boxes with syntax highlighting, pretty print, expand & copy
                                                                     let col_gap = 14.0;
@@ -2019,6 +2041,7 @@ fn render_inspect_modal(
                     });
 
                     ui.add_space(8.0);
+                    render_reason_banner(ui, p, entry.reason.as_deref(), false);
 
                     // Pane switcher + toolbar
                     ui.horizontal_wrapped(|ui| {
@@ -2295,6 +2318,22 @@ fn render_inspect_modal(
                     });
 
                     ui.add_space(8.0);
+                    render_reason_banner(ui, p, req.reason.as_deref(), true);
+                    if let Some(warn) = &req.warning {
+                        Frame::new()
+                            .fill(p.deleted.gamma_multiply(0.12))
+                            .corner_radius(Radius::SM)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .stroke(Stroke::new(1.0, p.deleted.gamma_multiply(0.5)))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(warn)
+                                        .font(semibold(TextSize::XS))
+                                        .color(p.deleted),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
 
                     // Toolbar
                     ui.horizontal_wrapped(|ui| {
@@ -2441,5 +2480,54 @@ fn render_inspect_modal(
 
     if keep_open {
         mcp.inspect_modal = Some(modal);
+    }
+}
+
+fn render_reason_banner(ui: &mut Ui, p: Palette, reason: Option<&str>, show_missing: bool) {
+    let trimmed = reason.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(text) = trimmed {
+        Frame::new()
+            .fill(p.accent.gamma_multiply(0.08))
+            .corner_radius(Radius::SM)
+            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.3)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t!("mcp.ui.agent_reason").as_ref())
+                            .font(semibold(TextSize::XS))
+                            .color(p.accent),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(text)
+                                .size(TextSize::XS)
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+    } else if show_missing {
+        Frame::new()
+            .fill(p.control)
+            .corner_radius(Radius::SM)
+            .inner_margin(Margin::symmetric(10, 5))
+            .stroke(Stroke::new(1.0, p.border))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t!("mcp.ui.agent_reason").as_ref())
+                            .font(semibold(TextSize::XS))
+                            .color(p.text_dim),
+                    );
+                    ui.label(
+                        RichText::new(t!("mcp.ui.no_reason_provided").as_ref())
+                            .italics()
+                            .size(TextSize::XS)
+                            .color(p.text_dim),
+                    );
+                });
+            });
     }
 }

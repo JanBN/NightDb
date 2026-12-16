@@ -289,6 +289,10 @@ impl DbDriver for SshTunneledDriver {
         self.ensure().await?.list_databases().await
     }
 
+    async fn list_database_sizes(&self) -> DbResult<std::collections::HashMap<String, u64>> {
+        self.ensure().await?.list_database_sizes().await
+    }
+
     async fn list_schema(&self) -> DbResult<DatabaseSchema> {
         self.ensure().await?.list_schema().await
     }
@@ -303,6 +307,24 @@ impl DbDriver for SshTunneledDriver {
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
         self.ensure().await?.execute_script(sql, max_rows).await
+    }
+
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
+        self.ensure()
+            .await?
+            .execute_script_with_tx(sql, max_rows, use_transaction)
+            .await
+    }
+
+    async fn begin_transaction(
+        &self,
+    ) -> DbResult<Arc<dyn nightdb_core::driver::TransactionSession>> {
+        self.ensure().await?.begin_transaction().await
     }
 
     async fn apply_changes(

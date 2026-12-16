@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use thiserror::Error;
 
@@ -25,6 +28,11 @@ pub trait DbDriver: Send + Sync {
     /// Databases on the server; empty for file databases.
     async fn list_databases(&self) -> DbResult<Vec<String>>;
 
+    /// Sizes in bytes for databases on the server, keyed by database name.
+    async fn list_database_sizes(&self) -> DbResult<HashMap<String, u64>> {
+        Ok(HashMap::new())
+    }
+
     /// Connects and reads tables, views, routines and triggers of the current database.
     async fn list_schema(&self) -> DbResult<DatabaseSchema>;
 
@@ -37,6 +45,24 @@ pub trait DbDriver: Send + Sync {
     /// Runs every statement in `sql`, returning one result per statement.
     /// Each result keeps at most `max_rows` rows.
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>>;
+
+    /// Runs every statement in `sql`, optionally wrapped in a single transaction.
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
+        let _ = use_transaction;
+        self.execute_script(sql, max_rows).await
+    }
+
+    /// Begins an interactive transaction session that stays open until `commit` or `rollback`.
+    async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {
+        Err(DbError::Unsupported(
+            "Interactive transactions are not supported for this database.".into(),
+        ))
+    }
 
     /// Applies all row changes in one transaction and returns the number of affected rows.
     async fn apply_changes(
@@ -52,10 +78,29 @@ pub trait DbDriver: Send + Sync {
     /// Interrupt whatever is currently running.
     async fn cancel(&self);
 
+    /// Close any cached/idle connections held by this driver.
+    async fn close(&self) {}
+
     /// Downcast helper for driver-specific extensions (e.g., MongoDB collection copy).
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+}
+
+/// An open interactive database transaction bound to a single query tab.
+#[async_trait]
+pub trait TransactionSession: Send + Sync {
+    /// Runs every statement in `sql` inside this open transaction.
+    async fn execute(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>>;
+
+    /// Commits the open transaction and closes the session.
+    async fn commit(&self) -> DbResult<()>;
+
+    /// Rolls back the open transaction and closes the session.
+    async fn rollback(&self) -> DbResult<()>;
+
+    /// Interrupts whatever is currently running in this transaction.
+    async fn cancel(&self);
 }
 
 pub fn quote_ident(kind: DbKind, ident: &str) -> String {

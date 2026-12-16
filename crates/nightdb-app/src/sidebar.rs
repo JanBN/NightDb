@@ -182,7 +182,7 @@ pub struct SidebarState {
     pub selected_tables: HashSet<(SessionKey, String)>,
     pub selected_databases: HashSet<SessionKey>,
     pub last_database_anchor: Option<SessionKey>,
-    sidebar_focused: bool,
+    pub sidebar_focused: bool,
     drag: Option<SidebarDrag>,
 }
 
@@ -1889,6 +1889,11 @@ pub fn handle_keyboard(
                 .find(|c| c.id == conn_id)
                 .is_some_and(|c| c.kind == nightdb_core::model::DbKind::Mongo)
         };
+        if let Some(key) = selected_source.as_ref()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
+        {
+            actions.push(SidebarAction::Refresh(key.clone()));
+        }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::C)) {
             if !state.selected_tables.is_empty() {
                 let mut names: Vec<String> = state
@@ -1945,27 +1950,32 @@ pub fn handle_keyboard(
             }
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-            if !state.selected_tables.is_empty()
-                && let Some((first_key, _)) = state
+            if !state.selected_tables.is_empty() {
+                if let Some((first_key, _)) = state
                     .selected_tables
                     .iter()
                     .find(|(k, _)| is_mongo_conn(&k.conn_id))
                     .cloned()
-            {
-                let mut names: Vec<String> = state
-                    .selected_tables
-                    .iter()
-                    .filter(|(k, _)| k == &first_key)
-                    .map(|(_, n)| n.clone())
-                    .collect();
-                names.sort();
-                if !names.is_empty() {
-                    actions.push(SidebarAction::DropMongoCollections(first_key, names));
+                {
+                    let mut names: Vec<String> = state
+                        .selected_tables
+                        .iter()
+                        .filter(|(k, _)| k == &first_key)
+                        .map(|(_, n)| n.clone())
+                        .collect();
+                    names.sort();
+                    if !names.is_empty() {
+                        actions.push(SidebarAction::DropMongoCollections(first_key, names));
+                    }
                 }
             } else if let Some(key) = selected_source
                 .as_ref()
-                .filter(|k| !k.database.is_empty() && is_mongo_conn(&k.conn_id))
+                .filter(|k| !k.database.is_empty())
             {
+                let db_kind = connections
+                    .iter()
+                    .find(|c| c.id == key.conn_id)
+                    .map(|c| c.kind);
                 let mut drop_keys: Vec<SessionKey> = if state.selected_databases.contains(key) {
                     state
                         .selected_databases
@@ -1977,7 +1987,15 @@ pub fn handle_keyboard(
                     vec![key.clone()]
                 };
                 drop_keys.sort_by(|a, b| a.database.cmp(&b.database));
-                actions.push(SidebarAction::DropMongoDatabase(drop_keys));
+                match db_kind {
+                    Some(DbKind::Mongo) => {
+                        actions.push(SidebarAction::DropMongoDatabase(drop_keys));
+                    }
+                    Some(DbKind::Postgres | DbKind::Mysql | DbKind::Mssql) => {
+                        actions.push(SidebarAction::DropDatabase(drop_keys));
+                    }
+                    _ => {}
+                }
             }
         }
         if state.search.trim().is_empty()
@@ -2310,6 +2328,12 @@ fn show_connections_pane(
                 }
                 ui.separator();
                 if ui.checkbox(&mut view.connected_only, "Connected only").changed() {
+                    actions.push(SidebarAction::SettingsChanged);
+                }
+                if ui
+                    .checkbox(&mut view.show_database_sizes, "Show database sizes")
+                    .changed()
+                {
                     actions.push(SidebarAction::SettingsChanged);
                 }
                 ui.separator();
@@ -3596,12 +3620,25 @@ fn render_rows(
                             SessionStatus::Connecting | SessionStatus::Failed(_) => Some(&s.status),
                             SessionStatus::Ready => None,
                         });
-                        let trailing = if is_connected_db {
-                            ""
+                        let db_size = view
+                            .show_database_sizes
+                            .then(|| catalog.database_size_for(key))
+                            .flatten();
+                        let size_text = db_size.map(crate::db_admin_dialog::format_bytes_compact);
+                        let trailing = if db_status.is_some() {
+                            String::new()
+                        } else if is_connected_db {
+                            size_text.unwrap_or_default()
                         } else if is_cached_db {
-                            "cached"
+                            match size_text {
+                                Some(sz) => format!("{sz} · cached"),
+                                None => "cached".to_string(),
+                            }
                         } else {
-                            "offline"
+                            match size_text {
+                                Some(sz) => format!("{sz} · offline"),
+                                None => "offline".to_string(),
+                            }
                         };
                         let reserve = status_pill_reserve(ui, db_status, &p);
                         let line = Line::show_with_accent_and_reserve(
@@ -3610,13 +3647,39 @@ fn render_rows(
                             None,
                             Some((Icon::Database, if is_selected { p.accent } else { p.text_dim })),
                             &key.database,
-                            trailing,
+                            &trailing,
                             is_selected,
                             is_selected,
                             marks,
                             None,
                             reserve,
                         );
+                        if db_status.is_none()
+                            && let Some(bytes) = db_size
+                            && bytes > 0
+                        {
+                            let max_bytes = catalog
+                                .database_sizes
+                                .iter()
+                                .filter(|(k, _)| k.conn_id == key.conn_id)
+                                .map(|(_, &v)| v)
+                                .max()
+                                .unwrap_or(bytes);
+                            if max_bytes > 0 {
+                                let ratio = (bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
+                                let bar_w = (ratio * 52.0).max(2.0);
+                                let bar_right = line.rect.right() - 4.0 - reserve;
+                                let bar_rect = Rect::from_min_max(
+                                    pos2(bar_right - bar_w, line.rect.bottom() - 3.0),
+                                    pos2(bar_right, line.rect.bottom() - 1.5),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    1.0,
+                                    p.accent.gamma_multiply(0.55),
+                                );
+                            }
+                        }
                         if let Some(status) = db_status {
                             paint_status_pill(ui, line.rect, status, &p);
                         }

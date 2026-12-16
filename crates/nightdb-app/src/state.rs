@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nightdb_core::changes::RowChange;
-use nightdb_core::driver::DbDriver;
+use nightdb_core::driver::{DbDriver, TransactionSession};
 use nightdb_core::mcp::McpLogEntry;
 use nightdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, QueryResult, SortDir, SortSpec, TableInfo,
@@ -64,6 +64,7 @@ pub enum AppEvent {
         driver: Arc<dyn DbDriver>,
         schema: DatabaseSchema,
         databases: Vec<String>,
+        database_sizes: std::collections::HashMap<String, u64>,
     },
     SessionFailed {
         key: SessionKey,
@@ -84,6 +85,17 @@ pub enum AppEvent {
         generation: u64,
         result: Result<Vec<QueryResult>, String>,
     },
+    TxStarted {
+        tab: u64,
+        generation: u64,
+        tx: Arc<dyn TransactionSession>,
+        result: Result<Vec<QueryResult>, String>,
+    },
+    TxFinished {
+        tab: u64,
+        commit: bool,
+        result: Result<(), String>,
+    },
     Applied {
         tab: u64,
         result: Result<u64, String>,
@@ -97,6 +109,10 @@ pub enum AppEvent {
     CatalogDatabasesIndexed {
         conn_id: String,
         databases: Vec<String>,
+    },
+    CatalogDatabaseSizesIndexed {
+        conn_id: String,
+        sizes: std::collections::HashMap<String, u64>,
     },
     /// Background catalog indexing fetched schema for one database.
     CatalogIndexed {
@@ -135,6 +151,12 @@ pub enum AppEvent {
         refresh_server: bool,
         dropped_database: Option<String>,
         result: Result<String, String>,
+    },
+    /// Progress update while dropping one or more databases.
+    DropDatabaseProgress {
+        status: String,
+        completed: usize,
+        total: usize,
     },
     /// Result of dropping one or more databases.
     DatabasesDropped {
@@ -740,6 +762,9 @@ pub struct QueryTab {
     pub completion: crate::editor::Completion,
     /// Selected character range and cursor of the editor.
     pub selection: Option<(usize, usize)>,
+    pub use_transaction: bool,
+    pub tx_session: Option<Arc<dyn TransactionSession>>,
+    pub tx_busy: bool,
     pub mongo_view: crate::mongo_view::MongoViewState,
 }
 
@@ -764,6 +789,9 @@ impl QueryTab {
             editor_height: 220.0,
             completion: Default::default(),
             selection: None,
+            use_transaction: false,
+            tx_session: None,
+            tx_busy: false,
             mongo_view: Default::default(),
         }
     }

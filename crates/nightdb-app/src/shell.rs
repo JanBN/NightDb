@@ -284,7 +284,97 @@ impl NightDbApp {
         }
     }
 
+    fn connected_query_targets(&self) -> Vec<dialogs::NewQueryTarget> {
+        let current = self.current_key();
+        let mut out = Vec::new();
+        for conn in &self.connections {
+            let ready_sessions: Vec<(&SessionKey, &Session)> = self
+                .sessions
+                .iter()
+                .filter(|(k, s)| {
+                    k.conn_id == conn.id && matches!(s.status, SessionStatus::Ready)
+                })
+                .collect();
+            if ready_sessions.is_empty() {
+                continue;
+            }
+            let mut seen_dbs: HashSet<String> = HashSet::new();
+            let mut all_dbs: Vec<String> = Vec::new();
+            for (k, s) in &ready_sessions {
+                if !k.database.is_empty() && seen_dbs.insert(k.database.clone()) {
+                    all_dbs.push(k.database.clone());
+                }
+                for db in &s.databases {
+                    if !db.is_empty() && seen_dbs.insert(db.clone()) {
+                        all_dbs.push(db.clone());
+                    }
+                }
+            }
+            if all_dbs.is_empty() {
+                let key = ready_sessions[0].0.clone();
+                let db_name = if conn.database.is_empty() {
+                    String::new()
+                } else {
+                    conn.database.clone()
+                };
+                out.push(dialogs::NewQueryTarget {
+                    is_current: current.as_ref() == Some(&key),
+                    is_connected: true,
+                    key,
+                    conn_name: conn.name.clone(),
+                    db_name,
+                    kind: conn.kind,
+                });
+            } else {
+                for db in all_dbs {
+                    let key = ready_sessions
+                        .iter()
+                        .find(|(k, _)| {
+                            k.database == db || (k.database.is_empty() && conn.database == db)
+                        })
+                        .map(|(k, _)| (*k).clone())
+                        .unwrap_or_else(|| SessionKey {
+                            conn_id: conn.id.clone(),
+                            database: db.clone(),
+                        });
+                    let is_connected = self
+                        .sessions
+                        .get(&key)
+                        .is_some_and(|s| matches!(s.status, SessionStatus::Ready));
+                    out.push(dialogs::NewQueryTarget {
+                        is_current: current.as_ref() == Some(&key),
+                        is_connected,
+                        key,
+                        conn_name: conn.name.clone(),
+                        db_name: db,
+                        kind: conn.kind,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     fn new_query(&mut self) {
+        let targets = self.connected_query_targets();
+        let connected_conns = targets
+            .iter()
+            .map(|t| &t.key.conn_id)
+            .collect::<HashSet<_>>()
+            .len();
+        if connected_conns > 1 {
+            self.new_query_picker = Some(dialogs::NewQueryPicker::new(targets));
+            return;
+        }
+        if let Some(target) = targets
+            .iter()
+            .find(|t| t.is_current)
+            .or_else(|| targets.iter().find(|t| t.is_connected))
+            .or_else(|| targets.first())
+        {
+            self.open_query(&target.key, None, String::new());
+            return;
+        }
         match self.current_key() {
             Some(key) => self.open_query(&key, None, String::new()),
             None => match self.connections.first() {
@@ -298,6 +388,20 @@ impl NightDbApp {
                 None => self.form = Some(ConnectionForm::new_connection()),
             },
         }
+    }
+
+    fn new_query_in_current_tab(&mut self, side: TabGroupSide) {
+        if let Some(key) = self
+            .tab_manager
+            .active_for(side, self.active_tab)
+            .and_then(|id| self.tabs.iter().find(|t| t.id() == id))
+            .and_then(|t| t.target())
+            .map(|tg| tg.key.clone())
+        {
+            self.open_query(&key, None, String::new());
+            return;
+        }
+        self.new_query();
     }
 
     pub(crate) fn new_query_designer(&mut self) {
@@ -648,7 +752,7 @@ impl NightDbApp {
             })
         });
         if let Some(id) = table {
-            if pressed(Modifiers::NONE, Key::F5) {
+            if !self.sidebar.sidebar_focused && pressed(Modifiers::NONE, Key::F5) {
                 self.reload(id, false);
             }
             if pressed(Modifiers::COMMAND, Key::S) {
@@ -1222,7 +1326,7 @@ impl NightDbApp {
             self.sidebar.selected_source = Some(db.clone());
         }
         if tab_out.new_query {
-            self.new_query();
+            self.new_query_in_current_tab(side);
         }
         if let Some(tab_id) = tab_out.duplicate_tab {
             self.duplicate_tab(tab_id);
@@ -2190,6 +2294,10 @@ impl NightDbApp {
                             key,
                             kind: cfg.kind,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2241,6 +2349,10 @@ impl NightDbApp {
                             keys,
                             kind: cfg.kind,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2270,6 +2382,10 @@ impl NightDbApp {
                             kind: cfg.kind,
                             table,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2289,6 +2405,10 @@ impl NightDbApp {
                             kind: cfg.kind,
                             table,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2308,6 +2428,10 @@ impl NightDbApp {
                             kind: cfg.kind,
                             table,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2333,6 +2457,10 @@ impl NightDbApp {
                             kind: cfg.kind,
                             table,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2357,6 +2485,10 @@ impl NightDbApp {
                             kind: cfg.kind,
                             routine,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2631,6 +2763,10 @@ impl NightDbApp {
                             table: table.name,
                             old_col,
                         },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
                     });
                 }
             }
@@ -2734,9 +2870,15 @@ impl NightDbApp {
             QueryAction::Cancel => {
                 if let Some(q) = self.query_mut(id) {
                     let driver = q.target.driver.clone();
+                    let tx = q.tx_session.clone();
                     self.cancel(driver);
+                    if let Some(tx) = tx {
+                        self.rt.spawn(async move { tx.cancel().await });
+                    }
                 }
             }
+            QueryAction::CommitTx => self.finish_query_tx(id, true),
+            QueryAction::RollbackTx => self.finish_query_tx(id, false),
             QueryAction::ShowInspector => self.inspector.open = true,
             QueryAction::Open => {
                 let kind = self
@@ -3368,6 +3510,14 @@ impl NightDbApp {
                 Some(true) => self.commit_review(),
                 Some(false) => self.review = None,
                 None => {}
+            }
+        }
+        if let Some(picker) = &mut self.new_query_picker {
+            if let Some(choice) = dialogs::new_query_picker_dialog(ctx, picker) {
+                self.new_query_picker = None;
+                if let Some(key) = choice {
+                    self.open_query(&key, None, String::new());
+                }
             }
         }
         self.confirm_dialog(ctx);
@@ -4177,85 +4327,129 @@ impl NightDbApp {
         if let Some(dlg) = &mut self.sql_prompt_dlg
             && let Some(res) = crate::db_admin_dialog::show_sql_prompt_dialog(ctx, dlg)
         {
-            let dlg = self.sql_prompt_dlg.take().unwrap();
-            if let Ok(stmts) = res {
-                let sql = stmts.join("\n");
-                match dlg.target {
-                    crate::db_admin_dialog::SqlPromptTarget::RenameDatabase { key, .. } => {
-                        let old_db = key.database.clone();
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Rename database {old_db}"),
-                            true,
-                            Some(old_db),
-                            true,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::DropDatabase { keys, kind } => {
-                        self.drop_sql_databases(keys, kind, dlg.checkbox_value);
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::RenameTable { key, table, .. } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Rename {}", table.name),
-                            false,
-                            None,
-                            false,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::DuplicateTable { key, table, .. } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Duplicate {}", table.name),
-                            false,
-                            None,
-                            false,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::TruncateTable { key, table, .. } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Truncate {}", table.name),
-                            false,
-                            None,
-                            false,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::DropTable { key, table, .. } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Drop {}", table.name),
-                            false,
-                            None,
-                            false,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::DropRoutine { key, routine, .. } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Drop {}", routine.name),
-                            false,
-                            None,
-                            false,
-                        );
-                    }
-                    crate::db_admin_dialog::SqlPromptTarget::RenameColumn {
-                        key, old_col, ..
-                    } => {
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Rename column {old_col}"),
-                            false,
-                            None,
-                            false,
-                        );
+            match res {
+                Err(()) => {
+                    self.sql_prompt_dlg = None;
+                }
+                Ok(stmts) => {
+                    if let crate::db_admin_dialog::SqlPromptTarget::DropDatabase { keys, kind } =
+                        &dlg.target
+                    {
+                        let keys = keys.clone();
+                        let kind = *kind;
+                        let force = dlg.checkbox_value;
+                        dlg.in_progress = true;
+                        dlg.error = None;
+                        dlg.progress = Some((0, keys.len()));
+                        dlg.status_message = Some(if keys.len() == 1 {
+                            format!("Closing sessions and dropping '{}'...", keys[0].database)
+                        } else {
+                            format!("Closing sessions and dropping {} databases...", keys.len())
+                        });
+                        self.drop_sql_databases(keys, kind, force);
+                    } else {
+                        let dlg = self.sql_prompt_dlg.take().unwrap();
+                        let sql = stmts.join("\n");
+                        match dlg.target {
+                            crate::db_admin_dialog::SqlPromptTarget::RenameDatabase {
+                                key, ..
+                            } => {
+                                let old_db = key.database.clone();
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Rename database {old_db}"),
+                                    true,
+                                    Some(old_db),
+                                    true,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::DropDatabase { .. } => {}
+                            crate::db_admin_dialog::SqlPromptTarget::RenameTable {
+                                key,
+                                table,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Rename {}", table.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::DuplicateTable {
+                                key,
+                                table,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Duplicate {}", table.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::TruncateTable {
+                                key,
+                                table,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Truncate {}", table.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::DropTable {
+                                key,
+                                table,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Drop {}", table.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::DropRoutine {
+                                key,
+                                routine,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Drop {}", routine.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::RenameColumn {
+                                key,
+                                old_col,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Rename column {old_col}"),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                        }
                     }
                 }
             }

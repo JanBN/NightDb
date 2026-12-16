@@ -32,6 +32,23 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Compact byte formatter without decimal places and with space thousands separators (e.g. `1 313 GB`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{} GB", format_thousands((b / GB).round() as u64))
+    } else if b >= MB {
+        format!("{} MB", format_thousands((b / MB).round() as u64))
+    } else if b >= KB {
+        format!("{} KB", format_thousands((b / KB).round() as u64))
+    } else {
+        format!("{} B", format_thousands(bytes))
+    }
+}
+
 fn sql_preview_box(ui: &mut Ui, sql: &str, p: Palette) {
     ui.add_space(Space::XS);
     ui.label(RichText::new("SQL Preview").size(TextSize::XS).color(p.text_dim));
@@ -652,6 +669,10 @@ pub struct SqlPromptDialog {
     pub danger: bool,
     pub submit_label: String,
     pub target: SqlPromptTarget,
+    pub in_progress: bool,
+    pub status_message: Option<String>,
+    pub progress: Option<(usize, usize)>,
+    pub error: Option<String>,
 }
 
 impl SqlPromptDialog {
@@ -740,15 +761,20 @@ pub fn show_sql_prompt_dialog(
         ui.add_space(Space::SM);
 
         if let Some(lbl) = &dlg.input_label {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(lbl).color(p.text_dim));
-                widgets::clearable_text_edit(ui, &mut dlg.input_value, Some(260.0), |te| te);
+            ui.add_enabled_ui(!dlg.in_progress, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(lbl).color(p.text_dim));
+                    widgets::clearable_text_edit(ui, &mut dlg.input_value, Some(260.0), |te| te);
+                });
             });
         }
 
         if let Some(cb_lbl) = &dlg.checkbox_label {
             ui.add_space(Space::XS);
-            ui.checkbox(&mut dlg.checkbox_value, cb_lbl);
+            ui.add_enabled(
+                !dlg.in_progress,
+                egui::Checkbox::new(&mut dlg.checkbox_value, cb_lbl),
+            );
         }
 
         let preview = dlg.preview_sql();
@@ -760,29 +786,74 @@ pub fn show_sql_prompt_dialog(
             }
         }
 
+        if dlg.in_progress {
+            ui.add_space(Space::SM);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(15.0));
+                let status = dlg
+                    .status_message
+                    .as_deref()
+                    .unwrap_or("Working...");
+                ui.label(RichText::new(status).size(TextSize::SM).color(p.text));
+            });
+            ui.add_space(Space::XS);
+            let bar = match dlg.progress {
+                Some((completed, total)) if total > 1 => {
+                    egui::ProgressBar::new(completed as f32 / total as f32)
+                        .animate(true)
+                        .text(format!("{completed} / {total}"))
+                }
+                _ => egui::ProgressBar::new(1.0)
+                    .animate(true)
+                    .text("Dropping..."),
+            };
+            ui.add(bar);
+        } else if let Some(err) = &dlg.error {
+            ui.add_space(Space::SM);
+            egui::Frame::new()
+                .fill(p.bg)
+                .stroke(egui::Stroke::new(1.0, p.deleted))
+                .corner_radius(Radius::SM)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).size(TextSize::SM).color(p.deleted));
+                });
+        }
+
         ui.add_space(Space::MD);
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_allowed =
+            !dlg.danger || matches!(dlg.target, SqlPromptTarget::DropDatabase { .. });
+        let enter = !dlg.in_progress
+            && enter_allowed
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let valid = preview.is_ok();
+            let valid = preview.is_ok() && !dlg.in_progress;
+            let submit_label = if dlg.in_progress {
+                "Dropping...".to_string()
+            } else {
+                dlg.submit_label.clone()
+            };
             let submit_clicked = if dlg.danger {
-                let btn = egui::Button::new(RichText::new(&dlg.submit_label).color(Color32::WHITE))
+                let btn = egui::Button::new(RichText::new(submit_label).color(Color32::WHITE))
                     .fill(p.danger_fill);
                 ui.add_enabled(valid, btn).clicked()
             } else {
-                ui.add_enabled(valid, egui::Button::new(&dlg.submit_label))
+                ui.add_enabled(valid, egui::Button::new(submit_label))
                     .clicked()
             };
-            if submit_clicked || (valid && enter && !dlg.danger) {
+            let cancel_clicked = ui
+                .add_enabled(!dlg.in_progress, egui::Button::new("Cancel"))
+                .clicked();
+            if cancel_clicked {
+                result = Some(Err(()));
+            } else if submit_clicked || (valid && enter) {
                 if let Ok(stmts) = preview {
                     result = Some(Ok(stmts));
                 }
             }
-            if ui.button("Cancel").clicked() {
-                result = Some(Err(()));
-            }
         });
     });
-    if modal.should_close() {
+    if !dlg.in_progress && modal.should_close() {
         result = Some(Err(()));
     }
     result
@@ -2312,4 +2383,23 @@ pub fn show_db_tools_dialog(
         action = Some(DbToolsAction::Close);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bytes_compact;
+
+    #[test]
+    fn compact_bytes_rounds_and_separates_thousands() {
+        assert_eq!(format_bytes_compact(0), "0 B");
+        assert_eq!(format_bytes_compact(1023), "1 023 B");
+        assert_eq!(format_bytes_compact(512 * 1024), "512 KB");
+        assert_eq!(format_bytes_compact(16 * 1024 * 1024), "16 MB");
+        // 1312.81 GB -> 1 313 GB
+        let gb_1312_81 = (1312.81_f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+        assert_eq!(format_bytes_compact(gb_1312_81), "1 313 GB");
+        // 49.69 GB -> 50 GB
+        let gb_49_69 = (49.69_f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+        assert_eq!(format_bytes_compact(gb_49_69), "50 GB");
+    }
 }

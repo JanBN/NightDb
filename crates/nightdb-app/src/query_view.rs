@@ -19,6 +19,8 @@ use crate::widgets::{self, Icon};
 pub enum QueryAction {
     Run(String),
     Cancel,
+    CommitTx,
+    RollbackTx,
     Open,
     Save { save_as: bool },
     ShowInspector,
@@ -137,6 +139,41 @@ fn toolbar(
             && tab.running.is_none()
         {
             actions.push(QueryAction::Run(sql_to_run(tab, true)));
+        }
+        if tab.target.kind.is_sql() {
+            ui.add_space(Space::XS);
+            let can_toggle = tab.tx_session.is_none() && tab.running.is_none() && !tab.tx_busy;
+            ui.add_enabled(
+                can_toggle,
+                egui::Checkbox::new(&mut tab.use_transaction, "Use transaction"),
+            )
+            .on_hover_text(
+                "Keep queries in an open transaction until you click Commit or Rollback.\nLeave unchecked for DDL like DROP DATABASE, CREATE DATABASE, or VACUUM.",
+            );
+            if tab.use_transaction {
+                let has_tx = tab.tx_session.is_some();
+                let can_finish = has_tx && tab.running.is_none() && !tab.tx_busy;
+                if ui
+                    .add_enabled_ui(can_finish, |ui| {
+                        widgets::filled_button(ui, Some(Icon::Check), "Commit", p.success_fill)
+                    })
+                    .inner
+                    .on_hover_text("Commit the active transaction")
+                    .clicked()
+                {
+                    actions.push(QueryAction::CommitTx);
+                }
+                if ui
+                    .add_enabled_ui(can_finish, |ui| {
+                        widgets::filled_button(ui, Some(Icon::Close), "Rollback", p.danger_fill)
+                    })
+                    .inner
+                    .on_hover_text("Rollback (revert) the active transaction")
+                    .clicked()
+                {
+                    actions.push(QueryAction::RollbackTx);
+                }
+            }
         }
         ui.add_space(Space::SM);
         if widgets::icon_text_button(ui, Icon::Folder, "Open", false, None).clicked() {

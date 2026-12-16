@@ -529,10 +529,11 @@ impl McpServerRuntime {
         };
 
         let args = params_obj.get("arguments").and_then(Value::as_object);
+        let reason = extract_reason(args);
         self.record_caller(&caller);
 
         match tool_name {
-            "get_available_servers" => self.tool_get_servers(id, &caller).await,
+            "get_available_servers" => self.tool_get_servers(id, &caller, reason).await,
             "list_databases" => {
                 let server_id = args
                     .and_then(|a| a.get("serverId"))
@@ -541,7 +542,7 @@ impl McpServerRuntime {
                 if server_id.trim().is_empty() {
                     return mcp_tool_err(id, "Parameter 'serverId' is required.");
                 }
-                self.tool_list_databases(id, &caller, server_id).await
+                self.tool_list_databases(id, &caller, server_id, reason).await
             }
             "list_tables" => {
                 let server_id = args
@@ -555,7 +556,7 @@ impl McpServerRuntime {
                 if server_id.trim().is_empty() {
                     return mcp_tool_err(id, "Parameter 'serverId' is required.");
                 }
-                self.tool_list_tables(id, &caller, server_id, database).await
+                self.tool_list_tables(id, &caller, server_id, database, reason).await
             }
             "execute_query" => {
                 let Some(args) = args else {
@@ -569,10 +570,6 @@ impl McpServerRuntime {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let database = args
                     .get("database")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let reason = args
-                    .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_string);
 
@@ -633,10 +630,13 @@ impl McpServerRuntime {
         database_name: &str,
         query_text: &str,
         reason: Option<String>,
+        escalation_note: Option<String>,
     ) -> Result<Option<String>, String> {
         let req_id = self.next_seq_id();
         let (tx, rx) = oneshot::channel();
-        let warning = kind.and_then(|k| dangerous_query_warning(k, query_text));
+        let warning = kind
+            .and_then(|k| dangerous_query_warning(k, query_text))
+            .or(escalation_note);
 
         let pending = PendingMcpRequest {
             id: req_id,
@@ -685,6 +685,7 @@ impl McpServerRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_entry(
         &self,
         caller: &McpCallerInfo,
@@ -693,6 +694,7 @@ impl McpServerRuntime {
         engine: &str,
         database_name: &str,
         query: &str,
+        reason: Option<String>,
         status: McpLogStatus,
         duration_ms: u64,
         result_preview: Option<String>,
@@ -709,6 +711,7 @@ impl McpServerRuntime {
             engine: engine.to_string(),
             database_name: database_name.to_string(),
             query: query.to_string(),
+            reason,
             status,
             duration_ms,
             result_preview,
@@ -717,7 +720,12 @@ impl McpServerRuntime {
         }));
     }
 
-    async fn tool_get_servers(&self, id: Option<&Value>, caller: &McpCallerInfo) -> String {
+    async fn tool_get_servers(
+        &self,
+        id: Option<&Value>,
+        caller: &McpCallerInfo,
+        reason: Option<String>,
+    ) -> String {
         let discovery_server = t!("mcp.server.discovery_server_label").into_owned();
         let discovery_query = t!("mcp.server.discovery_log_query").into_owned();
         let policy = self.current_policy();
@@ -732,12 +740,13 @@ impl McpServerRuntime {
                     None,
                     "-",
                     &t!("mcp.server.discovery_request_text"),
-                    Some(t!("mcp.server.discovery_reason").into_owned()),
+                    reason.clone(),
+                    None,
                 )
                 .await
             {
                 Ok(_) => McpLogStatus::Approved,
-                Err(reason) => {
+                Err(reject_reason) => {
                     self.log_entry(
                         caller,
                         "get_available_servers",
@@ -745,13 +754,14 @@ impl McpServerRuntime {
                         "NightDB",
                         "",
                         &discovery_query,
+                        reason,
                         McpLogStatus::Rejected,
                         0,
                         None,
                         0,
-                        Some(reason.clone()),
+                        Some(reject_reason.clone()),
                     );
-                    return mcp_tool_err(id, &reason);
+                    return mcp_tool_err(id, &reject_reason);
                 }
             }
         } else {
@@ -770,6 +780,7 @@ impl McpServerRuntime {
             "NightDB",
             "",
             &discovery_query,
+            reason,
             status,
             elapsed,
             Some(
@@ -792,6 +803,7 @@ impl McpServerRuntime {
         id: Option<&Value>,
         caller: &McpCallerInfo,
         server_id: &str,
+        reason: Option<String>,
     ) -> String {
         let Some(conn) = self.find_connection(server_id) else {
             return mcp_tool_err(
@@ -811,12 +823,13 @@ impl McpServerRuntime {
                     Some(conn.kind),
                     &conn.database,
                     "list_databases()",
-                    Some(t!("mcp.server.list_databases_reason").into_owned()),
+                    reason.clone(),
+                    None,
                 )
                 .await
             {
                 Ok(_) => McpLogStatus::Approved,
-                Err(reason) => {
+                Err(reject_reason) => {
                     self.log_entry(
                         caller,
                         "list_databases",
@@ -824,13 +837,14 @@ impl McpServerRuntime {
                         conn.kind.short_label(),
                         &conn.database,
                         "list_databases()",
+                        reason,
                         McpLogStatus::Rejected,
                         0,
                         None,
                         0,
-                        Some(reason.clone()),
+                        Some(reject_reason.clone()),
                     );
-                    return mcp_tool_err(id, &reason);
+                    return mcp_tool_err(id, &reject_reason);
                 }
             }
         } else {
@@ -859,6 +873,7 @@ impl McpServerRuntime {
                     conn.kind.short_label(),
                     &conn.database,
                     "list_databases()",
+                    reason,
                     status,
                     sw.elapsed().as_millis() as u64,
                     Some(json_text.clone()),
@@ -878,6 +893,7 @@ impl McpServerRuntime {
         caller: &McpCallerInfo,
         server_id: &str,
         database: Option<String>,
+        reason: Option<String>,
     ) -> String {
         let Some(mut conn) = self.find_connection(server_id) else {
             return mcp_tool_err(
@@ -900,12 +916,13 @@ impl McpServerRuntime {
                     Some(conn.kind),
                     &conn.database,
                     "list_tables()",
-                    Some(t!("mcp.server.list_tables_reason").into_owned()),
+                    reason.clone(),
+                    None,
                 )
                 .await
             {
                 Ok(_) => McpLogStatus::Approved,
-                Err(reason) => {
+                Err(reject_reason) => {
                     self.log_entry(
                         caller,
                         "list_tables",
@@ -913,13 +930,14 @@ impl McpServerRuntime {
                         conn.kind.short_label(),
                         &conn.database,
                         "list_tables()",
+                        reason,
                         McpLogStatus::Rejected,
                         0,
                         None,
                         0,
-                        Some(reason.clone()),
+                        Some(reject_reason.clone()),
                     );
-                    return mcp_tool_err(id, &reason);
+                    return mcp_tool_err(id, &reject_reason);
                 }
             }
         } else {
@@ -959,6 +977,7 @@ impl McpServerRuntime {
                     conn.kind.short_label(),
                     &conn.database,
                     "list_tables()",
+                    reason,
                     status,
                     sw.elapsed().as_millis() as u64,
                     Some(json_text.clone()),
@@ -979,7 +998,7 @@ impl McpServerRuntime {
         server_id: &str,
         query: &str,
         database: Option<String>,
-        mut reason: Option<String>,
+        reason: Option<String>,
     ) -> String {
         let Some(mut conn) = self.find_connection(server_id) else {
             return mcp_tool_err(
@@ -1013,6 +1032,7 @@ impl McpServerRuntime {
                 conn.kind.short_label(),
                 &db_name,
                 query,
+                reason,
                 McpLogStatus::Rejected,
                 0,
                 None,
@@ -1023,16 +1043,14 @@ impl McpServerRuntime {
         }
 
         let policy = self.current_policy();
+        let mut escalation_note: Option<String> = None;
         let should_auto_approve = match policy {
             McpApprovalPolicy::AutoApprove => true,
             McpApprovalPolicy::AutoApproveReadOnly => {
                 match is_safe_read_only_for_mcp(conn.kind, query) {
                     Ok(()) => true,
                     Err(why) => {
-                        reason = Some(match reason {
-                            Some(r) if !r.trim().is_empty() => format!("{r} ({why})"),
-                            _ => why,
-                        });
+                        escalation_note = Some(why);
                         false
                     }
                 }
@@ -1053,7 +1071,8 @@ impl McpServerRuntime {
                     Some(conn.kind),
                     &db_name,
                     query,
-                    reason,
+                    reason.clone(),
+                    escalation_note,
                 )
                 .await
             {
@@ -1069,6 +1088,7 @@ impl McpServerRuntime {
                         conn.kind.short_label(),
                         &db_name,
                         query,
+                        reason,
                         McpLogStatus::Rejected,
                         0,
                         None,
@@ -1097,6 +1117,7 @@ impl McpServerRuntime {
                 conn.kind.short_label(),
                 &db_name,
                 &final_query,
+                reason,
                 McpLogStatus::Rejected,
                 0,
                 None,
@@ -1118,6 +1139,7 @@ impl McpServerRuntime {
                     conn.kind.short_label(),
                     &db_name,
                     &final_query,
+                    reason,
                     McpLogStatus::Error,
                     0,
                     None,
@@ -1185,6 +1207,7 @@ impl McpServerRuntime {
                     conn.kind.short_label(),
                     &db_name,
                     &final_query,
+                    reason,
                     approved_status,
                     elapsed,
                     Some(json_text.clone()),
@@ -1201,6 +1224,7 @@ impl McpServerRuntime {
                     conn.kind.short_label(),
                     &db_name,
                     &final_query,
+                    reason,
                     err_status,
                     elapsed,
                     None,
@@ -1211,6 +1235,19 @@ impl McpServerRuntime {
             }
         }
     }
+}
+
+fn extract_reason(args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let args = args?;
+    for key in ["reason", "requestReason", "requestDescription", "description"] {
+        if let Some(val) = args.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 async fn write_http_response<W: AsyncWriteExt + Unpin>(

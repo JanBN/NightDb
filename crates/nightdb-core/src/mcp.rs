@@ -235,6 +235,8 @@ pub struct McpLogEntry {
     pub engine: String,
     pub database_name: String,
     pub query: String,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub status: McpLogStatus,
     pub duration_ms: u64,
     pub result_preview: Option<String>,
@@ -474,7 +476,12 @@ pub fn mcp_tools_list() -> Value {
                 "description": "Returns all configured database connections registered in NightDB (SQLite, PostgreSQL, MySQL, MSSQL, MongoDB) along with already-loaded database names in 'databases' to avoid extra list_databases roundtrips. When 'databases' is empty for a server, 'databasesNote' indicates that database names can be fetched on demand via list_databases(serverId). Does not expose credentials.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": "Brief explanation of why you need to inspect available database servers (e.g. 'Find the staging Postgres connection for order debugging'). Displayed to the human approver and recorded in the audit log."
+                        }
+                    },
                     "required": []
                 }
             },
@@ -487,9 +494,13 @@ pub fn mcp_tools_list() -> Value {
                         "serverId": {
                             "type": "string",
                             "description": "The ID or name of the target server as returned by get_available_servers."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Concise human-readable reason explaining why you need to list databases on this server (e.g. 'Locate the reporting database to inspect invoice tables'). Displayed to the human approver and recorded in the audit log."
                         }
                     },
-                    "required": ["serverId"]
+                    "required": ["serverId", "reason"]
                 }
             },
             {
@@ -505,9 +516,13 @@ pub fn mcp_tools_list() -> Value {
                         "database": {
                             "type": "string",
                             "description": "Optional database name overriding the server's default database."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Concise human-readable reason explaining why you need to list tables/collections (e.g. 'Find table names and column types for user orders'). Displayed to the human approver and recorded in the audit log."
                         }
                     },
-                    "required": ["serverId"]
+                    "required": ["serverId", "reason"]
                 }
             },
             {
@@ -530,10 +545,10 @@ pub fn mcp_tools_list() -> Value {
                         },
                         "reason": {
                             "type": "string",
-                            "description": "Optional explanation of why you need this data or query run. Displayed to the human approver in the NightDB UI."
+                            "description": "Concise human-readable explanation of why you need this data or query run, referencing the user's goal (e.g. 'Check failed orders from today for ticket #123'). Displayed to the human approver and recorded in the audit log."
                         }
                     },
-                    "required": ["serverId", "query"]
+                    "required": ["serverId", "query", "reason"]
                 }
             }
         ]
@@ -702,5 +717,26 @@ mod tests {
                 "meta": { "active": true }
             }])
         );
+    }
+
+    #[test]
+    fn mcp_tools_list_includes_reason_on_all_tools() {
+        let list = mcp_tools_list();
+        let tools = list["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                tool["inputSchema"]["properties"]["reason"].is_object(),
+                "tool {name} should define 'reason' property"
+            );
+            let req = tool["inputSchema"]["required"].as_array().unwrap();
+            if name != "get_available_servers" {
+                assert!(
+                    req.iter().any(|v| v.as_str() == Some("reason")),
+                    "tool {name} should require 'reason' in schema"
+                );
+            }
+        }
     }
 }

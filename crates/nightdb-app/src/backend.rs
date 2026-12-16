@@ -152,16 +152,23 @@ impl NightDbApp {
         self.spawn(async move {
             match driver.list_schema().await {
                 Ok(schema) => {
-                    let databases = if list_databases {
-                        driver.list_databases().await.unwrap_or_default()
+                    let (databases, database_sizes) = if list_databases {
+                        let dbs = driver.list_databases().await.unwrap_or_default();
+                        let sizes = if dbs.is_empty() {
+                            std::collections::HashMap::new()
+                        } else {
+                            driver.list_database_sizes().await.unwrap_or_default()
+                        };
+                        (dbs, sizes)
                     } else {
-                        Vec::new()
+                        (Vec::new(), std::collections::HashMap::new())
                     };
                     AppEvent::SessionReady {
                         key,
                         driver,
                         schema,
                         databases,
+                        database_sizes,
                     }
                 }
                 Err(e) => AppEvent::SessionFailed {
@@ -664,6 +671,14 @@ impl NightDbApp {
                         conn_id: cid.clone(),
                         databases: dbs.clone(),
                     });
+                    if let Ok(sizes) = driver.list_database_sizes().await
+                        && !sizes.is_empty()
+                    {
+                        let _ = tx.send(AppEvent::CatalogDatabaseSizesIndexed {
+                            conn_id: cid.clone(),
+                            sizes,
+                        });
+                    }
                     ctx.request_repaint();
                     dbs
                 }
@@ -980,14 +995,19 @@ impl NightDbApp {
         if sql.trim().is_empty() {
             return;
         }
-        let Some((conn_id, kind, read_only, driver)) = self.query_mut(id).map(|tab| {
-            (
-                tab.target.key.conn_id.clone(),
-                tab.target.kind,
-                tab.target.read_only,
-                tab.target.driver.clone(),
-            )
-        }) else {
+        let Some((conn_id, tab_db, kind, read_only, driver, use_transaction, tx_session)) =
+            self.query_mut(id).map(|tab| {
+                (
+                    tab.target.key.conn_id.clone(),
+                    tab.target.key.database.clone(),
+                    tab.target.kind,
+                    tab.target.read_only,
+                    tab.target.driver.clone(),
+                    tab.use_transaction,
+                    tab.tx_session.clone(),
+                )
+            })
+        else {
             return;
         };
         let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
@@ -1011,14 +1031,115 @@ impl NightDbApp {
         tab.console_logs.clear();
         let generation = tab.generation;
         self.history.push(&connection, &sql);
+        if use_transaction {
+            if let Some(tx) = tx_session {
+                self.spawn(async move {
+                    let result = tx
+                        .execute(&sql, MAX_QUERY_ROWS)
+                        .await
+                        .map_err(|e| e.to_string());
+                    AppEvent::Script {
+                        tab: id,
+                        generation,
+                        result,
+                    }
+                });
+            } else {
+                self.spawn(async move {
+                    match driver.begin_transaction().await {
+                        Ok(tx) => {
+                            let result = tx
+                                .execute(&sql, MAX_QUERY_ROWS)
+                                .await
+                                .map_err(|e| e.to_string());
+                            AppEvent::TxStarted {
+                                tab: id,
+                                generation,
+                                tx,
+                                result,
+                            }
+                        }
+                        Err(e) => AppEvent::Script {
+                            tab: id,
+                            generation,
+                            result: Err(e.to_string()),
+                        },
+                    }
+                });
+            }
+        } else {
+            let drop_dbs = nightdb_core::sql::extract_drop_database_names(&sql, kind);
+            let mut exec_driver = driver;
+            let drivers_to_close = if !drop_dbs.is_empty() {
+                let effective_tab_db = if tab_db.is_empty() {
+                    self.config(&conn_id)
+                        .map(|c| c.database.clone())
+                        .unwrap_or_default()
+                } else {
+                    tab_db.clone()
+                };
+                if drop_dbs.iter().any(|d| d == &effective_tab_db)
+                    && let Ok(admin_driver) = self.driver_for_admin_db_op(&conn_id)
+                {
+                    exec_driver = admin_driver;
+                }
+                self.disconnect_database_sessions(&conn_id, &drop_dbs)
+            } else {
+                Vec::new()
+            };
+            self.spawn(async move {
+                let had_local = !drivers_to_close.is_empty();
+                if had_local {
+                    for d in &drivers_to_close {
+                        d.close().await;
+                    }
+                    drop(drivers_to_close);
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                let mut result = exec_driver
+                    .execute_script(&sql, MAX_QUERY_ROWS)
+                    .await
+                    .map_err(|e| e.to_string());
+                let max_retries = if had_local { 6 } else { 0 };
+                let mut attempt = 0;
+                while let Err(ref e) = result
+                    && attempt < max_retries
+                    && e.contains("is being accessed")
+                {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    result = exec_driver
+                        .execute_script(&sql, MAX_QUERY_ROWS)
+                        .await
+                        .map_err(|e| e.to_string());
+                }
+                AppEvent::Script {
+                    tab: id,
+                    generation,
+                    result,
+                }
+            });
+        }
+    }
+
+    pub fn finish_query_tx(&mut self, id: u64, commit: bool) {
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        let Some(tx) = tab.tx_session.clone() else {
+            return;
+        };
+        tab.tx_busy = true;
         self.spawn(async move {
-            let result = driver
-                .execute_script(&sql, MAX_QUERY_ROWS)
-                .await
-                .map_err(|e| e.to_string());
-            AppEvent::Script {
+            let result = if commit {
+                tx.commit().await
+            } else {
+                tx.rollback().await
+            }
+            .map_err(|e| e.to_string());
+            AppEvent::TxFinished {
                 tab: id,
-                generation,
+                commit,
                 result,
             }
         });
@@ -1096,7 +1217,8 @@ impl NightDbApp {
                     driver,
                     schema,
                     databases,
-                } => self.session_ready(key, driver, schema, databases),
+                    database_sizes,
+                } => self.session_ready(key, driver, schema, databases, database_sizes),
                 AppEvent::SessionFailed { key, error } => {
                     self.log(&format!("Connect {}", key.database), 0, error.clone(), true);
                     self.pending_opens.retain(|(k, _)| k != &key);
@@ -1125,6 +1247,20 @@ impl NightDbApp {
                     self.sync_mcp_databases();
                     self.rt.spawn_blocking(move || {
                         crate::catalog::save_databases(&conn_id, &databases);
+                    });
+                }
+                AppEvent::CatalogDatabaseSizesIndexed { conn_id, sizes } => {
+                    for (db, &bytes) in &sizes {
+                        self.catalog.database_sizes.insert(
+                            SessionKey {
+                                conn_id: conn_id.clone(),
+                                database: db.clone(),
+                            },
+                            bytes,
+                        );
+                    }
+                    self.rt.spawn_blocking(move || {
+                        crate::catalog::save_database_sizes(&conn_id, &sizes);
                     });
                 }
                 AppEvent::CatalogIndexed { key, schema } => {
@@ -1162,6 +1298,65 @@ impl NightDbApp {
                     generation,
                     result,
                 } => self.script_done(tab, generation, result),
+                AppEvent::TxStarted {
+                    tab,
+                    generation,
+                    tx,
+                    result,
+                } => {
+                    let keep = self
+                        .query_mut(tab)
+                        .is_some_and(|q| q.generation == generation);
+                    if keep {
+                        if let Some(q) = self.query_mut(tab) {
+                            q.tx_session = Some(tx);
+                        }
+                        self.script_done(tab, generation, result);
+                    } else {
+                        self.rt.spawn(async move {
+                            let _ = tx.rollback().await;
+                        });
+                    }
+                }
+                AppEvent::TxFinished {
+                    tab,
+                    commit,
+                    result,
+                } => {
+                    if let Some(q) = self.query_mut(tab) {
+                        q.tx_busy = false;
+                        match &result {
+                            Ok(()) => {
+                                q.tx_session = None;
+                                let msg = if commit {
+                                    "Transaction committed."
+                                } else {
+                                    "Transaction rolled back."
+                                };
+                                q.messages.push((false, msg.to_string()));
+                                self.log(if commit { "COMMIT" } else { "ROLLBACK" }, 0, msg.to_string(), false);
+                                self.toast(false, msg.to_string());
+                            }
+                            Err(e) => {
+                                if !commit {
+                                    q.tx_session = None;
+                                }
+                                let err_msg = format!(
+                                    "{} failed: {e}",
+                                    if commit { "Commit" } else { "Rollback" }
+                                );
+                                q.messages.push((true, err_msg.clone()));
+                                self.log(
+                                    if commit { "COMMIT" } else { "ROLLBACK" },
+                                    0,
+                                    err_msg.clone(),
+                                    true,
+                                );
+                                self.toast(true, err_msg);
+                            }
+                        }
+                    }
+                }
                 AppEvent::Applied { tab, result } => {
                     if let Some(t) = self.table_mut(tab) {
                         t.committing = false;
@@ -1337,6 +1532,23 @@ impl NightDbApp {
                             self.tabs.retain(|t| t.session_key() != Some(&drop_key));
                             self.tab_manager
                                 .reconcile_groups(&self.tabs, &mut self.active_tab);
+                            self.catalog.schemas.remove(&drop_key);
+                            if let Some(dbs) = self.catalog.databases.get_mut(&key.conn_id) {
+                                dbs.retain(|d| d != &dropped_db);
+                                let cid = key.conn_id.clone();
+                                let updated = dbs.clone();
+                                self.rt.spawn_blocking(move || {
+                                    crate::catalog::save_databases(&cid, &updated);
+                                });
+                            }
+                            let server_key = SessionKey {
+                                conn_id: key.conn_id.clone(),
+                                database: String::new(),
+                            };
+                            if let Some(server_session) = self.sessions.get_mut(&server_key) {
+                                server_session.databases.retain(|d| d != &dropped_db);
+                            }
+                            self.sync_mcp_databases();
                         }
                         if refresh_server {
                             let server_key = SessionKey {
@@ -1355,6 +1567,18 @@ impl NightDbApp {
                         self.toast(true, err);
                     }
                 },
+                AppEvent::DropDatabaseProgress {
+                    status,
+                    completed,
+                    total,
+                } => {
+                    if let Some(dlg) = &mut self.sql_prompt_dlg
+                        && dlg.in_progress
+                    {
+                        dlg.status_message = Some(status);
+                        dlg.progress = Some((completed, total));
+                    }
+                }
                 AppEvent::DatabasesDropped {
                     conn_id,
                     dropped,
@@ -1371,19 +1595,40 @@ impl NightDbApp {
                         if self.sidebar.selected_source.as_ref() == Some(&drop_key) {
                             self.sidebar.selected_source = None;
                         }
+                        self.catalog.schemas.remove(&drop_key);
                     }
                     if !dropped.is_empty() {
                         self.tab_manager
                             .reconcile_groups(&self.tabs, &mut self.active_tab);
+                        if let Some(dbs) = self.catalog.databases.get_mut(&conn_id) {
+                            dbs.retain(|d| !dropped.contains(d));
+                            let cid = conn_id.clone();
+                            let updated = dbs.clone();
+                            self.rt.spawn_blocking(move || {
+                                crate::catalog::save_databases(&cid, &updated);
+                            });
+                        }
                         let server_key = SessionKey {
                             conn_id: conn_id.clone(),
                             database: String::new(),
                         };
+                        if let Some(server_session) = self.sessions.get_mut(&server_key) {
+                            server_session.databases.retain(|d| !dropped.contains(d));
+                        }
+                        self.sync_mcp_databases();
                         if self.sessions.contains_key(&server_key) {
                             self.connect(server_key);
                         }
                     }
                     if errors.is_empty() {
+                        if let Some(dlg) = &self.sql_prompt_dlg
+                            && matches!(
+                                dlg.target,
+                                crate::db_admin_dialog::SqlPromptTarget::DropDatabase { .. }
+                            )
+                        {
+                            self.sql_prompt_dlg = None;
+                        }
                         let msg = if dropped.len() == 1 {
                             format!("Drop database {} succeeded.", dropped[0])
                         } else {
@@ -1396,6 +1641,18 @@ impl NightDbApp {
                             .iter()
                             .map(|(db, e)| format!("{db}: {e}"))
                             .collect();
+                        if let Some(dlg) = &mut self.sql_prompt_dlg
+                            && let crate::db_admin_dialog::SqlPromptTarget::DropDatabase {
+                                keys,
+                                ..
+                            } = &mut dlg.target
+                        {
+                            keys.retain(|k| !dropped.contains(&k.database));
+                            dlg.in_progress = false;
+                            dlg.status_message = None;
+                            dlg.progress = None;
+                            dlg.error = Some(err_list.join("\n"));
+                        }
                         let msg = if dropped.is_empty() {
                             format!("Failed to drop database(s): {}", err_list.join("; "))
                         } else {
@@ -1489,6 +1746,7 @@ impl NightDbApp {
         driver: std::sync::Arc<dyn nightdb_core::driver::DbDriver>,
         schema: nightdb_core::model::DatabaseSchema,
         databases: Vec<String>,
+        database_sizes: std::collections::HashMap<String, u64>,
     ) {
         let schema_raw = schema;
         let schema = std::sync::Arc::new(schema_raw.clone());
@@ -1505,10 +1763,20 @@ impl NightDbApp {
             self.catalog
                 .databases
                 .insert(key.conn_id.clone(), databases.clone());
+            for (db, &bytes) in &database_sizes {
+                self.catalog.database_sizes.insert(
+                    SessionKey {
+                        conn_id: key.conn_id.clone(),
+                        database: db.clone(),
+                    },
+                    bytes,
+                );
+            }
             self.sync_mcp_databases();
             let cid = key.conn_id.clone();
             self.rt.spawn_blocking(move || {
                 crate::catalog::save_databases(&cid, &databases);
+                crate::catalog::save_database_sizes(&cid, &database_sizes);
             });
         }
         self.catalog.schemas.insert(key.clone(), schema.clone());
@@ -2183,35 +2451,74 @@ impl NightDbApp {
             }
         };
         let db_names: Vec<String> = keys.iter().map(|k| k.database.clone()).collect();
-        let disconnected_local = self.disconnect_database_sessions(&conn_id, &db_names);
-        self.spawn(async move {
+        let drivers_to_close = self.disconnect_database_sessions(&conn_id, &db_names);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let total = db_names.len();
+            let send_progress = |status: String, completed: usize| {
+                let _ = tx.send(AppEvent::DropDatabaseProgress {
+                    status,
+                    completed,
+                    total,
+                });
+                ctx.request_repaint();
+            };
+
+            let had_local = !drivers_to_close.is_empty();
+            if had_local {
+                send_progress("Closing active NightDB connections...".to_string(), 0);
+                for d in &drivers_to_close {
+                    d.close().await;
+                }
+                drop(drivers_to_close);
+                // Give the server backend a moment to tear down the closed socket.
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+
             let mut dropped = Vec::new();
             let mut errors = Vec::new();
-            for db_name in db_names {
+            let max_retries = if had_local { 8 } else { 3 };
+            for (idx, db_name) in db_names.into_iter().enumerate() {
+                send_progress(format!("Dropping database '{db_name}'..."), idx);
                 match nightdb_core::db_admin::build_drop_database_sql(kind, &db_name, force) {
                     Ok(sql) => {
                         let mut res = driver.execute_script(&sql, 100).await;
-                        if let Err(ref e) = res
-                            && disconnected_local
+                        let mut attempt = 0;
+                        while let Err(ref e) = res
+                            && attempt < max_retries
                             && e.to_string().contains("is being accessed")
                         {
-                            // Wait briefly for the server backend to finish tearing down the closed socket.
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            attempt += 1;
+                            send_progress(
+                                format!(
+                                    "Waiting for connections to '{db_name}' to close ({attempt}/{max_retries})..."
+                                ),
+                                idx,
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             res = driver.execute_script(&sql, 100).await;
                         }
                         match res {
-                            Ok(_) => dropped.push(db_name),
+                            Ok(_) => {
+                                dropped.push(db_name);
+                                send_progress(
+                                    format!("Dropped {}/{total} database(s)...", idx + 1),
+                                    idx + 1,
+                                );
+                            }
                             Err(e) => errors.push((db_name, e.to_string())),
                         }
                     }
                     Err(e) => errors.push((db_name, e)),
                 }
             }
-            AppEvent::DatabasesDropped {
+            let _ = tx.send(AppEvent::DatabasesDropped {
                 conn_id,
                 dropped,
                 errors,
-            }
+            });
+            ctx.request_repaint();
         });
     }
 
@@ -2269,21 +2576,32 @@ impl NightDbApp {
                 return;
             }
         };
-        let disconnected_local = if use_maintenance_db
+        let drivers_to_close = if use_maintenance_db
             && let Some(ref db_name) = dropped_database
         {
             self.disconnect_database_sessions(&key.conn_id, std::slice::from_ref(db_name))
         } else {
-            false
+            Vec::new()
         };
         let desc = description.clone();
         self.spawn(async move {
+            let had_local = !drivers_to_close.is_empty();
+            if had_local {
+                for d in &drivers_to_close {
+                    d.close().await;
+                }
+                drop(drivers_to_close);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             let mut exec_res = driver.execute_script(&sql, 100).await;
-            if let Err(ref e) = exec_res
-                && disconnected_local
+            let mut attempt = 0;
+            while let Err(ref e) = exec_res
+                && had_local
+                && attempt < 5
                 && e.to_string().contains("is being accessed")
             {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 exec_res = driver.execute_script(&sql, 100).await;
             }
             let res = exec_res
@@ -2499,36 +2817,52 @@ impl NightDbApp {
         create_driver(&cfg).map_err(|e| e.to_string())
     }
 
-    /// Disconnect any open NightDB sessions targeting the given databases so
-    /// server-side DROP/RENAME DATABASE commands are not blocked by our own pool.
-    fn disconnect_database_sessions(&mut self, conn_id: &str, db_names: &[String]) -> bool {
-        let mut removed = false;
+    /// Disconnect any open NightDB sessions and tab drivers targeting the given
+    /// databases so server-side DROP/RENAME DATABASE commands are not blocked by our own pool.
+    fn disconnect_database_sessions(
+        &mut self,
+        conn_id: &str,
+        db_names: &[String],
+    ) -> Vec<std::sync::Arc<dyn nightdb_core::driver::DbDriver>> {
+        let mut drivers = Vec::new();
         for db in db_names {
             let db_key = SessionKey {
                 conn_id: conn_id.to_string(),
                 database: db.clone(),
             };
-            if self.sessions.remove(&db_key).is_some() {
-                removed = true;
+            if let Some(session) = self.sessions.remove(&db_key) {
+                drivers.push(session.driver);
             }
         }
-        if let Some(cfg) = self.resolved_config(conn_id) {
+        let server_matches = if let Some(cfg) = self.resolved_config(conn_id) {
             let default_db = if cfg.database.is_empty() && cfg.kind == DbKind::Postgres {
                 cfg.username.as_str()
             } else {
                 cfg.database.as_str()
             };
-            if !default_db.is_empty() && db_names.iter().any(|db| db == default_db) {
-                let server_key = SessionKey {
-                    conn_id: conn_id.to_string(),
-                    database: String::new(),
-                };
-                if self.sessions.remove(&server_key).is_some() {
-                    removed = true;
-                }
+            !default_db.is_empty() && db_names.iter().any(|db| db == default_db)
+        } else {
+            false
+        };
+        if server_matches {
+            let server_key = SessionKey {
+                conn_id: conn_id.to_string(),
+                database: String::new(),
+            };
+            if let Some(session) = self.sessions.remove(&server_key) {
+                drivers.push(session.driver);
             }
         }
-        removed
+        for tab in &self.tabs {
+            if let Some(target) = tab.target()
+                && target.key.conn_id == conn_id
+                && (db_names.iter().any(|db| db == &target.key.database)
+                    || (server_matches && target.key.database.is_empty()))
+            {
+                drivers.push(target.driver.clone());
+            }
+        }
+        drivers
     }
 
     fn driver_for_admin_db_op(

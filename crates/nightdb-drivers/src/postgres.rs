@@ -11,7 +11,9 @@ use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage};
 
 use nightdb_core::changes::{RowChange, change_sql};
-use nightdb_core::driver::{DbDriver, DbError, DbResult, quote_ident, quote_table};
+use nightdb_core::driver::{
+    DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
+};
 use nightdb_core::filter::{SqlParam, compile_table_where};
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
@@ -192,10 +194,26 @@ impl PostgresDriver {
         sql: &str,
         max_rows: usize,
     ) -> DbResult<Vec<QueryResult>> {
-        // Column types are only available for a single statement.
-        let types: Vec<String> = if split_statements(sql, DbKind::Postgres).len() == 1 {
-            client
-                .prepare(sql)
+        run_pg_script(client, sql, max_rows).await
+    }
+}
+
+async fn run_pg_script(
+    client: &Client,
+    sql: &str,
+    max_rows: usize,
+) -> DbResult<Vec<QueryResult>> {
+        let ranges = split_statements(sql, DbKind::Postgres);
+        let statements: Vec<&str> = if ranges.is_empty() {
+            vec![sql]
+        } else {
+            ranges.into_iter().map(|r| &sql[r]).collect()
+        };
+
+        let mut results = Vec::new();
+        for statement in statements {
+            let types: Vec<String> = client
+                .prepare(statement)
                 .await
                 .map(|s| {
                     s.columns()
@@ -203,67 +221,66 @@ impl PostgresDriver {
                         .map(|c| c.type_().name().to_string())
                         .collect()
                 })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+                .unwrap_or_default();
 
-        let mut start = Instant::now();
-        let stream = client.simple_query_raw(sql).await.map_err(pg_error)?;
-        futures_util::pin_mut!(stream);
-        let mut results = Vec::new();
-        let mut current: Option<QueryResult> = None;
-        while let Some(message) = stream.try_next().await.map_err(pg_error)? {
-            match message {
-                SimpleQueryMessage::RowDescription(columns) => {
-                    current = Some(QueryResult {
-                        columns: columns
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| {
-                                ColumnInfo::named(
-                                    c.name(),
-                                    types.get(i).cloned().unwrap_or_default(),
-                                )
-                            })
-                            .collect(),
-                        ..Default::default()
-                    });
-                }
-                SimpleQueryMessage::Row(row) => {
-                    if let Some(result) = current.as_mut() {
-                        if result.rows.len() >= max_rows {
-                            result.truncated = true;
-                        } else {
-                            let cells = (0..row.len())
-                                .map(|i| {
-                                    let class = result
-                                        .columns
-                                        .get(i)
-                                        .map_or(TypeClass::Other, |c| c.class());
-                                    cell(row.get(i), class)
+            let mut start = Instant::now();
+            let stream = client
+                .simple_query_raw(statement)
+                .await
+                .map_err(pg_error)?;
+            futures_util::pin_mut!(stream);
+            let mut current: Option<QueryResult> = None;
+            while let Some(message) = stream.try_next().await.map_err(pg_error)? {
+                match message {
+                    SimpleQueryMessage::RowDescription(columns) => {
+                        current = Some(QueryResult {
+                            columns: columns
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    ColumnInfo::named(
+                                        c.name(),
+                                        types.get(i).cloned().unwrap_or_default(),
+                                    )
                                 })
-                                .collect();
-                            result.rows.push(cells);
+                                .collect(),
+                            ..Default::default()
+                        });
+                    }
+                    SimpleQueryMessage::Row(row) => {
+                        if let Some(result) = current.as_mut() {
+                            if result.rows.len() >= max_rows {
+                                result.truncated = true;
+                            } else {
+                                let cells = (0..row.len())
+                                    .map(|i| {
+                                        let class = result
+                                            .columns
+                                            .get(i)
+                                            .map_or(TypeClass::Other, |c| c.class());
+                                        cell(row.get(i), class)
+                                    })
+                                    .collect();
+                                result.rows.push(cells);
+                            }
                         }
                     }
+                    SimpleQueryMessage::CommandComplete(n) => {
+                        let mut result = current.take().unwrap_or_else(|| QueryResult {
+                            affected_rows: Some(n),
+                            ..Default::default()
+                        });
+                        result.elapsed_ms = start.elapsed().as_millis();
+                        result.executed_sql = Some(statement.to_string());
+                        start = Instant::now();
+                        results.push(result);
+                    }
+                    _ => {}
                 }
-                SimpleQueryMessage::CommandComplete(n) => {
-                    let mut result = current.take().unwrap_or_else(|| QueryResult {
-                        affected_rows: Some(n),
-                        ..Default::default()
-                    });
-                    result.elapsed_ms = start.elapsed().as_millis();
-                    result.executed_sql = Some(sql.to_string());
-                    start = Instant::now();
-                    results.push(result);
-                }
-                _ => {}
             }
         }
         Ok(results)
     }
-}
 
 const SYSTEM_SCHEMAS: &str =
     "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'";
@@ -285,6 +302,35 @@ impl DbDriver for PostgresDriver {
             .await
             .map_err(pg_error)?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn list_database_sizes(&self) -> DbResult<std::collections::HashMap<String, u64>> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT datname::text, \
+                        CASE WHEN has_database_privilege(datname, 'CONNECT') \
+                             THEN pg_database_size(datname)::bigint \
+                             ELSE NULL \
+                        END \
+                 FROM pg_database \
+                 WHERE datallowconn AND NOT datistemplate",
+                &[],
+            )
+            .await
+            .map_err(pg_error)?;
+        let mut sizes = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            let name: String = r.get(0);
+            let bytes: Option<i64> = r.get(1);
+            if let Some(b) = bytes
+                && b >= 0
+            {
+                sizes.insert(name, b as u64);
+            }
+        }
+        Ok(sizes)
     }
 
     async fn list_schema(&self) -> DbResult<DatabaseSchema> {
@@ -532,10 +578,44 @@ impl DbDriver for PostgresDriver {
     }
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        self.execute_script_with_tx(sql, max_rows, false).await
+    }
+
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
         // A private session: an unfinished transaction cannot leak into browsing.
         let client = self.connect().await?;
         self.track(&client);
-        self.script(&client, sql, max_rows).await
+        if use_transaction {
+            client.batch_execute("BEGIN").await.map_err(pg_error)?;
+            match self.script(&client, sql, max_rows).await {
+                Ok(results) => {
+                    client.batch_execute("COMMIT").await.map_err(pg_error)?;
+                    Ok(results)
+                }
+                Err(e) => {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    Err(e)
+                }
+            }
+        } else {
+            self.script(&client, sql, max_rows).await
+        }
+    }
+
+    async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {
+        let client = self.connect().await?;
+        let cancel_token = client.cancel_token();
+        client.batch_execute("BEGIN").await.map_err(pg_error)?;
+        Ok(Arc::new(PostgresTxSession {
+            client: tokio::sync::Mutex::new(Some(client)),
+            cancel_token,
+            tls: self.tls.is_some(),
+        }))
     }
 
     async fn apply_changes(
@@ -639,6 +719,62 @@ impl DbDriver for PostgresDriver {
                 Some(tls) => token.cancel_query(tls.clone()).await,
                 None => token.cancel_query(NoTls).await,
             };
+        }
+    }
+
+    async fn close(&self) {
+        self.cancel().await;
+        let client = self.browse.lock().await.take();
+        drop(client);
+    }
+}
+
+struct PostgresTxSession {
+    client: tokio::sync::Mutex<Option<Client>>,
+    cancel_token: CancelToken,
+    tls: bool,
+}
+
+#[async_trait]
+impl TransactionSession for PostgresTxSession {
+    async fn execute(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let guard = self.client.lock().await;
+        let client = guard
+            .as_ref()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        run_pg_script(client, sql, max_rows).await
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        client.batch_execute("COMMIT").await.map_err(pg_error)
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        let Some(client) = self.client.lock().await.take() else {
+            return Ok(());
+        };
+        client.batch_execute("ROLLBACK").await.map_err(pg_error)
+    }
+
+    async fn cancel(&self) {
+        if self.tls {
+            if let Ok(connector) = native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .build()
+            {
+                let _ = self
+                    .cancel_token
+                    .cancel_query(postgres_native_tls::MakeTlsConnector::new(connector))
+                    .await;
+            }
+        } else {
+            let _ = self.cancel_token.cancel_query(NoTls).await;
         }
     }
 }

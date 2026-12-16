@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS catalog_databases (
     conn_id TEXT NOT NULL,
     database_name TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    size_bytes INTEGER,
     PRIMARY KEY (conn_id, database_name)
 );
 
@@ -65,6 +66,8 @@ pub struct CatalogCache {
     pub schemas: HashMap<SessionKey, Arc<DatabaseSchema>>,
     /// Unix timestamp (seconds) of the last schema sync for `(conn_id, database)`.
     pub synced_at: HashMap<SessionKey, i64>,
+    /// Last known database size in bytes per `(conn_id, database)`.
+    pub database_sizes: HashMap<SessionKey, u64>,
 }
 
 impl CatalogCache {
@@ -76,10 +79,15 @@ impl CatalogCache {
         self.schemas.get(key)
     }
 
+    pub fn database_size_for(&self, key: &SessionKey) -> Option<u64> {
+        self.database_sizes.get(key).copied()
+    }
+
     pub fn remove_connection(&mut self, conn_id: &str) {
         self.databases.remove(conn_id);
         self.schemas.retain(|k, _| k.conn_id != conn_id);
         self.synced_at.retain(|k, _| k.conn_id != conn_id);
+        self.database_sizes.retain(|k, _| k.conn_id != conn_id);
     }
 }
 
@@ -92,6 +100,8 @@ pub fn catalog_path() -> Option<PathBuf> {
 fn open_store(path: &str) -> Result<SqliteStore, String> {
     let store = SqliteStore::open(path).map_err(|e| e.to_string())?;
     store.execute_batch(SCHEMA_SQL).map_err(|e| e.to_string())?;
+    // Migrate older catalog.db files that lack size_bytes.
+    let _ = store.execute_batch("ALTER TABLE catalog_databases ADD COLUMN size_bytes INTEGER;");
     Ok(store)
 }
 
@@ -108,7 +118,7 @@ pub fn load_catalog_from(path: &str) -> Result<CatalogCache, String> {
 
     let db_rows = store
         .query(
-            "SELECT conn_id, database_name, updated_at FROM catalog_databases ORDER BY conn_id, database_name",
+            "SELECT conn_id, database_name, updated_at, size_bytes FROM catalog_databases ORDER BY conn_id, database_name",
             &[],
         )
         .map_err(|e| e.to_string())?;
@@ -116,20 +126,25 @@ pub fn load_catalog_from(path: &str) -> Result<CatalogCache, String> {
         let conn_id = cell_text(row.first());
         let db_name = cell_text(row.get(1));
         let updated_at = cell_int(row.get(2));
+        let size_bytes = match row.get(3) {
+            Some(CellValue::Int(n)) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        };
         if !conn_id.is_empty() && !db_name.is_empty() {
             cache
                 .databases
                 .entry(conn_id.clone())
                 .or_default()
                 .push(db_name.clone());
+            let key = SessionKey {
+                conn_id,
+                database: db_name,
+            };
             if updated_at > 0 {
-                cache.synced_at.insert(
-                    SessionKey {
-                        conn_id,
-                        database: db_name,
-                    },
-                    updated_at,
-                );
+                cache.synced_at.insert(key.clone(), updated_at);
+            }
+            if let Some(bytes) = size_bytes {
+                cache.database_sizes.insert(key, bytes);
             }
         }
     }
@@ -209,16 +224,23 @@ pub fn save_databases_to(path: &str, conn_id: &str, databases: &[String]) -> Res
     let store = open_store(path)?;
     store.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
-        // Keep previously synced timestamps for databases that still exist, remove stale ones.
+        // Keep previously synced timestamps and sizes for databases that still exist, remove stale ones.
         let existing = store
             .query(
-                "SELECT database_name, updated_at FROM catalog_databases WHERE conn_id = ?",
+                "SELECT database_name, updated_at, size_bytes FROM catalog_databases WHERE conn_id = ?",
                 &[CellValue::Text(conn_id.to_string())],
             )
             .map_err(|e| e.to_string())?;
         let mut prev_ts: HashMap<String, i64> = HashMap::new();
+        let mut prev_sizes: HashMap<String, Option<i64>> = HashMap::new();
         for row in existing {
-            prev_ts.insert(cell_text(row.first()), cell_int(row.get(1)));
+            let name = cell_text(row.first());
+            prev_ts.insert(name.clone(), cell_int(row.get(1)));
+            let size = match row.get(2) {
+                Some(CellValue::Int(n)) if *n >= 0 => Some(*n),
+                _ => None,
+            };
+            prev_sizes.insert(name, size);
         }
 
         store
@@ -230,13 +252,18 @@ pub fn save_databases_to(path: &str, conn_id: &str, databases: &[String]) -> Res
 
         for db in databases {
             let ts = prev_ts.get(db).copied().unwrap_or(0);
+            let size_cell = match prev_sizes.get(db).copied().flatten() {
+                Some(n) => CellValue::Int(n),
+                None => CellValue::Null,
+            };
             store
                 .execute(
-                    "INSERT INTO catalog_databases (conn_id, database_name, updated_at) VALUES (?, ?, ?)",
+                    "INSERT INTO catalog_databases (conn_id, database_name, updated_at, size_bytes) VALUES (?, ?, ?, ?)",
                     &[
                         CellValue::Text(conn_id.to_string()),
                         CellValue::Text(db.clone()),
                         CellValue::Int(ts),
+                        size_cell,
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -268,6 +295,52 @@ pub fn save_databases_to(path: &str, conn_id: &str, databases: &[String]) -> Res
         Ok(())
     })();
 
+    if res.is_ok() {
+        store.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+    } else {
+        let _ = store.execute_batch("ROLLBACK;");
+    }
+    res
+}
+
+pub fn save_database_sizes(conn_id: &str, sizes: &HashMap<String, u64>) {
+    if sizes.is_empty() {
+        return;
+    }
+    let Some(path) = catalog_path() else {
+        return;
+    };
+    let _ = save_database_sizes_to(&path.to_string_lossy(), conn_id, sizes);
+}
+
+pub fn save_database_sizes_to(
+    path: &str,
+    conn_id: &str,
+    sizes: &HashMap<String, u64>,
+) -> Result<(), String> {
+    if sizes.is_empty() {
+        return Ok(());
+    }
+    let store = open_store(path)?;
+    store.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        for (db, &bytes) in sizes {
+            let bytes_i64 = i64::try_from(bytes).unwrap_or(i64::MAX);
+            store
+                .execute(
+                    "INSERT INTO catalog_databases (conn_id, database_name, updated_at, size_bytes) \
+                     VALUES (?, ?, 0, ?) \
+                     ON CONFLICT(conn_id, database_name) DO UPDATE SET size_bytes = excluded.size_bytes",
+                    &[
+                        CellValue::Text(conn_id.to_string()),
+                        CellValue::Text(db.clone()),
+                        CellValue::Int(bytes_i64),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
     if res.is_ok() {
         store.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     } else {

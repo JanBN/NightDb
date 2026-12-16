@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nightdb_core::changes::{RowChange, change_sql};
-use nightdb_core::driver::{DbDriver, DbError, DbResult, quote_ident, quote_table};
+use nightdb_core::driver::{
+    DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
+};
 use nightdb_core::filter::{SqlParam, compile_table_where};
 use nightdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo, QueryResult,
@@ -782,20 +784,65 @@ impl DbDriver for SqliteDriver {
     }
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        self.execute_script_with_tx(sql, max_rows, false).await
+    }
+
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
         let sql = sql.to_string();
         self.with_conn(move |conn| {
-            let results = run_script(conn, &sql, max_rows);
-            if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
-                let _ = conn.execute_batch("ROLLBACK;");
-                results?;
-                return Err(DbError::Query(
-                    "The script left a transaction open; it was rolled back. End it with COMMIT."
-                        .into(),
-                ));
+            if use_transaction {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
             }
-            results
+            let results = run_script(conn, &sql, max_rows);
+            if use_transaction {
+                match results {
+                    Ok(res) => {
+                        if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                            conn.execute_batch("COMMIT;")?;
+                        }
+                        Ok(res)
+                    }
+                    Err(e) => {
+                        if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                        }
+                        Err(e)
+                    }
+                }
+            } else {
+                if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    results?;
+                    return Err(DbError::Query(
+                        "The script left a transaction open; it was rolled back. End it with COMMIT."
+                            .into(),
+                    ));
+                }
+                results
+            }
         })
         .await
+    }
+
+    async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {
+        let path = self.file_path.clone();
+        let conn = tokio::task::spawn_blocking(move || {
+            let conn = SqliteConn::open(&path)?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            Ok::<_, DbError>(conn)
+        })
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))??;
+        let handle = conn.db as usize;
+        Ok(Arc::new(SqliteTxSession {
+            conn: Arc::new(Mutex::new(Some(conn))),
+            handle: Arc::new(std::sync::atomic::AtomicUsize::new(handle)),
+        }))
     }
 
     async fn apply_changes(
@@ -978,5 +1025,70 @@ mod tests {
         };
         assert_eq!(drv.fetch_table(&query).await.expect("page").rows.len(), 500);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+struct SqliteTxSession {
+    conn: Arc<Mutex<Option<SqliteConn>>>,
+    handle: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl TransactionSession for SqliteTxSession {
+    async fn execute(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let slot = self.conn.clone();
+        let sql = sql.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = guard
+                .as_ref()
+                .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+            run_script(conn, &sql, max_rows)
+        })
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        let slot = self.conn.clone();
+        let handle = self.handle.clone();
+        tokio::task::spawn_blocking(move || {
+            handle.store(0, Ordering::Relaxed);
+            let conn = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+            if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                conn.execute_batch("COMMIT;")?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        let slot = self.conn.clone();
+        let handle = self.handle.clone();
+        tokio::task::spawn_blocking(move || {
+            handle.store(0, Ordering::Relaxed);
+            let Some(conn) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return Ok(());
+            };
+            if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                conn.execute_batch("ROLLBACK;")?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?
+    }
+
+    async fn cancel(&self) {
+        let ptr = self.handle.load(Ordering::Relaxed) as *mut sqlite3;
+        if !ptr.is_null() {
+            unsafe { sqlite3_interrupt(ptr) };
+        }
     }
 }

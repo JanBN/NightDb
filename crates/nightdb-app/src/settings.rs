@@ -140,6 +140,8 @@ pub struct ConnectionViewSettings {
     pub engine_order: Vec<DbKind>,
     /// Render ungrouped connections directly at the parent level instead of inside an "Ungrouped" folder.
     pub inline_ungrouped: bool,
+    /// Show cached/live database sizes in the connections tree.
+    pub show_database_sizes: bool,
 }
 
 impl Default for ConnectionViewSettings {
@@ -158,6 +160,7 @@ impl Default for ConnectionViewSettings {
             group_order: Vec::new(),
             engine_order: Vec::new(),
             inline_ungrouped: false,
+            show_database_sizes: true,
         }
     }
 }

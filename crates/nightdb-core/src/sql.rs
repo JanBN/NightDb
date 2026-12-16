@@ -347,6 +347,62 @@ fn split_on_semicolons(sql: &str, kind: DbKind) -> Vec<Range<usize>> {
 }
 
 /// The statement containing (or preceding) the cursor byte offset.
+fn unquote_ident(raw: &str, kind: DbKind) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        if trimmed.starts_with('"') && trimmed.ends_with('"') {
+            return trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
+        }
+        if trimmed.starts_with('`') && trimmed.ends_with('`') {
+            return trimmed[1..trimmed.len() - 1].replace("``", "`");
+        }
+        if matches!(kind, DbKind::Sqlite | DbKind::Mssql)
+            && trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+        {
+            return trimmed[1..trimmed.len() - 1].replace("]]", "]");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extracts target database names from `DROP DATABASE [IF EXISTS] <name>` statements.
+pub fn extract_drop_database_names(sql: &str, kind: DbKind) -> Vec<String> {
+    let mut names = Vec::new();
+    for range in split_statements(sql, kind) {
+        let stmt = &sql[range];
+        let tokens: Vec<(TokenKind, &str)> = tokenize(stmt, kind)
+            .into_iter()
+            .filter(|(k, _)| !matches!(k, TokenKind::Space | TokenKind::Comment))
+            .map(|(k, r)| (k, &stmt[r]))
+            .collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        if !tokens[0].1.eq_ignore_ascii_case("DROP")
+            || !tokens[1].1.eq_ignore_ascii_case("DATABASE")
+        {
+            continue;
+        }
+        let mut idx = 2;
+        if idx + 1 < tokens.len()
+            && tokens[idx].1.eq_ignore_ascii_case("IF")
+            && tokens[idx + 1].1.eq_ignore_ascii_case("EXISTS")
+        {
+            idx += 2;
+        }
+        if let Some((tok_kind, raw)) = tokens.get(idx)
+            && matches!(tok_kind, TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::Keyword)
+        {
+            let name = unquote_ident(raw, kind);
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 pub fn statement_at(sql: &str, kind: DbKind, cursor: usize) -> Option<Range<usize>> {
     let statements = split_statements(sql, kind);
     statements
@@ -441,5 +497,12 @@ mod tests {
         assert!(stmts[1].starts_with("CREATE PROCEDURE p()"));
         assert!(stmts[1].ends_with("END"));
         assert_eq!(stmts[2], "SELECT 2");
+    }
+
+    #[test]
+    fn extracts_drop_database_names() {
+        let sql = "DROP DATABASE IF EXISTS \"Bcd8_App_0\";\nDROP DATABASE IF EXISTS \"Bcd8_Identity\";\nDROP DATABASE my_db;";
+        let names = extract_drop_database_names(sql, DbKind::Postgres);
+        assert_eq!(names, vec!["Bcd8_App_0", "Bcd8_Identity", "my_db"]);
     }
 }

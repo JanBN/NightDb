@@ -605,6 +605,18 @@ impl DbDriver for MongoDriver {
             .map_err(|e| DbError::Query(format!("list_database_names failed: {e}")))
     }
 
+    async fn list_database_sizes(&self) -> DbResult<std::collections::HashMap<String, u64>> {
+        let client = self.get_client().await?;
+        let specs = client
+            .list_databases(None, None)
+            .await
+            .map_err(|e| DbError::Query(format!("list_databases failed: {e}")))?;
+        Ok(specs
+            .into_iter()
+            .map(|s| (s.name, s.size_on_disk))
+            .collect())
+    }
+
     async fn list_schema(&self) -> DbResult<DatabaseSchema> {
         let db = self.current_db().await?;
         let _db_name = db.name().to_string();
@@ -1181,10 +1193,15 @@ impl MongoDriver {
                     )
                     .await
                     .map_err(|e| DbError::Query(format!("updateOne failed: {e}")))?;
-                let out = MongoValue::Document(vec![
+                let mut fields = vec![
+                    ("acknowledged".into(), MongoValue::Boolean(true)),
                     ("matchedCount".into(), MongoValue::Int64(res.matched_count as i64)),
                     ("modifiedCount".into(), MongoValue::Int64(res.modified_count as i64)),
-                ]);
+                ];
+                if let Some(upserted_id) = res.upserted_id {
+                    fields.push(("upsertedId".into(), bson_to_mongo_value(&upserted_id)));
+                }
+                let out = MongoValue::Document(fields);
                 let mut qr = docs_result(Some(collection), vec![out], start, false, None);
                 qr.affected_rows = Some(res.modified_count);
                 Ok(qr)
@@ -1206,10 +1223,15 @@ impl MongoDriver {
                     )
                     .await
                     .map_err(|e| DbError::Query(format!("updateMany failed: {e}")))?;
-                let out = MongoValue::Document(vec![
+                let mut fields = vec![
+                    ("acknowledged".into(), MongoValue::Boolean(true)),
                     ("matchedCount".into(), MongoValue::Int64(res.matched_count as i64)),
                     ("modifiedCount".into(), MongoValue::Int64(res.modified_count as i64)),
-                ]);
+                ];
+                if let Some(upserted_id) = res.upserted_id {
+                    fields.push(("upsertedId".into(), bson_to_mongo_value(&upserted_id)));
+                }
+                let out = MongoValue::Document(fields);
                 let mut qr = docs_result(Some(collection), vec![out], start, false, None);
                 qr.affected_rows = Some(res.modified_count);
                 Ok(qr)
@@ -1231,10 +1253,15 @@ impl MongoDriver {
                     )
                     .await
                     .map_err(|e| DbError::Query(format!("replaceOne failed: {e}")))?;
-                let out = MongoValue::Document(vec![
+                let mut fields = vec![
+                    ("acknowledged".into(), MongoValue::Boolean(true)),
                     ("matchedCount".into(), MongoValue::Int64(res.matched_count as i64)),
                     ("modifiedCount".into(), MongoValue::Int64(res.modified_count as i64)),
-                ]);
+                ];
+                if let Some(upserted_id) = res.upserted_id {
+                    fields.push(("upsertedId".into(), bson_to_mongo_value(&upserted_id)));
+                }
+                let out = MongoValue::Document(fields);
                 let mut qr = docs_result(Some(collection), vec![out], start, false, None);
                 qr.affected_rows = Some(res.modified_count);
                 Ok(qr)
@@ -1245,10 +1272,13 @@ impl MongoDriver {
                     .delete_one(mongo_value_to_doc(&filter)?, None)
                     .await
                     .map_err(|e| DbError::Query(format!("deleteOne failed: {e}")))?;
-                let out = MongoValue::Document(vec![(
-                    "deletedCount".into(),
-                    MongoValue::Int64(res.deleted_count as i64),
-                )]);
+                let out = MongoValue::Document(vec![
+                    ("acknowledged".into(), MongoValue::Boolean(true)),
+                    (
+                        "deletedCount".into(),
+                        MongoValue::Int64(res.deleted_count as i64),
+                    ),
+                ]);
                 let mut qr = docs_result(Some(collection), vec![out], start, false, None);
                 qr.affected_rows = Some(res.deleted_count);
                 Ok(qr)
@@ -1259,10 +1289,13 @@ impl MongoDriver {
                     .delete_many(mongo_value_to_doc(&filter)?, None)
                     .await
                     .map_err(|e| DbError::Query(format!("deleteMany failed: {e}")))?;
-                let out = MongoValue::Document(vec![(
-                    "deletedCount".into(),
-                    MongoValue::Int64(res.deleted_count as i64),
-                )]);
+                let out = MongoValue::Document(vec![
+                    ("acknowledged".into(), MongoValue::Boolean(true)),
+                    (
+                        "deletedCount".into(),
+                        MongoValue::Int64(res.deleted_count as i64),
+                    ),
+                ]);
                 let mut qr = docs_result(Some(collection), vec![out], start, false, None);
                 qr.affected_rows = Some(res.deleted_count);
                 Ok(qr)
@@ -1406,23 +1439,41 @@ impl MongoDriver {
         let handle = tokio::runtime::Handle::current();
         let script_owned = script.to_string();
 
-        let (docs, logs) = tokio::task::spawn_blocking(move || {
+        let output = tokio::task::spawn_blocking(move || {
             run_boa_mongo_script(&client, &db_name, &handle, &script_owned, max_rows)
         })
         .await
         .map_err(|e| DbError::Query(format!("JS runtime task panicked: {e}")))??;
 
-        if docs.is_empty() && !logs.is_empty() {
+        if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
             return Ok(vec![QueryResult {
                 elapsed_ms: start.elapsed().as_millis(),
-                console_logs: logs,
+                affected_rows: output.affected_rows,
+                console_logs: output.logs,
                 ..Default::default()
             }]);
         }
-        let mut res = docs_result(None, docs, start, false, None);
-        res.console_logs = logs;
+        let mut res = docs_result(None, output.docs, start, false, None);
+        res.affected_rows = output.affected_rows;
+        res.console_logs = output.logs;
         Ok(vec![res])
     }
+}
+
+#[derive(Debug, Clone)]
+struct JsWriteOp {
+    db_name: String,
+    coll_name: String,
+    op: String,
+    args_preview: String,
+    result: serde_json::Value,
+    affected: u64,
+}
+
+struct JsScriptOutput {
+    docs: Vec<MongoValue>,
+    logs: Vec<String>,
+    affected_rows: Option<u64>,
 }
 
 #[derive(Clone, boa_engine::Trace, boa_engine::Finalize)]
@@ -1435,6 +1486,8 @@ struct JsBridge {
     handle: tokio::runtime::Handle,
     #[unsafe_ignore_trace]
     logs: Arc<Mutex<Vec<String>>>,
+    #[unsafe_ignore_trace]
+    write_ops: Arc<Mutex<Vec<JsWriteOp>>>,
     max_rows: usize,
 }
 
@@ -1444,14 +1497,16 @@ fn run_boa_mongo_script(
     handle: &tokio::runtime::Handle,
     script: &str,
     max_rows: usize,
-) -> DbResult<(Vec<MongoValue>, Vec<String>)> {
+) -> DbResult<JsScriptOutput> {
     let mut ctx = Context::default();
     let logs = Arc::new(Mutex::new(Vec::new()));
+    let write_ops = Arc::new(Mutex::new(Vec::new()));
     let bridge = JsBridge {
         client: client.clone(),
         db_name: Arc::new(Mutex::new(db_name.to_string())),
         handle: handle.clone(),
         logs: logs.clone(),
+        write_ops: write_ops.clone(),
         max_rows,
     };
 
@@ -1493,8 +1548,20 @@ fn run_boa_mongo_script(
         }
     }
 
-    let collected_logs = logs.lock().map(|g| g.clone()).unwrap_or_default();
-    Ok((out_docs, collected_logs))
+    let mut collected_logs = logs.lock().map(|g| g.clone()).unwrap_or_default();
+    let collected_write_ops = write_ops.lock().map(|g| g.clone()).unwrap_or_default();
+    let affected_rows = if collected_write_ops.is_empty() {
+        None
+    } else {
+        let total = collected_write_ops.iter().map(|w| w.affected).sum();
+        collected_logs.push(format_write_ops_log(&collected_write_ops));
+        Some(total)
+    };
+    Ok(JsScriptOutput {
+        docs: out_docs,
+        logs: collected_logs,
+        affected_rows,
+    })
 }
 
 fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> {
@@ -1606,6 +1673,19 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
                     bridge.max_rows,
                 ))
                 .map_err(|e| JsError::from_opaque(js_string!(e.to_string()).into()))?;
+
+            if is_write_or_ddl_op(&op) {
+                if let Ok(mut guard) = bridge.write_ops.lock() {
+                    guard.push(JsWriteOp {
+                        db_name: target_db,
+                        coll_name,
+                        op: op.clone(),
+                        args_preview: format_js_args_preview(&op, &parsed_args),
+                        affected: write_op_affected(&op, &res),
+                        result: res.clone(),
+                    });
+                }
+            }
 
             let res_str = serde_json::to_string(&res)
                 .map_err(|e| JsError::from_opaque(js_string!(e.to_string()).into()))?;
@@ -1926,10 +2006,15 @@ async fn exec_bridge_op(
                 .update_one(filter, update, opts)
                 .await
                 .map_err(|e| DbError::Query(format!("updateOne failed: {e}")))?;
-            Ok(serde_json::json!({
+            let mut out = serde_json::json!({
+                "acknowledged": true,
                 "matchedCount": res.matched_count,
                 "modifiedCount": res.modified_count
-            }))
+            });
+            if let Some(upserted_id) = res.upserted_id {
+                out["upsertedId"] = bson_to_mongo_value(&upserted_id).to_json_value();
+            }
+            Ok(out)
         }
         "updateMany" => {
             let filter = mongo_value_to_doc(&MongoValue::from_json_value(
@@ -1948,10 +2033,15 @@ async fn exec_bridge_op(
                 .update_many(filter, update, opts)
                 .await
                 .map_err(|e| DbError::Query(format!("updateMany failed: {e}")))?;
-            Ok(serde_json::json!({
+            let mut out = serde_json::json!({
+                "acknowledged": true,
                 "matchedCount": res.matched_count,
                 "modifiedCount": res.modified_count
-            }))
+            });
+            if let Some(upserted_id) = res.upserted_id {
+                out["upsertedId"] = bson_to_mongo_value(&upserted_id).to_json_value();
+            }
+            Ok(out)
         }
         "replaceOne" => {
             let filter = mongo_value_to_doc(&MongoValue::from_json_value(
@@ -1970,10 +2060,15 @@ async fn exec_bridge_op(
                 .replace_one(filter, replacement, opts)
                 .await
                 .map_err(|e| DbError::Query(format!("replaceOne failed: {e}")))?;
-            Ok(serde_json::json!({
+            let mut out = serde_json::json!({
+                "acknowledged": true,
                 "matchedCount": res.matched_count,
                 "modifiedCount": res.modified_count
-            }))
+            });
+            if let Some(upserted_id) = res.upserted_id {
+                out["upsertedId"] = bson_to_mongo_value(&upserted_id).to_json_value();
+            }
+            Ok(out)
         }
         "deleteOne" => {
             let filter = mongo_value_to_doc(&MongoValue::from_json_value(
@@ -1983,7 +2078,10 @@ async fn exec_bridge_op(
                 .delete_one(filter, None)
                 .await
                 .map_err(|e| DbError::Query(format!("deleteOne failed: {e}")))?;
-            Ok(serde_json::json!({ "deletedCount": res.deleted_count }))
+            Ok(serde_json::json!({
+                "acknowledged": true,
+                "deletedCount": res.deleted_count
+            }))
         }
         "deleteMany" => {
             let filter = mongo_value_to_doc(&MongoValue::from_json_value(
@@ -1993,7 +2091,10 @@ async fn exec_bridge_op(
                 .delete_many(filter, None)
                 .await
                 .map_err(|e| DbError::Query(format!("deleteMany failed: {e}")))?;
-            Ok(serde_json::json!({ "deletedCount": res.deleted_count }))
+            Ok(serde_json::json!({
+                "acknowledged": true,
+                "deletedCount": res.deleted_count
+            }))
         }
         "createIndex" => {
             let keys = mongo_value_to_doc(&MongoValue::from_json_value(
@@ -2061,6 +2162,175 @@ async fn exec_bridge_op(
             "Unsupported JS collection method: {other}"
         ))),
     }
+}
+
+fn is_write_or_ddl_op(op: &str) -> bool {
+    matches!(
+        op,
+        "insertOne"
+            | "insertMany"
+            | "updateOne"
+            | "updateMany"
+            | "replaceOne"
+            | "deleteOne"
+            | "deleteMany"
+            | "createIndex"
+            | "dropIndex"
+            | "drop"
+    )
+}
+
+fn write_op_affected(op: &str, res: &serde_json::Value) -> u64 {
+    match op {
+        "insertOne" => 1,
+        "insertMany" => res
+            .get("insertedCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        "updateOne" | "updateMany" | "replaceOne" => res
+            .get("modifiedCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        "deleteOne" | "deleteMany" => res
+            .get("deletedCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_js_args_preview(op: &str, args: &serde_json::Value) -> String {
+    const MAX_PREVIEW: usize = 100;
+    match op {
+        "drop" => String::new(),
+        "insertMany" => {
+            let count = args.get(0).and_then(|v| v.as_array()).map_or(0, |a| a.len());
+            format!("{count} docs")
+        }
+        "updateOne" | "updateMany" | "replaceOne" => {
+            let filter = args
+                .get(0)
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default();
+            format!("{}, ...", truncate_preview(&filter, MAX_PREVIEW))
+        }
+        _ => {
+            let first = args
+                .get(0)
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default();
+            truncate_preview(&first, MAX_PREVIEW)
+        }
+    }
+}
+
+fn format_write_ops_log(ops: &[JsWriteOp]) -> String {
+    const MAX_LOGGED_WRITE_OPS: usize = 200;
+    let mut blocks = Vec::with_capacity(ops.len().min(MAX_LOGGED_WRITE_OPS) + 2);
+
+    for op in ops.iter().take(MAX_LOGGED_WRITE_OPS) {
+        let target = if op.db_name.is_empty() {
+            op.coll_name.clone()
+        } else {
+            format!("{}.{}", op.db_name, op.coll_name)
+        };
+        let pretty_res =
+            serde_json::to_string_pretty(&op.result).unwrap_or_else(|_| op.result.to_string());
+        blocks.push(format!(
+            "{target}.{}({}) ->\n{pretty_res}",
+            op.op, op.args_preview
+        ));
+    }
+
+    if ops.len() > MAX_LOGGED_WRITE_OPS {
+        blocks.push(format!(
+            "... ({} more operations omitted)",
+            ops.len() - MAX_LOGGED_WRITE_OPS
+        ));
+    }
+
+    if ops.len() > 1 {
+        let mut inserted = 0_u64;
+        let mut matched = 0_u64;
+        let mut modified = 0_u64;
+        let mut deleted = 0_u64;
+        let mut has_insert = false;
+        let mut has_update = false;
+        let mut has_delete = false;
+
+        for op in ops {
+            match op.op.as_str() {
+                "insertOne" => {
+                    has_insert = true;
+                    inserted += 1;
+                }
+                "insertMany" => {
+                    has_insert = true;
+                    inserted += op
+                        .result
+                        .get("insertedCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                }
+                "updateOne" | "updateMany" | "replaceOne" => {
+                    has_update = true;
+                    matched += op
+                        .result
+                        .get("matchedCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    modified += op
+                        .result
+                        .get("modifiedCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                }
+                "deleteOne" | "deleteMany" => {
+                    has_delete = true;
+                    deleted += op
+                        .result
+                        .get("deletedCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+
+        let mut parts = Vec::new();
+        if has_insert {
+            parts.push(format!("inserted: {inserted}"));
+        }
+        if has_update {
+            parts.push(format!("matched: {matched}, modified: {modified}"));
+        }
+        if has_delete {
+            parts.push(format!("deleted: {deleted}"));
+        }
+        if parts.is_empty() {
+            blocks.push(format!("Summary: {} operations", ops.len()));
+        } else {
+            blocks.push(format!(
+                "Summary: {} operations ({})",
+                ops.len(),
+                parts.join(", ")
+            ));
+        }
+    }
+
+    blocks.join("\n\n")
 }
 
 // ============================================================================
@@ -2637,7 +2907,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let (docs, logs) = run_boa_mongo_script(
+        let output = run_boa_mongo_script(
             &client,
             "testdb",
             rt.handle(),
@@ -2645,8 +2915,45 @@ mod tests {
             100,
         )
         .unwrap();
-        assert!(docs.is_empty());
-        assert_eq!(logs, vec!["a", "b", "c", "d 42"]);
+        assert!(output.docs.is_empty());
+        assert_eq!(output.logs, vec!["a", "b", "c", "d 42"]);
+        assert_eq!(output.affected_rows, None);
+    }
+
+    #[test]
+    fn format_write_ops_log_includes_json_and_summary() {
+        let ops = vec![
+            JsWriteOp {
+                db_name: "tst-waste-dustbins-planning".into(),
+                coll_name: "wasteTypes".into(),
+                op: "updateOne".into(),
+                args_preview: r#"{"_id":"6256dc12221d2a70a44014e6"}, ..."#.into(),
+                result: serde_json::json!({
+                    "acknowledged": true,
+                    "matchedCount": 0,
+                    "modifiedCount": 0
+                }),
+                affected: 0,
+            },
+            JsWriteOp {
+                db_name: "tst-waste-dustbins-planning".into(),
+                coll_name: "dustbinCollectionPlanStates".into(),
+                op: "updateMany".into(),
+                args_preview: r#"{"wasteType.wasteTypeId":"6256dc12221d2a70a44014e6"}, ..."#.into(),
+                result: serde_json::json!({
+                    "acknowledged": true,
+                    "matchedCount": 2,
+                    "modifiedCount": 1
+                }),
+                affected: 1,
+            },
+        ];
+
+        let formatted = format_write_ops_log(&ops);
+        assert!(formatted.contains("tst-waste-dustbins-planning.wasteTypes.updateOne("));
+        assert!(formatted.contains("\"acknowledged\": true"));
+        assert!(formatted.contains("\"matchedCount\": 0"));
+        assert!(formatted.contains("Summary: 2 operations (matched: 2, modified: 1)"));
     }
 
     #[test]

@@ -4,11 +4,13 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nightdb_core::changes::{RowChange, change_sql};
-use nightdb_core::driver::{DbDriver, DbError, DbResult, quote_ident, quote_table};
+use nightdb_core::driver::{
+    DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
+};
 use nightdb_core::filter::{SqlParam, compile_table_where};
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
@@ -177,6 +179,20 @@ impl DbDriver for MysqlDriver {
 
     async fn list_databases(&self) -> DbResult<Vec<String>> {
         self.conn().await?.query("SHOW DATABASES").await.map_err(err)
+    }
+
+    async fn list_database_sizes(&self) -> DbResult<std::collections::HashMap<String, u64>> {
+        let rows: Vec<(String, u64)> = self
+            .conn()
+            .await?
+            .query(
+                "SELECT TABLE_SCHEMA, CAST(COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS UNSIGNED) \
+                 FROM information_schema.TABLES \
+                 GROUP BY TABLE_SCHEMA",
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.into_iter().collect())
     }
 
     async fn list_schema(&self) -> DbResult<DatabaseSchema> {
@@ -378,28 +394,64 @@ impl DbDriver for MysqlDriver {
     }
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        self.execute_script_with_tx(sql, max_rows, false).await
+    }
+
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
         let mut conn = self.conn().await?;
         self.track(conn.id());
+        if use_transaction {
+            conn.query_drop("START TRANSACTION").await.map_err(err)?;
+        }
         let mut results = Vec::new();
         for range in split_statements(sql, DbKind::Mysql) {
             let statement = &sql[range];
             let start = Instant::now();
-            let mut set = conn.query_iter(statement).await.map_err(err)?;
+            let mut set = match conn.query_iter(statement).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if use_transaction {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                    }
+                    return Err(err(e));
+                }
+            };
             let columns: Vec<ColumnInfo> = set
                 .columns()
                 .map(|c| c.iter().map(column_info).collect())
                 .unwrap_or_default();
             let mut rows = Vec::new();
             let mut truncated = false;
-            while let Some(row) = set.next().await.map_err(err)? {
-                if rows.len() >= max_rows {
-                    truncated = true;
-                    break;
+            loop {
+                match set.next().await {
+                    Ok(Some(row)) => {
+                        if rows.len() >= max_rows {
+                            truncated = true;
+                            break;
+                        }
+                        rows.push(row_cells(row));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if use_transaction {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
+                        return Err(err(e));
+                    }
                 }
-                rows.push(row_cells(row));
             }
             let affected_rows = columns.is_empty().then(|| set.affected_rows());
-            set.drop_result().await.map_err(err)?;
+            if let Err(e) = set.drop_result().await {
+                if use_transaction {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                }
+                return Err(err(e));
+            }
             results.push(QueryResult {
                 columns,
                 rows,
@@ -411,7 +463,21 @@ impl DbDriver for MysqlDriver {
                 mongo: None,
             });
         }
+        if use_transaction {
+            conn.query_drop("COMMIT").await.map_err(err)?;
+        }
         Ok(results)
+    }
+
+    async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {
+        let mut conn = self.conn().await?;
+        let conn_id = conn.id();
+        conn.query_drop("START TRANSACTION").await.map_err(err)?;
+        Ok(Arc::new(MysqlTxSession {
+            conn: tokio::sync::Mutex::new(Some(conn)),
+            pool: self.pool.clone(),
+            conn_id,
+        }))
     }
 
     async fn apply_changes(
@@ -474,5 +540,78 @@ impl DbDriver for MysqlDriver {
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+}
+
+struct MysqlTxSession {
+    conn: tokio::sync::Mutex<Option<mysql_async::Conn>>,
+    pool: Pool,
+    conn_id: u32,
+}
+
+#[async_trait]
+impl TransactionSession for MysqlTxSession {
+    async fn execute(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        let mut results = Vec::new();
+        for range in split_statements(sql, DbKind::Mysql) {
+            let statement = &sql[range];
+            let start = Instant::now();
+            let mut set = conn.query_iter(statement).await.map_err(err)?;
+            let columns: Vec<ColumnInfo> = set
+                .columns()
+                .map(|c| c.iter().map(column_info).collect())
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            while let Some(row) = set.next().await.map_err(err)? {
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row_cells(row));
+            }
+            let affected_rows = columns.is_empty().then(|| set.affected_rows());
+            set.drop_result().await.map_err(err)?;
+            results.push(QueryResult {
+                columns,
+                rows,
+                truncated,
+                affected_rows,
+                elapsed_ms: start.elapsed().as_millis(),
+                executed_sql: Some(statement.to_string()),
+                console_logs: Vec::new(),
+                mongo: None,
+            });
+        }
+        Ok(results)
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        conn.query_drop("COMMIT").await.map_err(err)
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        let Some(mut conn) = self.conn.lock().await.take() else {
+            return Ok(());
+        };
+        conn.query_drop("ROLLBACK").await.map_err(err)
+    }
+
+    async fn cancel(&self) {
+        if let Ok(mut conn) = self.pool.get_conn().await {
+            if conn.id() != self.conn_id {
+                let _ = conn.query_drop(format!("KILL QUERY {}", self.conn_id)).await;
+            }
+        }
     }
 }

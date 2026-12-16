@@ -1027,3 +1027,226 @@ pub fn password_prompt_dialog(
     }
     answer
 }
+
+pub struct NewQueryTarget {
+    pub key: crate::state::SessionKey,
+    pub conn_name: String,
+    pub db_name: String,
+    pub kind: DbKind,
+    pub is_connected: bool,
+    pub is_current: bool,
+}
+
+pub struct NewQueryPicker {
+    pub targets: Vec<NewQueryTarget>,
+    pub filter: String,
+    pub selected: usize,
+    focus_filter: bool,
+}
+
+impl NewQueryPicker {
+    pub fn new(targets: Vec<NewQueryTarget>) -> Self {
+        let selected = targets.iter().position(|t| t.is_current).unwrap_or(0);
+        Self {
+            targets,
+            filter: String::new(),
+            selected,
+            focus_filter: true,
+        }
+    }
+}
+
+/// Modal popup to choose which connected connection & database to open a new query on.
+/// Returns `None` while open, `Some(None)` if cancelled, `Some(Some(key))` when chosen.
+pub fn new_query_picker_dialog(
+    ctx: &egui::Context,
+    picker: &mut NewQueryPicker,
+) -> Option<Option<crate::state::SessionKey>> {
+    let mut answer: Option<Option<crate::state::SessionKey>> = None;
+
+    let modal = egui::Modal::new(egui::Id::unique("new-query-target-picker")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_min_width(440.0);
+        ui.set_max_width(520.0);
+
+        ui.horizontal(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+            widgets::paint_icon(ui.painter(), icon_rect, Icon::Sql, p.accent);
+            ui.label(RichText::new("New Query — Select Target").font(semibold(TextSize::LG)));
+        });
+        ui.add_space(Space::XS);
+        ui.label(
+            RichText::new("Choose which connection and database to run the query on.")
+                .size(TextSize::SM)
+                .color(p.text_dim),
+        );
+        ui.add_space(Space::SM);
+
+        let filter_resp = widgets::clearable_text_edit(
+            ui,
+            &mut picker.filter,
+            Some(f32::INFINITY),
+            |te| te.hint_text("Filter connections or databases…"),
+        );
+        if picker.focus_filter {
+            filter_resp.request_focus();
+            picker.focus_filter = false;
+        }
+        if filter_resp.changed() {
+            picker.selected = 0;
+        }
+
+        let needle = picker.filter.trim().to_lowercase();
+        let filtered: Vec<usize> = picker
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                needle.is_empty()
+                    || t.conn_name.to_lowercase().contains(&needle)
+                    || t.db_name.to_lowercase().contains(&needle)
+                    || t.kind.label().to_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if !filtered.is_empty() && picker.selected >= filtered.len() {
+            picker.selected = filtered.len() - 1;
+        }
+
+        if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
+            picker.selected = (picker.selected + 1) % filtered.len();
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
+            picker.selected = if picker.selected == 0 {
+                filtered.len() - 1
+            } else {
+                picker.selected - 1
+            };
+        }
+
+        ui.add_space(Space::SM);
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if filtered.is_empty() {
+                    ui.label(
+                        RichText::new("No matching connections or databases.")
+                            .size(TextSize::SM)
+                            .color(p.text_dim),
+                    );
+                    return;
+                }
+                for (row_idx, &target_idx) in filtered.iter().enumerate() {
+                    let target = &picker.targets[target_idx];
+                    let is_sel = row_idx == picker.selected;
+                    let fill = if is_sel {
+                        p.selected
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 34.0),
+                        egui::Sense::click(),
+                    );
+                    let bg = if resp.hovered() && !is_sel {
+                        p.hover
+                    } else {
+                        fill
+                    };
+                    ui.painter().rect_filled(rect, crate::theme::Radius::MD, bg);
+
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect.shrink2(egui::vec2(10.0, 4.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.spacing_mut().item_spacing.x = Space::SM;
+
+                    let dot_color = if target.is_connected {
+                        p.added
+                    } else {
+                        p.text_dim
+                    };
+                    let (dot_rect, _) =
+                        child.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    child
+                        .painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
+
+                    child.label(
+                        RichText::new(target.kind.label())
+                            .size(TextSize::XS)
+                            .color(p.accent)
+                            .monospace(),
+                    );
+                    child.label(
+                        RichText::new(&target.conn_name)
+                            .font(semibold(TextSize::SM))
+                            .color(p.text),
+                    );
+                    if !target.db_name.is_empty() {
+                        child.label(
+                            RichText::new("·")
+                                .size(TextSize::SM)
+                                .color(p.text_dim),
+                        );
+                        child.label(
+                            RichText::new(&target.db_name)
+                                .size(TextSize::SM)
+                                .color(p.text),
+                        );
+                    }
+
+                    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if target.is_current {
+                            ui.label(
+                                RichText::new("current")
+                                    .size(TextSize::XS)
+                                    .color(p.accent),
+                            );
+                        } else if target.is_connected {
+                            ui.label(
+                                RichText::new("connected")
+                                    .size(TextSize::XS)
+                                    .color(p.text_dim),
+                            );
+                        }
+                    });
+
+                    if resp.clicked() {
+                        answer = Some(Some(target.key.clone()));
+                    }
+                }
+            });
+
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter && answer.is_none() && let Some(&idx) = filtered.get(picker.selected) {
+            answer = Some(Some(picker.targets[idx].key.clone()));
+        }
+
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_open = !filtered.is_empty();
+            if ui
+                .add_enabled_ui(can_open, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Sql), "Open Query")
+                })
+                .inner
+                .clicked()
+                && let Some(&idx) = filtered.get(picker.selected)
+            {
+                answer = Some(Some(picker.targets[idx].key.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+
+    if modal.should_close() && answer.is_none() {
+        answer = Some(None);
+    }
+    answer
+}

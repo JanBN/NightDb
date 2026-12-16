@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tiberius::error::Error as TdsError;
 use tiberius::{
@@ -16,7 +16,9 @@ use tokio::sync::watch;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use nightdb_core::changes::{RowChange, change_sql};
-use nightdb_core::driver::{DbDriver, DbError, DbResult, quote_ident, quote_table};
+use nightdb_core::driver::{
+    DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
+};
 use nightdb_core::filter::{SqlParam, compile_table_where};
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
@@ -687,55 +689,33 @@ impl MssqlDriver {
         }
     }
 
-    async fn script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+    async fn script(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
         // A private session: an unfinished transaction cannot leak into browsing.
         let mut conn = self.open().await?;
-        let mut results = Vec::new();
-        for (range, repeat) in split_batches(sql) {
-            let raw = &sql[range.clone()];
-            let batch = raw.trim();
-            let first_line = sql[..range.start].matches('\n').count()
-                + raw[..raw.len() - raw.trim_start().len()].matches('\n').count();
-            let count_rows = wants_row_count(batch);
-            let request = if count_rows {
-                format!("{batch}\n;SELECT @@ROWCOUNT AS {ROW_COUNT}")
-            } else {
-                batch.to_string()
-            };
-            for _ in 0..repeat {
-                let start = Instant::now();
-                let mut sets = query(&mut conn, &request, &[], max_rows.max(1))
-                    .await
-                    .map_err(|e| match e {
-                        TdsError::Server(s) => DbError::Query(format!(
-                            "Line {}: {}",
-                            first_line + s.line().max(1) as usize,
-                            s.message()
-                        )),
-                        other => sql_error(other),
-                    })?;
-                let affected = sets
-                    .pop_if(|s| count_rows && s.columns.iter().any(|c| c.name == ROW_COUNT))
-                    .and_then(|s| s.rows.first().map(|r| int(r, 0).max(0) as u64));
-                let elapsed_ms = start.elapsed().as_millis();
-                let result = |set: Set, affected_rows| QueryResult {
-                    columns: set.columns,
-                    rows: set.rows,
-                    truncated: set.truncated,
-                    affected_rows,
-                    elapsed_ms,
-                    executed_sql: Some(batch.to_string()),
-                    console_logs: Vec::new(),
-                    mongo: None,
-                };
-                let none = sets.is_empty();
-                results.extend(sets.into_iter().map(|s| result(s, None)));
-                if none || affected.is_some() {
-                    results.push(result(Set::default(), affected));
+        if use_transaction {
+            query(&mut conn, "BEGIN TRANSACTION", &[], 0)
+                .await
+                .map_err(sql_error)?;
+        }
+        let res = run_mssql_batches(&mut conn, sql, max_rows, use_transaction).await;
+        if use_transaction {
+            match &res {
+                Ok(_) => {
+                    query(&mut conn, "COMMIT TRANSACTION", &[], 0)
+                        .await
+                        .map_err(sql_error)?;
+                }
+                Err(_) => {
+                    let _ = query(&mut conn, "ROLLBACK TRANSACTION", &[], 0).await;
                 }
             }
         }
-        Ok(results)
+        res
     }
 
     async fn view_or_table_columns(&self, target: &str) -> DbResult<Vec<Vec<CellValue>>> {
@@ -830,6 +810,34 @@ impl DbDriver for MssqlDriver {
             )
             .await?;
         Ok(rows.iter().map(|r| text(r, 0)).collect())
+    }
+
+    async fn list_database_sizes(&self) -> DbResult<std::collections::HashMap<String, u64>> {
+        let rows = self
+            .rows(
+                "SELECT d.name, CAST(SUM(CAST(mf.size AS BIGINT)) * 8192 AS BIGINT) \
+                 FROM sys.databases d \
+                 JOIN sys.master_files mf ON mf.database_id = d.database_id \
+                 WHERE d.state = 0 AND HAS_DBACCESS(d.name) = 1 \
+                 GROUP BY d.name",
+                &[],
+            )
+            .await?;
+        let mut sizes = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            let name = text(&r, 0);
+            let bytes = match r.get(1) {
+                Some(CellValue::Int(n)) if *n >= 0 => Some(*n as u64),
+                Some(CellValue::Float(f)) if *f >= 0.0 => Some(*f as u64),
+                _ => None,
+            };
+            if !name.is_empty()
+                && let Some(b) = bytes
+            {
+                sizes.insert(name, b);
+            }
+        }
+        Ok(sizes)
     }
 
     async fn list_schema(&self) -> DbResult<DatabaseSchema> {
@@ -1019,7 +1027,27 @@ impl DbDriver for MssqlDriver {
     }
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
-        self.cancellable(self.script(sql, max_rows)).await
+        self.cancellable(self.script(sql, max_rows, false)).await
+    }
+
+    async fn execute_script_with_tx(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        use_transaction: bool,
+    ) -> DbResult<Vec<QueryResult>> {
+        self.cancellable(self.script(sql, max_rows, use_transaction))
+            .await
+    }
+
+    async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {
+        let mut conn = self.open().await?;
+        query(&mut conn, "BEGIN TRANSACTION", &[], 0)
+            .await
+            .map_err(sql_error)?;
+        Ok(Arc::new(MssqlTxSession {
+            conn: tokio::sync::Mutex::new(Some(conn)),
+        }))
     }
 
     async fn apply_changes(
@@ -1338,4 +1366,99 @@ mod tests {
             None
         );
     }
+}
+
+struct MssqlTxSession {
+    conn: tokio::sync::Mutex<Option<Conn>>,
+}
+
+async fn run_mssql_batches(
+    conn: &mut Conn,
+    sql: &str,
+    max_rows: usize,
+    rollback_on_error: bool,
+) -> DbResult<Vec<QueryResult>> {
+    let _ = rollback_on_error;
+    let mut results = Vec::new();
+    for (range, repeat) in split_batches(sql) {
+        let raw = &sql[range.clone()];
+        let batch = raw.trim();
+        let first_line = sql[..range.start].matches('\n').count()
+            + raw[..raw.len() - raw.trim_start().len()].matches('\n').count();
+        let count_rows = wants_row_count(batch);
+        let request = if count_rows {
+            format!("{batch}\n;SELECT @@ROWCOUNT AS {ROW_COUNT}")
+        } else {
+            batch.to_string()
+        };
+        for _ in 0..repeat {
+            let start = Instant::now();
+            let mut sets = query(conn, &request, &[], max_rows.max(1))
+                .await
+                .map_err(|e| match e {
+                    TdsError::Server(s) => DbError::Query(format!(
+                        "Line {}: {}",
+                        first_line + s.line().max(1) as usize,
+                        s.message()
+                    )),
+                    other => sql_error(other),
+                })?;
+            let affected = sets
+                .pop_if(|s| count_rows && s.columns.iter().any(|c| c.name == ROW_COUNT))
+                .and_then(|s| s.rows.first().map(|r| int(r, 0).max(0) as u64));
+            let elapsed_ms = start.elapsed().as_millis();
+            let result = |set: Set, affected_rows| QueryResult {
+                columns: set.columns,
+                rows: set.rows,
+                truncated: set.truncated,
+                affected_rows,
+                elapsed_ms,
+                executed_sql: Some(batch.to_string()),
+                console_logs: Vec::new(),
+                mongo: None,
+            };
+            let none = sets.is_empty();
+            results.extend(sets.into_iter().map(|s| result(s, None)));
+            if none || affected.is_some() {
+                results.push(result(Set::default(), affected));
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[async_trait]
+impl TransactionSession for MssqlTxSession {
+    async fn execute(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        run_mssql_batches(conn, sql, max_rows, false).await
+    }
+
+    async fn commit(&self) -> DbResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| DbError::Query("Transaction is already closed.".into()))?;
+        query(&mut conn, "COMMIT TRANSACTION", &[], 0)
+            .await
+            .map(|_| ())
+            .map_err(sql_error)
+    }
+
+    async fn rollback(&self) -> DbResult<()> {
+        let Some(mut conn) = self.conn.lock().await.take() else {
+            return Ok(());
+        };
+        query(&mut conn, "ROLLBACK TRANSACTION", &[], 0)
+            .await
+            .map(|_| ())
+            .map_err(sql_error)
+    }
+
+    async fn cancel(&self) {}
 }
