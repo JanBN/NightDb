@@ -1045,6 +1045,9 @@ impl NightDbApp {
         if tab_out.new_query {
             self.new_query();
         }
+        if let Some(tab_id) = tab_out.duplicate_tab {
+            self.duplicate_tab(tab_id);
+        }
         if let Some(tab) = self.tab_manager.confirm_close.take() {
             let count = self
                 .tabs

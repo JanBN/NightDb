@@ -925,3 +925,52 @@ fn generate_readme_screenshot() {
     std::fs::create_dir_all(docs_dir).unwrap();
     combined.save(format!("{docs_dir}/screenshot.png")).unwrap();
 }
+
+#[test]
+fn duplicate_tab_copies_query_and_inserts_next_to_original() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+
+    let orig_id = {
+        let a = app(&mut h);
+        let key = a.current_key().expect("active demo key");
+        a.open_query(&key, Some("My Query".into()), "SELECT 42;".into());
+        let id = a.active_tab.expect("query tab active");
+        if let Some(tab) = a.tabs.iter_mut().find(|t| t.id() == id) {
+            tab.set_color(crate::theme::TabColor::Blue);
+            tab.set_preview(true);
+        }
+        id
+    };
+    h.step();
+
+    let (orig_idx, dup_id) = {
+        let a = app(&mut h);
+        let orig_idx = a.tabs.iter().position(|t| t.id() == orig_id).unwrap();
+        let before_len = a.tabs.len();
+        a.duplicate_tab(orig_id);
+        assert_eq!(a.tabs.len(), before_len + 1);
+        let dup_id = a.active_tab.expect("duplicated tab should be active");
+        assert_ne!(dup_id, orig_id);
+        (orig_idx, dup_id)
+    };
+    h.step();
+
+    let a = app(&mut h);
+    assert_eq!(a.tabs[orig_idx + 1].id(), dup_id);
+    assert!(!a.tabs[orig_idx + 1].pinned());
+    assert!(!a.tabs[orig_idx + 1].preview());
+    assert_eq!(a.tabs[orig_idx + 1].color(), crate::theme::TabColor::Blue);
+    match &a.tabs[orig_idx + 1] {
+        WorkspaceTab::Query(q) => {
+            assert_eq!(q.title, "My Query");
+            assert_eq!(q.sql, "SELECT 42;");
+        }
+        _ => panic!("expected duplicated tab to be Query"),
+    }
+}

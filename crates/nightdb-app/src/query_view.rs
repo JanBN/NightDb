@@ -663,7 +663,11 @@ fn mongo_export_menu(
     mongo_view: &MongoViewState,
 ) {
     let total_docs = mongo.docs.len();
-    let page_size = mongo_view.page_size.max(1);
+    let page_size = if mongo_view.page_size == 0 {
+        total_docs.max(1)
+    } else {
+        mongo_view.page_size
+    };
     let total_pages = total_docs.div_ceil(page_size).max(1);
     let page = mongo_view.page.min(total_pages - 1);
     let start = page * page_size;

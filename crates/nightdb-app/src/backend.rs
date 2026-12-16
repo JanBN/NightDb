@@ -228,6 +228,100 @@ impl NightDbApp {
         }
     }
 
+    pub fn duplicate_tab(&mut self, id: u64) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id() == id) else {
+            return;
+        };
+        let new_id = self.next_id();
+        let dup = match &self.tabs[idx] {
+            WorkspaceTab::Table(t) => {
+                let mut copy = TableTab::new(new_id, t.target.clone(), t.table.clone());
+                copy.view = t.view;
+                copy.color = t.color;
+                copy.filters = t.filters.clone();
+                copy.applied_filters = t.applied_filters.clone();
+                copy.search = t.search.clone();
+                copy.applied_search = t.applied_search.clone();
+                copy.panel_filters = t.panel_filters.clone();
+                copy.sorts = t.sorts.clone();
+                copy.applied_sorts = t.applied_sorts.clone();
+                copy.columns = t.columns.clone();
+                copy.rows = t.rows.clone();
+                copy.total = t.total;
+                copy.exhausted = t.exhausted;
+                copy.elapsed_ms = t.elapsed_ms;
+                copy.sql = t.sql.clone();
+                copy.mongo_result = t.mongo_result.clone();
+                copy.mongo_view = t.mongo_view.clone();
+                WorkspaceTab::Table(Box::new(copy))
+            }
+            WorkspaceTab::Query(q) => {
+                let mut copy = QueryTab::new(
+                    new_id,
+                    q.target.clone(),
+                    q.title.clone(),
+                    q.sql.clone(),
+                );
+                copy.color = q.color;
+                copy.editor_height = q.editor_height;
+                copy.selection = q.selection;
+                copy.mongo_view = q.mongo_view.clone();
+                copy.results = q
+                    .results
+                    .iter()
+                    .map(|r| ResultSet::new(r.result.clone()))
+                    .collect();
+                copy.active_result = q.active_result;
+                copy.messages = q.messages.clone();
+                copy.console_logs = q.console_logs.clone();
+                copy.console_pretty = q.console_pretty;
+                WorkspaceTab::Query(Box::new(copy))
+            }
+            WorkspaceTab::QueryDesigner(d) => {
+                let mut copy =
+                    QueryDesignerTab::new(new_id, d.target.clone(), d.title.clone());
+                copy.color = d.color;
+                copy.designer = d.designer.clone();
+                copy.sub_tab = d.sub_tab;
+                copy.column_filter = d.column_filter.clone();
+                copy.canvas_pan = d.canvas_pan;
+                copy.zoom = d.zoom;
+                copy.split_ratio = d.split_ratio;
+                copy.results = d
+                    .results
+                    .iter()
+                    .map(|r| ResultSet::new(r.result.clone()))
+                    .collect();
+                copy.active_result = d.active_result;
+                copy.messages = d.messages.clone();
+                WorkspaceTab::QueryDesigner(Box::new(copy))
+            }
+            WorkspaceTab::ErDiagram(e) => WorkspaceTab::ErDiagram(Box::new(ErDiagramTab {
+                id: new_id,
+                target: e.target.clone(),
+                title: e.title.clone(),
+                pinned: false,
+                preview: false,
+                color: e.color,
+                diagram: e.diagram.clone(),
+                canvas_pan: e.canvas_pan,
+                zoom: e.zoom,
+                fit_pending: e.fit_pending,
+            })),
+            WorkspaceTab::Mcp(m) => WorkspaceTab::Mcp(Box::new(McpTab {
+                id: new_id,
+                title: m.title.clone(),
+                pinned: false,
+                preview: false,
+                color: m.color,
+            })),
+        };
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned()).count();
+        let insert_idx = (idx + 1).max(pinned_count);
+        self.tabs.insert(insert_idx, dup);
+        self.activate(new_id);
+    }
+
     /// Focus the tab of a table, opening it if needed. Returns its id.
     pub fn open_table(&mut self, key: &SessionKey, table: TableInfo) -> Option<u64> {
         self.open_table_with_mode(key, table, false, true)
@@ -276,6 +370,7 @@ impl NightDbApp {
             tab.mongo_view.mode =
                 crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
             tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                0 => 0,
                 100 => 100,
                 500 => 500,
                 _ => 50,
@@ -314,6 +409,7 @@ impl NightDbApp {
             t.mongo_view.mode =
                 crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
             t.mongo_view.page_size = match self.settings.mongo_page_size {
+                0 => 0,
                 100 => 100,
                 500 => 500,
                 _ => 50,
@@ -407,6 +503,7 @@ impl NightDbApp {
             tab.mongo_view.mode =
                 crate::mongo_view::MongoViewMode::from_pref(&self.settings.mongo_view_mode);
             tab.mongo_view.page_size = match self.settings.mongo_page_size {
+                0 => 0,
                 100 => 100,
                 500 => 500,
                 _ => 50,

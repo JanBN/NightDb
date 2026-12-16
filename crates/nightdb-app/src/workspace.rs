@@ -375,6 +375,7 @@ impl NightDbApp {
                     }
                     if let Some(ps) = mongo_page_size {
                         tab.mongo_view.page_size = match ps {
+                            0 => 0,
                             100 => 100,
                             500 => 500,
                             _ => 50,
@@ -416,6 +417,7 @@ impl NightDbApp {
                     }
                     if let Some(ps) = mongo_page_size {
                         tab.mongo_view.page_size = match ps {
+                            0 => 0,
                             100 => 100,
                             500 => 500,
                             _ => 50,

@@ -30,6 +30,7 @@ enum TabAction {
     CloseUnpinned,
     ReopenClosed,
     MoveBy(u64, isize),
+    Duplicate(u64),
     CopyTitle(String),
     CopySelectSql(String),
     NewQuery,
@@ -50,6 +51,7 @@ pub struct TabBarContext<'a> {
 #[derive(Default)]
 pub struct TabBarOutput {
     pub new_query: bool,
+    pub duplicate_tab: Option<u64>,
     pub select_db: Option<SessionKey>,
 }
 
@@ -1115,6 +1117,7 @@ impl TabManager {
                 TabAction::CloseUnpinned => self.close_unpinned_tabs(tabs, active_tab),
                 TabAction::ReopenClosed => self.reopen_closed_tab(tabs, active_tab),
                 TabAction::MoveBy(id, delta) => Self::move_tab_by(tabs, id, delta),
+                TabAction::Duplicate(id) => output.duplicate_tab = Some(id),
                 TabAction::CopyTitle(title) => ctx.copy_text(title),
                 TabAction::CopySelectSql(sql) => ctx.copy_text(sql),
                 TabAction::NewQuery => output.new_query = true,
@@ -1556,6 +1559,11 @@ fn render_single_tab(
             .clicked()
         {
             *action = Some(TabAction::MoveBy(id, 1));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Duplicate Tab").clicked() {
+            *action = Some(TabAction::Duplicate(id));
             ui.close();
         }
         ui.separator();

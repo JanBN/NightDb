@@ -12,6 +12,7 @@ use egui::{
 use nightdb_core::mcp::{McpApprovalPolicy, McpLogEntry, McpLogStatus};
 use nightdb_core::model::ConnectionConfig;
 
+use crate::code_format::{self, ContentKind};
 use crate::fonts::semibold;
 use crate::mcp_server::{ActiveMcpExecution, McpServerRuntime, PendingMcpRequest};
 use crate::theme::{Palette, Radius, TextSize};
@@ -42,6 +43,62 @@ pub enum McpUiAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectSource {
+    LogEntry(u64),
+    PendingRequest(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectPane {
+    Query,
+    Result,
+    Split,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectModalState {
+    pub source: InspectSource,
+    pub pane: InspectPane,
+    pub pretty: bool,
+    pub word_wrap: bool,
+    pub line_numbers: bool,
+    pub search_query: String,
+    pub search_match_idx: usize,
+    pub copied_until: Option<Instant>,
+    pub edit_mode: bool,
+}
+
+impl InspectModalState {
+    pub fn for_log(id: u64, pane: InspectPane, pretty: bool) -> Self {
+        Self {
+            source: InspectSource::LogEntry(id),
+            pane,
+            pretty,
+            word_wrap: true,
+            line_numbers: true,
+            search_query: String::new(),
+            search_match_idx: 0,
+            copied_until: None,
+            edit_mode: false,
+        }
+    }
+
+    pub fn for_pending(id: u64) -> Self {
+        Self {
+            source: InspectSource::PendingRequest(id),
+            pane: InspectPane::Query,
+            pretty: true,
+            word_wrap: true,
+            line_numbers: true,
+            search_query: String::new(),
+            search_match_idx: 0,
+            copied_until: None,
+            edit_mode: false,
+        }
+    }
+}
+
 pub struct McpState {
     pub enabled: bool,
     pub runtime: Option<Arc<McpServerRuntime>>,
@@ -58,6 +115,11 @@ pub struct McpState {
     pub copied_url_until: Option<Instant>,
     pub copied_cfg_until: Option<Instant>,
     pub port_input: String,
+    /// `(entry_id, box_kind)` pairs where `0 = query`, `1 = result` is forced to Raw instead of Pretty.
+    pub raw_log_boxes: HashSet<(u64, u8)>,
+    /// Pending request IDs currently showing the syntax-highlighted preview instead of raw TextEdit.
+    pub pending_preview_ids: HashSet<u64>,
+    pub inspect_modal: Option<InspectModalState>,
 }
 
 impl McpState {
@@ -78,6 +140,9 @@ impl McpState {
             copied_url_until: None,
             copied_cfg_until: None,
             port_input: port.to_string(),
+            raw_log_boxes: HashSet::new(),
+            pending_preview_ids: HashSet::new(),
+            inspect_modal: None,
         }
     }
 }
@@ -584,22 +649,103 @@ pub fn render_mcp_tab(
                                                     }
 
                                                     if req.request_type == "execute_query" {
-                                                        ui.horizontal(|ui| {
+                                                        let detected_kind = code_format::detect_kind(&req.edited_query, Some(&req.engine));
+                                                        let is_preview = mcp.pending_preview_ids.contains(&req.id);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
                                                             ui.label(
-                                                                RichText::new("SQL / Mongo príkaz (môžete pred schválením upraviť):")
+                                                                RichText::new("SQL / Mongo príkaz:")
                                                                     .size(TextSize::XS)
                                                                     .color(p.text_dim),
                                                             );
+                                                            if let Some(tag) = detected_kind.badge_label() {
+                                                                badge(ui, tag, p.accent);
+                                                            }
                                                             if req.edited_query != req.query_text {
                                                                 badge(ui, "Upravené", p.modified);
                                                             }
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                                if widgets::icon_text_button(
+                                                                    ui,
+                                                                    Icon::Maximize,
+                                                                    "Zväčšiť",
+                                                                    false,
+                                                                    None,
+                                                                )
+                                                                .pointer()
+                                                                .on_hover_text("Otvoriť v prehľadnom veľkom okne")
+                                                                .clicked()
+                                                                {
+                                                                    mcp.inspect_modal = Some(InspectModalState::for_pending(req.id));
+                                                                }
+                                                                let prev_lbl = if is_preview { "Upraviť" } else { "Farebný náhľad" };
+                                                                if ui.selectable_label(is_preview, RichText::new(prev_lbl).size(TextSize::XS))
+                                                                    .pointer()
+                                                                    .on_hover_text("Prepnúť medzi farebným náhľadom a úpravou textu")
+                                                                    .clicked()
+                                                                {
+                                                                    if is_preview {
+                                                                        mcp.pending_preview_ids.remove(&req.id);
+                                                                    } else {
+                                                                        mcp.pending_preview_ids.insert(req.id);
+                                                                    }
+                                                                }
+                                                                if widgets::icon_text_button(
+                                                                    ui,
+                                                                    Icon::Format,
+                                                                    "Formátovať",
+                                                                    false,
+                                                                    None,
+                                                                )
+                                                                .pointer()
+                                                                .on_hover_text("Naformátovať (Beautify) príkaz pre lepšiu čitateľnosť")
+                                                                .clicked()
+                                                                {
+                                                                    req.edited_query = code_format::beautify(&req.edited_query, detected_kind);
+                                                                }
+                                                                if req.edited_query != req.query_text
+                                                                    && ui.button(RichText::new("Obnoviť").size(TextSize::XS))
+                                                                        .pointer()
+                                                                        .on_hover_text("Vrátiť pôvodný text od agenta")
+                                                                        .clicked()
+                                                                {
+                                                                    req.edited_query = req.query_text.clone();
+                                                                }
+                                                            });
                                                         });
-                                                        ui.add(
-                                                            TextEdit::multiline(&mut req.edited_query)
-                                                                .font(egui::TextStyle::Monospace)
-                                                                .desired_rows(4)
-                                                                .desired_width(f32::INFINITY),
-                                                        );
+                                                        if is_preview {
+                                                            let pretty_txt = code_format::beautify(&req.edited_query, detected_kind);
+                                                            let job = code_format::highlight_code(
+                                                                &pretty_txt,
+                                                                detected_kind,
+                                                                p,
+                                                                TextSize::XS,
+                                                                p.text,
+                                                            );
+                                                            Frame::new()
+                                                                .fill(p.bg)
+                                                                .corner_radius(Radius::SM)
+                                                                .inner_margin(Margin::same(10))
+                                                                .stroke(Stroke::new(1.0, p.border))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_min_width(ui.available_width());
+                                                                    ScrollArea::vertical()
+                                                                        .id_salt(("mcp-pend-prev", req.id))
+                                                                        .max_height(180.0)
+                                                                        .show(ui, |ui| {
+                                                                            ui.add(Label::new(job).wrap());
+                                                                        });
+                                                                });
+                                                        } else {
+                                                            let rows = req.edited_query.lines().count().clamp(4, 10);
+                                                            ui.add(
+                                                                TextEdit::multiline(&mut req.edited_query)
+                                                                    .font(egui::TextStyle::Monospace)
+                                                                    .desired_rows(rows)
+                                                                    .desired_width(f32::INFINITY),
+                                                            );
+                                                        }
                                                     } else {
                                                         ui.add(
                                                             Label::new(
@@ -1124,50 +1270,103 @@ pub fn render_mcp_tab(
                                                                         }
                                                                     });
 
-                                                                    // 2-column detail boxes with explicit gutter and corner copy buttons
+                                                                    // 2-column detail boxes with syntax highlighting, pretty print, expand & copy
                                                                     let col_gap = 14.0;
                                                                     let col_w = ((ui.available_width() - col_gap) * 0.5).max(160.0);
-                                                                    let (out_txt, out_col) = if let Some(err) = &entry.error_message {
-                                                                        (err.as_str(), p.deleted)
+                                                                    let (out_txt, out_col, out_is_err) = if let Some(err) = &entry.error_message {
+                                                                        (err.as_str(), p.deleted, true)
                                                                     } else if let Some(prev) = &entry.result_preview {
-                                                                        (prev.as_str(), p.text)
+                                                                        (prev.as_str(), p.text, false)
                                                                     } else {
-                                                                        ("Príkaz prebehol bez výstupných riadkov.", p.text_dim)
+                                                                        ("Príkaz prebehol bez výstupných riadkov.", p.text_dim, false)
+                                                                    };
+
+                                                                    let q_pretty = !mcp.raw_log_boxes.contains(&(entry.id, 0));
+                                                                    let r_pretty = !mcp.raw_log_boxes.contains(&(entry.id, 1));
+                                                                    let q_kind = code_format::detect_kind(&entry.query, Some(&entry.engine));
+                                                                    let r_kind = if out_is_err {
+                                                                        ContentKind::Plain
+                                                                    } else {
+                                                                        code_format::detect_kind(out_txt, None)
                                                                     };
 
                                                                     ui.horizontal_top(|ui| {
                                                                         ui.spacing_mut().item_spacing.x = 0.0;
 
                                                                         // Left box: Query
-                                                                        if detail_copy_box(
+                                                                        let q_act = detail_code_box(
                                                                             ui,
                                                                             p,
                                                                             col_w,
                                                                             ("mcp-det-q", entry.id),
                                                                             "CELÉ ZNENIE DOPYTU:",
                                                                             &entry.query,
+                                                                            q_kind,
+                                                                            q_pretty,
                                                                             p.text,
                                                                             mcp.copied_log_key.is_some_and(|(id, k, t)| id == entry.id && k == 0 && now < t),
-                                                                        ) {
-                                                                            ui.ctx().copy_text(entry.query.clone());
+                                                                        );
+                                                                        if q_act.copy {
+                                                                            let txt = if q_pretty {
+                                                                                code_format::beautify(&entry.query, q_kind)
+                                                                            } else {
+                                                                                entry.query.clone()
+                                                                            };
+                                                                            ui.ctx().copy_text(txt);
                                                                             mcp.copied_log_key = Some((entry.id, 0, now + Duration::from_secs(2)));
+                                                                        }
+                                                                        if q_act.toggle_pretty {
+                                                                            if q_pretty {
+                                                                                mcp.raw_log_boxes.insert((entry.id, 0));
+                                                                            } else {
+                                                                                mcp.raw_log_boxes.remove(&(entry.id, 0));
+                                                                            }
+                                                                        }
+                                                                        if q_act.expand {
+                                                                            mcp.inspect_modal = Some(InspectModalState::for_log(
+                                                                                entry.id,
+                                                                                InspectPane::Query,
+                                                                                q_pretty,
+                                                                            ));
                                                                         }
 
                                                                         ui.add_space(col_gap);
 
                                                                         // Right box: Result / Error
-                                                                        if detail_copy_box(
+                                                                        let r_act = detail_code_box(
                                                                             ui,
                                                                             p,
                                                                             col_w,
                                                                             ("mcp-det-r", entry.id),
                                                                             "VÝSLEDOK / CHYBOVÁ ODPOVEĎ:",
                                                                             out_txt,
+                                                                            r_kind,
+                                                                            r_pretty,
                                                                             out_col,
                                                                             mcp.copied_log_key.is_some_and(|(id, k, t)| id == entry.id && k == 1 && now < t),
-                                                                        ) {
-                                                                            ui.ctx().copy_text(out_txt.to_string());
+                                                                        );
+                                                                        if r_act.copy {
+                                                                            let txt = if r_pretty {
+                                                                                code_format::beautify(out_txt, r_kind)
+                                                                            } else {
+                                                                                out_txt.to_string()
+                                                                            };
+                                                                            ui.ctx().copy_text(txt);
                                                                             mcp.copied_log_key = Some((entry.id, 1, now + Duration::from_secs(2)));
+                                                                        }
+                                                                        if r_act.toggle_pretty {
+                                                                            if r_pretty {
+                                                                                mcp.raw_log_boxes.insert((entry.id, 1));
+                                                                            } else {
+                                                                                mcp.raw_log_boxes.remove(&(entry.id, 1));
+                                                                            }
+                                                                        }
+                                                                        if r_act.expand {
+                                                                            mcp.inspect_modal = Some(InspectModalState::for_log(
+                                                                                entry.id,
+                                                                                InspectPane::Result,
+                                                                                r_pretty,
+                                                                            ));
                                                                         }
                                                                     });
                                                                 });
@@ -1185,6 +1384,7 @@ pub fn render_mcp_tab(
 
     render_policy_modal(ui.ctx(), mcp, policy, &mut actions);
     render_config_modal(ui.ctx(), mcp, port, &mut actions);
+    render_inspect_modal(ui.ctx(), p, mcp, &mut actions);
 
     actions
 }
@@ -1612,29 +1812,74 @@ fn metric_card(ui: &mut Ui, p: Palette, label: &str, value: &str, accent: Color3
     );
 }
 
+#[derive(Default)]
+struct DetailBoxAction {
+    copy: bool,
+    expand: bool,
+    toggle_pretty: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn detail_copy_box(
+fn detail_code_box(
     ui: &mut Ui,
     p: Palette,
     col_w: f32,
     scroll_id: (&str, u64),
     title: &str,
-    text: &str,
+    raw_text: &str,
+    kind: ContentKind,
+    pretty: bool,
     text_color: Color32,
     copied: bool,
-) -> bool {
-    let mut copy_clicked = false;
+) -> DetailBoxAction {
+    let mut act = DetailBoxAction::default();
+    let display_text = if pretty && kind != ContentKind::Plain {
+        code_format::beautify(raw_text, kind)
+    } else {
+        raw_text.to_string()
+    };
+
     ui.allocate_ui(vec2(col_w, 0.0), |ui| {
         ui.vertical(|ui| {
             ui.set_width(col_w);
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(
-                RichText::new(title)
-                    .font(semibold(TextSize::XS))
-                    .color(p.text_dim),
-            );
-            Frame::new()
-                .fill(p.panel_bg)
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(title)
+                        .font(semibold(TextSize::XS))
+                        .color(p.text_dim),
+                );
+                if let Some(tag) = kind.badge_label() {
+                    badge(ui, tag, p.accent);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tip = if copied { "Skopírované!" } else { "Kopírovať" };
+                    let icon = if copied { Icon::Check } else { Icon::Copy };
+                    if widgets::icon_button(ui, icon, tip).clicked() {
+                        act.copy = true;
+                    }
+                    if widgets::icon_button(ui, Icon::Maximize, "Zväčšiť v okne (Detail)").clicked() {
+                        act.expand = true;
+                    }
+                    if kind != ContentKind::Plain {
+                        let lbl = if pretty { "Pretty" } else { "Raw" };
+                        if ui
+                            .selectable_label(pretty, RichText::new(lbl).size(TextSize::XS))
+                            .pointer()
+                            .on_hover_text("Prepnúť formátovanie (Pretty / Raw)")
+                            .clicked()
+                        {
+                            act.toggle_pretty = true;
+                        }
+                    }
+                });
+            });
+
+            let frame_resp = Frame::new()
+                .fill(p.bg)
                 .corner_radius(Radius::MD)
                 .inner_margin(Margin::same(10))
                 .stroke(Stroke::new(1.0, p.border))
@@ -1642,36 +1887,574 @@ fn detail_copy_box(
                     let inner_w = (col_w - 22.0).max(120.0);
                     ui.set_min_width(inner_w);
                     ui.set_min_height(100.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let text_w = (inner_w - 30.0).max(90.0);
-                        ui.allocate_ui(vec2(text_w, 0.0), |ui| {
-                            ScrollArea::vertical()
-                                .id_salt(scroll_id)
-                                .max_height(180.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(text_w);
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(text)
-                                                .monospace()
-                                                .size(TextSize::XS)
-                                                .color(text_color),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                    ScrollArea::both()
+                        .id_salt(scroll_id)
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            let job = code_format::highlight_code(
+                                &display_text,
+                                kind,
+                                p,
+                                TextSize::XS,
+                                text_color,
+                            );
+                            ui.add(Label::new(job).wrap());
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            let tip = if copied { "Skopírované!" } else { "Kopírovať" };
-                            let icon = if copied { Icon::Check } else { Icon::Copy };
-                            if widgets::icon_button(ui, icon, tip).clicked() {
-                                copy_clicked = true;
+                })
+                .response
+                .interact(Sense::click());
+            if frame_resp.double_clicked() {
+                act.expand = true;
+            }
+        });
+    });
+    act
+}
+
+fn render_inspect_modal(
+    ctx: &egui::Context,
+    p: Palette,
+    mcp: &mut McpState,
+    actions: &mut Vec<McpUiAction>,
+) {
+    let Some(mut modal) = mcp.inspect_modal.take() else {
+        return;
+    };
+    let mut open = true;
+    if !modal_backdrop(ctx, "mcp-inspect-backdrop", &mut open) {
+        return;
+    }
+
+    let now = Instant::now();
+    let screen = ctx.content_rect();
+    let modal_w = (screen.width() * 0.86).clamp(520.0, 1280.0);
+    let modal_h = (screen.height() * 0.84).clamp(420.0, 880.0);
+    let mut keep_open = true;
+
+    egui::Window::new("mcp-inspect-modal")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(modal_w, modal_h))
+        .frame(
+            Frame::new()
+                .fill(p.panel_bg)
+                .corner_radius(Radius::LG)
+                .inner_margin(Margin::same(18))
+                .stroke(Stroke::new(1.0, p.border)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(modal_w - 36.0);
+            ui.set_height(modal_h - 36.0);
+
+            match modal.source {
+                InspectSource::LogEntry(entry_id) => {
+                    let Some(entry) = mcp.activity_log.iter().find(|e| e.id == entry_id).cloned() else {
+                        keep_open = false;
+                        return;
+                    };
+                    let (out_txt, out_col, out_is_err) = if let Some(err) = &entry.error_message {
+                        (err.as_str(), p.deleted, true)
+                    } else if let Some(prev) = &entry.result_preview {
+                        (prev.as_str(), p.text, false)
+                    } else {
+                        ("Príkaz prebehol bez výstupných riadkov.", p.text_dim, false)
+                    };
+                    let q_kind = code_format::detect_kind(&entry.query, Some(&entry.engine));
+                    let r_kind = if out_is_err {
+                        ContentKind::Plain
+                    } else {
+                        code_format::detect_kind(out_txt, None)
+                    };
+
+                    // Header
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("DETAIL MCP DOPYTU")
+                                .font(semibold(TextSize::LG))
+                                .color(p.text),
+                        );
+                        badge(ui, &entry.caller, p.accent);
+                        badge(ui, &entry.server_name, p.text_dim);
+                        if !entry.database_name.is_empty() && entry.database_name != "-" {
+                            badge(ui, &entry.database_name, p.accent);
+                        }
+                        badge(ui, &entry.engine, p.text_dim);
+                        ui.label(
+                            RichText::new(format!("{} · {} riadkov · {}ms", entry.timestamp, entry.row_count, entry.duration_ms))
+                                .monospace()
+                                .size(TextSize::XS)
+                                .color(p.text_dim),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(ui, Icon::Close, "Zavrieť (Esc)").clicked() {
+                                keep_open = false;
                             }
                         });
                     });
+
+                    ui.add_space(8.0);
+
+                    // Pane switcher + toolbar
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (pane, lbl) in [
+                            (InspectPane::Query, "Dopyt (Query)"),
+                            (InspectPane::Result, "Výsledok / Odpoveď"),
+                            (InspectPane::Split, "Vedľa seba (Split)"),
+                        ] {
+                            if ui.selectable_label(modal.pane == pane, lbl).pointer().clicked() {
+                                modal.pane = pane;
+                                modal.search_match_idx = 0;
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(modal.pretty, "Pretty Print")
+                            .pointer()
+                            .clicked()
+                        {
+                            modal.pretty = !modal.pretty;
+                            modal.search_match_idx = 0;
+                        }
+                        if ui
+                            .selectable_label(modal.line_numbers, "Čísla riadkov")
+                            .pointer()
+                            .clicked()
+                        {
+                            modal.line_numbers = !modal.line_numbers;
+                        }
+                        if ui
+                            .selectable_label(modal.word_wrap, "Zalamovať")
+                            .pointer()
+                            .clicked()
+                        {
+                            modal.word_wrap = !modal.word_wrap;
+                        }
+
+                        ui.separator();
+                        ui.add(
+                            TextEdit::singleline(&mut modal.search_query)
+                                .hint_text("Hľadať…")
+                                .desired_width(150.0),
+                        );
+
+                        let active_raw = match modal.pane {
+                            InspectPane::Query => entry.query.as_str(),
+                            InspectPane::Result | InspectPane::Split => out_txt,
+                        };
+                        let active_kind = match modal.pane {
+                            InspectPane::Query => q_kind,
+                            InspectPane::Result | InspectPane::Split => r_kind,
+                        };
+                        let active_display = if modal.pretty && active_kind != ContentKind::Plain {
+                            code_format::beautify(active_raw, active_kind)
+                        } else {
+                            active_raw.to_string()
+                        };
+
+                        if !modal.search_query.trim().is_empty() {
+                            let lower_t = active_display.to_ascii_lowercase();
+                            let lower_q = modal.search_query.trim().to_ascii_lowercase();
+                            let count = lower_t.match_indices(&lower_q).count();
+                            let cur = if count == 0 { 0 } else { (modal.search_match_idx % count) + 1 };
+                            ui.label(
+                                RichText::new(format!("{cur}/{count}"))
+                                    .monospace()
+                                    .size(TextSize::XS)
+                                    .color(if count == 0 { p.deleted } else { p.text_dim }),
+                            );
+                            if count > 0 {
+                                if ui.small_button("▲").pointer().clicked() {
+                                    modal.search_match_idx = (modal.search_match_idx + count - 1) % count;
+                                }
+                                if ui.small_button("▼").pointer().clicked() {
+                                    modal.search_match_idx = (modal.search_match_idx + 1) % count;
+                                }
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let copied = modal.copied_until.is_some_and(|t| now < t);
+                            let copy_lbl = if copied { "Skopírované!" } else { "Kopírovať" };
+                            if widgets::icon_text_button(
+                                ui,
+                                if copied { Icon::Check } else { Icon::Copy },
+                                copy_lbl,
+                                false,
+                                None,
+                            )
+                            .pointer()
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(active_display.clone());
+                                modal.copied_until = Some(now + Duration::from_secs(2));
+                            }
+                            if entry.request_type == "execute_query"
+                                && ui.button("Otvoriť v Query Tabe").pointer().clicked()
+                            {
+                                actions.push(McpUiAction::OpenInQueryTab {
+                                    server_id: entry.server_name.clone(),
+                                    database: if entry.database_name == "-" {
+                                        String::new()
+                                    } else {
+                                        entry.database_name.clone()
+                                    },
+                                    query: entry.query.clone(),
+                                });
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    let avail_h = ui.available_height();
+                    match modal.pane {
+                        InspectPane::Query => {
+                            let txt = if modal.pretty && q_kind != ContentKind::Plain {
+                                code_format::beautify(&entry.query, q_kind)
+                            } else {
+                                entry.query.clone()
+                            };
+                            render_code_viewport(
+                                ui,
+                                p,
+                                ("mcp-modal-q", entry.id),
+                                &txt,
+                                q_kind,
+                                p.text,
+                                modal.line_numbers,
+                                modal.word_wrap,
+                                &modal.search_query,
+                                modal.search_match_idx,
+                                avail_h,
+                            );
+                        }
+                        InspectPane::Result => {
+                            let txt = if modal.pretty && r_kind != ContentKind::Plain {
+                                code_format::beautify(out_txt, r_kind)
+                            } else {
+                                out_txt.to_string()
+                            };
+                            render_code_viewport(
+                                ui,
+                                p,
+                                ("mcp-modal-r", entry.id),
+                                &txt,
+                                r_kind,
+                                out_col,
+                                modal.line_numbers,
+                                modal.word_wrap,
+                                &modal.search_query,
+                                modal.search_match_idx,
+                                avail_h,
+                            );
+                        }
+                        InspectPane::Split => {
+                            let gap = 12.0;
+                            let half_w = ((ui.available_width() - gap) * 0.5).max(200.0);
+                            let q_txt = if modal.pretty && q_kind != ContentKind::Plain {
+                                code_format::beautify(&entry.query, q_kind)
+                            } else {
+                                entry.query.clone()
+                            };
+                            let r_txt = if modal.pretty && r_kind != ContentKind::Plain {
+                                code_format::beautify(out_txt, r_kind)
+                            } else {
+                                out_txt.to_string()
+                            };
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui(vec2(half_w, avail_h), |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("DOPYT (QUERY)")
+                                                .font(semibold(TextSize::XS))
+                                                .color(p.text_dim),
+                                        );
+                                        ui.add_space(4.0);
+                                        render_code_viewport(
+                                            ui,
+                                            p,
+                                            ("mcp-modal-sq", entry.id),
+                                            &q_txt,
+                                            q_kind,
+                                            p.text,
+                                            modal.line_numbers,
+                                            modal.word_wrap,
+                                            &modal.search_query,
+                                            modal.search_match_idx,
+                                            (avail_h - 24.0).max(120.0),
+                                        );
+                                    });
+                                });
+                                ui.add_space(gap);
+                                ui.allocate_ui(vec2(half_w, avail_h), |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("VÝSLEDOK / ODPOVEĎ")
+                                                .font(semibold(TextSize::XS))
+                                                .color(p.text_dim),
+                                        );
+                                        ui.add_space(4.0);
+                                        render_code_viewport(
+                                            ui,
+                                            p,
+                                            ("mcp-modal-sr", entry.id),
+                                            &r_txt,
+                                            r_kind,
+                                            out_col,
+                                            modal.line_numbers,
+                                            modal.word_wrap,
+                                            &modal.search_query,
+                                            modal.search_match_idx,
+                                            (avail_h - 24.0).max(120.0),
+                                        );
+                                    });
+                                });
+                            });
+                        }
+                    }
+                }
+                InspectSource::PendingRequest(req_id) => {
+                    let Some(req) = mcp.pending_requests.iter_mut().find(|r| r.id == req_id) else {
+                        keep_open = false;
+                        return;
+                    };
+                    let kind = code_format::detect_kind(&req.edited_query, Some(&req.engine));
+
+                    // Header
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("KONTROLA A SCHVÁLENIE DOPYTU")
+                                .font(semibold(TextSize::LG))
+                                .color(p.modified),
+                        );
+                        badge(ui, &req.caller, p.accent);
+                        badge(ui, &req.server_name, p.text_dim);
+                        if !req.database_name.is_empty() && req.database_name != "-" {
+                            badge(ui, &req.database_name, p.accent);
+                        }
+                        if let Some(tag) = kind.badge_label() {
+                            badge(ui, tag, p.accent);
+                        }
+                        if req.edited_query != req.query_text {
+                            badge(ui, "Upravené", p.modified);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(ui, Icon::Close, "Zavrieť (Esc)").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Toolbar
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if widgets::icon_text_button(
+                            ui,
+                            Icon::Format,
+                            "Formátovať (Beautify)",
+                            false,
+                            None,
+                        )
+                        .pointer()
+                        .clicked()
+                        {
+                            req.edited_query = code_format::beautify(&req.edited_query, kind);
+                        }
+                        let edit_lbl = if modal.edit_mode { "Farebný náhľad" } else { "Upraviť text" };
+                        if ui.selectable_label(modal.edit_mode, edit_lbl).pointer().clicked() {
+                            modal.edit_mode = !modal.edit_mode;
+                        }
+                        if !modal.edit_mode {
+                            if ui.selectable_label(modal.line_numbers, "Čísla riadkov").pointer().clicked() {
+                                modal.line_numbers = !modal.line_numbers;
+                            }
+                            if ui.selectable_label(modal.word_wrap, "Zalamovať").pointer().clicked() {
+                                modal.word_wrap = !modal.word_wrap;
+                            }
+                            ui.add(
+                                TextEdit::singleline(&mut modal.search_query)
+                                    .hint_text("Hľadať…")
+                                    .desired_width(150.0),
+                            );
+                        }
+                        if req.edited_query != req.query_text
+                            && ui.button("Obnoviť pôvodný").pointer().clicked()
+                        {
+                            req.edited_query = req.query_text.clone();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let copied = modal.copied_until.is_some_and(|t| now < t);
+                            let copy_lbl = if copied { "Skopírované!" } else { "Kopírovať" };
+                            if widgets::icon_text_button(
+                                ui,
+                                if copied { Icon::Check } else { Icon::Copy },
+                                copy_lbl,
+                                false,
+                                None,
+                            )
+                            .pointer()
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(req.edited_query.clone());
+                                modal.copied_until = Some(now + Duration::from_secs(2));
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    let code_h = (ui.available_height() - 44.0).max(160.0);
+                    if modal.edit_mode {
+                        Frame::new()
+                            .fill(p.bg)
+                            .corner_radius(Radius::MD)
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, p.border))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt(("mcp-modal-pend-edit", req.id))
+                                    .max_height(code_h - 20.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            TextEdit::multiline(&mut req.edited_query)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(20),
+                                        );
+                                    });
+                            });
+                    } else {
+                        let shown = if modal.pretty && kind != ContentKind::Plain {
+                            code_format::beautify(&req.edited_query, kind)
+                        } else {
+                            req.edited_query.clone()
+                        };
+                        render_code_viewport(
+                            ui,
+                            p,
+                            ("mcp-modal-pend-view", req.id),
+                            &shown,
+                            kind,
+                            p.text,
+                            modal.line_numbers,
+                            modal.word_wrap,
+                            &modal.search_query,
+                            modal.search_match_idx,
+                            code_h,
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let approve_btn = egui::Button::new(
+                            RichText::new("Schváliť a spustiť")
+                                .font(semibold(TextSize::SM))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(p.added)
+                        .corner_radius(Radius::MD)
+                        .min_size(vec2(148.0, 30.0));
+                        if ui.add(approve_btn).pointer().clicked() {
+                            actions.push(McpUiAction::ApproveRequest(req.id));
+                            keep_open = false;
+                        }
+
+                        let reject_btn = egui::Button::new(
+                            RichText::new("Zamietnuť")
+                                .font(semibold(TextSize::SM))
+                                .color(p.deleted),
+                        )
+                        .fill(p.deleted.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0, p.deleted.gamma_multiply(0.5)))
+                        .corner_radius(Radius::MD)
+                        .min_size(vec2(100.0, 30.0));
+                        if ui.add(reject_btn).pointer().clicked() {
+                            actions.push(McpUiAction::RejectRequest(
+                                req.id,
+                                "Zamietnuté používateľom v NightDB".to_string(),
+                            ));
+                            keep_open = false;
+                        }
+                    });
+                }
+            }
+        });
+
+    if keep_open {
+        mcp.inspect_modal = Some(modal);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_viewport(
+    ui: &mut Ui,
+    p: Palette,
+    scroll_id: (&str, u64),
+    text: &str,
+    kind: ContentKind,
+    base_color: Color32,
+    line_numbers: bool,
+    word_wrap: bool,
+    search_query: &str,
+    active_match_idx: usize,
+    height: f32,
+) {
+    let mut job = code_format::highlight_code(text, kind, p, TextSize::SM, base_color);
+    let _matches = code_format::apply_search_highlights(
+        &mut job,
+        text,
+        search_query,
+        active_match_idx,
+        p,
+    );
+
+    Frame::new()
+        .fill(p.bg)
+        .corner_radius(Radius::MD)
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.0, p.border))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - 24.0).max(80.0));
+            ScrollArea::both()
+                .id_salt(scroll_id)
+                .max_height((height - 24.0).max(80.0))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        if line_numbers {
+                            let line_count = text.lines().count().max(1);
+                            let gutter: String = (1..=line_count)
+                                .map(|n| format!("{n:>4}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.add(
+                                Label::new(
+                                    RichText::new(gutter)
+                                        .monospace()
+                                        .size(TextSize::SM)
+                                        .color(p.text_dim.gamma_multiply(0.65)),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add_space(10.0);
+                        }
+                        if word_wrap {
+                            ui.add(Label::new(job).wrap());
+                        } else {
+                            ui.add(Label::new(job).extend());
+                        }
+                    });
                 });
         });
-    });
-    copy_clicked
 }

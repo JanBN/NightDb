@@ -2,6 +2,7 @@
 
 mod backend;
 mod catalog;
+mod code_format;
 mod command_palette;
 mod config;
 mod conn_transfer_dialog;

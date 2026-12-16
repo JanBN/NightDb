@@ -447,6 +447,8 @@ fn show_field_spec_autocomplete(
     let idx = ac.selected.min(matches.len() - 1);
     ac.selected = idx;
 
+    let mut scroll_to_selected = resp.changed() || resp.gained_focus() || toggle_clicked;
+
     // Keyboard navigation while TextEdit has focus
     if resp.has_focus() {
         let (down, up, enter, shift, esc) = ui.input(|i| {
@@ -465,8 +467,10 @@ fn show_field_spec_autocomplete(
         }
         if down {
             ac.selected = (ac.selected + 1) % matches.len();
+            scroll_to_selected = true;
         } else if up {
             ac.selected = (ac.selected + matches.len() - 1) % matches.len();
+            scroll_to_selected = true;
         } else if enter {
             let f = matches[ac.selected];
             let token = if shift {
@@ -522,7 +526,7 @@ fn show_field_spec_autocomplete(
                                     },
                                 );
                             });
-                            if is_sel {
+                            if is_sel && scroll_to_selected {
                                 ui.scroll_to_rect(row_resp.response.rect, None);
                             }
                         }
@@ -661,6 +665,8 @@ fn show_inline_autocomplete(
 
     ac.selected = ac.selected.min(matches.len() - 1);
 
+    let mut scroll_to_selected = resp.changed() || resp.gained_focus() || toggle_clicked;
+
     if resp.has_focus() {
         let (down, up, enter, esc) = ui.input(|i| {
             (
@@ -677,8 +683,10 @@ fn show_inline_autocomplete(
         }
         if down {
             ac.selected = (ac.selected + 1) % matches.len();
+            scroll_to_selected = true;
         } else if up {
             ac.selected = (ac.selected + matches.len() - 1) % matches.len();
+            scroll_to_selected = true;
         } else if enter {
             let chosen = matches[ac.selected].clone();
             ac.owner_id = None;
@@ -720,7 +728,7 @@ fn show_inline_autocomplete(
                                 }
                                 r.clicked()
                             });
-                            if is_sel {
+                            if is_sel && scroll_to_selected {
                                 ui.scroll_to_rect(row_resp.response.rect, None);
                             }
                             if row_resp.inner {
@@ -1457,5 +1465,59 @@ mod tests {
         };
         assert_eq!(rule.field, "collectionPlace.collectionPlaceId");
         assert_eq!(rule.value_type, MongoVqbType::ObjectId);
+    }
+
+    #[test]
+    fn vqb_projection_autocomplete_preserves_scroll_position() {
+        let mut h = make_harness();
+        for i in 0..20 {
+            h.state_mut().1.available_fields.push(MongoVqbField {
+                name: format!("extraField_{i:02}"),
+                ty: MongoVqbType::String,
+                sample_values: vec![],
+            });
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let toggles: Vec<_> = h.get_all_by_label("▾").collect();
+        toggles[1].click();
+        for _ in 0..3 {
+            h.step();
+        }
+
+        let ac_id = h
+            .state()
+            .1
+            .ac
+            .owner_id
+            .expect("projection autocomplete should be open");
+        let popup_rect = h
+            .ctx
+            .memory(|m| m.area_rect(ac_id.with("popup")))
+            .expect("popup area rect");
+
+        // Hover over the popup, scroll down, and step several frames to ensure it does not snap back.
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(popup_rect.center()));
+        h.step();
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -600.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        for _ in 0..10 {
+            h.step();
+        }
+
+        let last_item_rect = h.get_by_label("extraField_19").rect();
+        assert!(
+            popup_rect.contains(last_item_rect.center()),
+            "expected last item {last_item_rect:?} to stay scrolled into popup {popup_rect:?}"
+        );
     }
 }

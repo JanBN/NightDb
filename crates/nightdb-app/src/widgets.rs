@@ -53,6 +53,8 @@ pub enum Icon {
     CollapseAll,
     DockSide,
     DockBelow,
+    Maximize,
+    Format,
 }
 
 /// Paint a crisp 16x16 vector icon centered in `rect`.
@@ -345,6 +347,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([at(-5.8, 0.0), at(5.8, 0.0)], thin);
             let bottom_half = Rect::from_min_max(at(-4.5, 1.2), at(4.5, 3.8));
             painter.rect_filled(bottom_half, 0.8, color.gamma_multiply(0.45));
+        }
+        Icon::Maximize => {
+            // Diagonal expand arrows (top-right and bottom-left)
+            line(&[(1.0, -4.5), (4.5, -4.5), (4.5, -1.0)]);
+            painter.line_segment([at(1.0, -1.0), at(4.5, -4.5)], s);
+            line(&[(-1.0, 4.5), (-4.5, 4.5), (-4.5, 1.0)]);
+            painter.line_segment([at(-1.0, 1.0), at(-4.5, 4.5)], s);
+        }
+        Icon::Format => {
+            // Indented code lines (beautify / format)
+            painter.line_segment([at(-5.0, -4.0), at(5.0, -4.0)], s);
+            painter.line_segment([at(-2.5, -1.3), at(5.0, -1.3)], s);
+            painter.line_segment([at(-2.5, 1.3), at(3.5, 1.3)], s);
+            painter.line_segment([at(-5.0, 4.0), at(4.0, 4.0)], s);
         }
     }
 }
