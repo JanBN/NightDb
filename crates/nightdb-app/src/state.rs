@@ -136,6 +136,12 @@ pub enum AppEvent {
         dropped_database: Option<String>,
         result: Result<String, String>,
     },
+    /// Result of dropping one or more databases.
+    DatabasesDropped {
+        conn_id: String,
+        dropped: Vec<String>,
+        errors: Vec<(String, String)>,
+    },
     /// Database settings / properties query completed.
     DbSettingsLoaded {
         key: SessionKey,

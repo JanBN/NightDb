@@ -89,12 +89,12 @@ pub enum SidebarAction {
     RenameMongoCollection(SessionKey, String),
     ClearMongoCollections(SessionKey, Vec<String>),
     DropMongoCollections(SessionKey, Vec<String>),
-    DropMongoDatabase(SessionKey),
+    DropMongoDatabase(Vec<SessionKey>),
     // SQL & cross-engine database / object management
     CreateDatabase(SessionKey),
     DatabaseSettings(SessionKey),
     RenameDatabase(SessionKey),
-    DropDatabase(SessionKey),
+    DropDatabase(Vec<SessionKey>),
     OpenDbTools(SessionKey, crate::db_admin_dialog::DbToolsTab),
     CreateTable(SessionKey),
     RenameTable(SessionKey, TableInfo),
@@ -1966,7 +1966,18 @@ pub fn handle_keyboard(
                 .as_ref()
                 .filter(|k| !k.database.is_empty() && is_mongo_conn(&k.conn_id))
             {
-                actions.push(SidebarAction::DropMongoDatabase(key.clone()));
+                let mut drop_keys: Vec<SessionKey> = if state.selected_databases.contains(key) {
+                    state
+                        .selected_databases
+                        .iter()
+                        .filter(|k| k.conn_id == key.conn_id && !k.database.is_empty())
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![key.clone()]
+                };
+                drop_keys.sort_by(|a, b| a.database.cmp(&b.database));
+                actions.push(SidebarAction::DropMongoDatabase(drop_keys));
             }
         }
         if state.search.trim().is_empty()
@@ -3713,6 +3724,24 @@ fn render_rows(
                                     .iter()
                                     .find(|c| c.id == key.conn_id)
                                     .map(|c| c.kind);
+                                let mut selected_db_keys: Vec<SessionKey> =
+                                    if state.selected_databases.contains(key) {
+                                        state
+                                            .selected_databases
+                                            .iter()
+                                            .filter(|k| {
+                                                k.conn_id == key.conn_id && !k.database.is_empty()
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if selected_db_keys.is_empty() {
+                                    selected_db_keys.push(key.clone());
+                                } else {
+                                    selected_db_keys.sort_by(|a, b| a.database.cmp(&b.database));
+                                }
                                 if db_kind != Some(DbKind::Sqlite)
                                     && ui.button("Activity Monitor…").clicked()
                                 {
@@ -3728,39 +3757,33 @@ fn render_rows(
                                     actions.push(SidebarAction::RenameDatabase(key.clone()));
                                     ui.close();
                                 }
+                                let drop_lbl = if selected_db_keys.len() > 1 {
+                                    format!("Drop {} Databases…", selected_db_keys.len())
+                                } else {
+                                    "Drop Database…".to_string()
+                                };
                                 if matches!(
                                     db_kind,
                                     Some(DbKind::Postgres | DbKind::Mysql | DbKind::Mssql)
-                                ) && ui.button("Drop Database…").clicked()
+                                ) && ui.button(drop_lbl).clicked()
                                 {
-                                    actions.push(SidebarAction::DropDatabase(key.clone()));
+                                    actions.push(SidebarAction::DropDatabase(
+                                        selected_db_keys.clone(),
+                                    ));
                                     ui.close();
                                 }
                                 let is_mysql_db = db_kind == Some(DbKind::Mysql);
                                 if is_mysql_db {
                                     ui.separator();
-                                    let mut export_keys: Vec<SessionKey> = if state.selected_databases.contains(key) {
-                                        state
-                                            .selected_databases
-                                            .iter()
-                                            .filter(|k| k.conn_id == key.conn_id && !k.database.is_empty())
-                                            .cloned()
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    if export_keys.is_empty() {
-                                        export_keys.push(key.clone());
-                                    } else {
-                                        export_keys.sort_by(|a, b| a.database.cmp(&b.database));
-                                    }
-                                    let export_lbl = if export_keys.len() > 1 {
-                                        format!("Export {} Databases…", export_keys.len())
+                                    let export_lbl = if selected_db_keys.len() > 1 {
+                                        format!("Export {} Databases…", selected_db_keys.len())
                                     } else {
                                         "Export Database…".to_string()
                                     };
                                     if ui.button(export_lbl).clicked() {
-                                        actions.push(SidebarAction::ExportDatabases(export_keys));
+                                        actions.push(SidebarAction::ExportDatabases(
+                                            selected_db_keys.clone(),
+                                        ));
                                         ui.close();
                                     }
                                     if ui.button(format!("Import SQL into `{}`…", key.database)).clicked() {
@@ -3770,6 +3793,24 @@ fn render_rows(
                                 }
                             }
                             if is_mongo_db {
+                                let mut selected_db_keys: Vec<SessionKey> =
+                                    if state.selected_databases.contains(key) {
+                                        state
+                                            .selected_databases
+                                            .iter()
+                                            .filter(|k| {
+                                                k.conn_id == key.conn_id && !k.database.is_empty()
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if selected_db_keys.is_empty() {
+                                    selected_db_keys.push(key.clone());
+                                } else {
+                                    selected_db_keys.sort_by(|a, b| a.database.cmp(&b.database));
+                                }
                                 if ui.button("Create Collection…").clicked() {
                                     actions.push(SidebarAction::CreateMongoCollection(key.clone()));
                                     ui.close();
@@ -3786,8 +3827,13 @@ fn render_rows(
                                     actions.push(SidebarAction::RenameMongoDatabase(key.clone()));
                                     ui.close();
                                 }
-                                if ui.button("Drop Database").clicked() {
-                                    actions.push(SidebarAction::DropMongoDatabase(key.clone()));
+                                let drop_lbl = if selected_db_keys.len() > 1 {
+                                    format!("Drop {} Databases", selected_db_keys.len())
+                                } else {
+                                    "Drop Database".to_string()
+                                };
+                                if ui.button(drop_lbl).clicked() {
+                                    actions.push(SidebarAction::DropMongoDatabase(selected_db_keys));
                                     ui.close();
                                 }
                                 if ui.button("Copy name").clicked() {

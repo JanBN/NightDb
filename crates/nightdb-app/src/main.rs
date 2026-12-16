@@ -74,7 +74,7 @@ pub enum Confirm {
     DeleteConnection { id: String, name: String },
     DropMongoCollections { key: SessionKey, names: Vec<String> },
     ClearMongoCollections { key: SessionKey, names: Vec<String> },
-    DropMongoDatabase { key: SessionKey },
+    DropMongoDatabase { keys: Vec<SessionKey> },
     Quit,
 }
 

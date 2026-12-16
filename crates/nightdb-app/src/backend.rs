@@ -1355,6 +1355,60 @@ impl NightDbApp {
                         self.toast(true, err);
                     }
                 },
+                AppEvent::DatabasesDropped {
+                    conn_id,
+                    dropped,
+                    errors,
+                } => {
+                    for db in &dropped {
+                        let drop_key = SessionKey {
+                            conn_id: conn_id.clone(),
+                            database: db.clone(),
+                        };
+                        self.sessions.remove(&drop_key);
+                        self.tabs.retain(|t| t.session_key() != Some(&drop_key));
+                        self.sidebar.selected_databases.remove(&drop_key);
+                        if self.sidebar.selected_source.as_ref() == Some(&drop_key) {
+                            self.sidebar.selected_source = None;
+                        }
+                    }
+                    if !dropped.is_empty() {
+                        self.tab_manager
+                            .reconcile_groups(&self.tabs, &mut self.active_tab);
+                        let server_key = SessionKey {
+                            conn_id: conn_id.clone(),
+                            database: String::new(),
+                        };
+                        if self.sessions.contains_key(&server_key) {
+                            self.connect(server_key);
+                        }
+                    }
+                    if errors.is_empty() {
+                        let msg = if dropped.len() == 1 {
+                            format!("Drop database {} succeeded.", dropped[0])
+                        } else {
+                            format!("Dropped {} databases.", dropped.len())
+                        };
+                        self.log("Drop database", 0, msg.clone(), false);
+                        self.toast(false, msg);
+                    } else {
+                        let err_list: Vec<String> = errors
+                            .iter()
+                            .map(|(db, e)| format!("{db}: {e}"))
+                            .collect();
+                        let msg = if dropped.is_empty() {
+                            format!("Failed to drop database(s): {}", err_list.join("; "))
+                        } else {
+                            format!(
+                                "Dropped {} database(s); failed: {}",
+                                dropped.len(),
+                                err_list.join("; ")
+                            )
+                        };
+                        self.log("Drop database", 0, msg.clone(), true);
+                        self.toast(true, msg);
+                    }
+                }
                 AppEvent::DbSettingsLoaded { key, result } => {
                     if let Some(dlg) = &mut self.db_settings_dlg
                         && dlg.key == key
@@ -2068,41 +2122,84 @@ impl NightDbApp {
         });
     }
 
-    pub fn drop_mongo_database(&mut self, key: SessionKey) {
-        if !self.ensure_conn_writable(&key.conn_id, "drop database") {
+    pub fn drop_mongo_databases(&mut self, keys: Vec<SessionKey>) {
+        let Some(first) = keys.first() else {
+            return;
+        };
+        let conn_id = first.conn_id.clone();
+        if !self.ensure_conn_writable(&conn_id, "drop database") {
             return;
         }
-        let driver = match self.resolve_mongo_driver(&key) {
+        let driver = match self.resolve_mongo_driver(first) {
             Ok(d) => d,
             Err(e) => {
                 self.toast(true, e);
                 return;
             }
         };
-        let db_name = key.database.clone();
-        self.sessions.remove(&key);
-        let server_key = SessionKey {
-            conn_id: key.conn_id.clone(),
-            database: String::new(),
-        };
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        self.rt.spawn(async move {
-            let report = match driver
+        let db_names: Vec<String> = keys.iter().map(|k| k.database.clone()).collect();
+        self.spawn(async move {
+            let mut dropped = Vec::new();
+            let mut errors = Vec::new();
+            match driver
                 .as_any()
                 .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
             {
-                Some(m) => nightdb_drivers::mongo::drop_database(m, &db_name)
-                    .await
-                    .map(|_| format!("Dropped database `{db_name}`"))
-                    .map_err(|e| e.to_string()),
-                None => Err("Not a MongoDB driver".to_string()),
-            };
-            let _ = tx.send(AppEvent::MongoCopied {
-                target: server_key,
-                report,
-            });
-            ctx.request_repaint();
+                Some(m) => {
+                    for db_name in db_names {
+                        match nightdb_drivers::mongo::drop_database(m, &db_name).await {
+                            Ok(_) => dropped.push(db_name),
+                            Err(e) => errors.push((db_name, e.to_string())),
+                        }
+                    }
+                }
+                None => {
+                    for db_name in db_names {
+                        errors.push((db_name, "Not a MongoDB driver".to_string()));
+                    }
+                }
+            }
+            AppEvent::DatabasesDropped {
+                conn_id,
+                dropped,
+                errors,
+            }
+        });
+    }
+
+    pub fn drop_sql_databases(&mut self, keys: Vec<SessionKey>, kind: DbKind, force: bool) {
+        let Some(first) = keys.first() else {
+            return;
+        };
+        let conn_id = first.conn_id.clone();
+        if !self.ensure_conn_writable(&conn_id, "drop database") {
+            return;
+        }
+        let driver = match self.driver_for_admin_db_op(&conn_id) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let db_names: Vec<String> = keys.iter().map(|k| k.database.clone()).collect();
+        self.spawn(async move {
+            let mut dropped = Vec::new();
+            let mut errors = Vec::new();
+            for db_name in db_names {
+                match nightdb_core::db_admin::build_drop_database_sql(kind, &db_name, force) {
+                    Ok(sql) => match driver.execute_script(&sql, 100).await {
+                        Ok(_) => dropped.push(db_name),
+                        Err(e) => errors.push((db_name, e.to_string())),
+                    },
+                    Err(e) => errors.push((db_name, e)),
+                }
+            }
+            AppEvent::DatabasesDropped {
+                conn_id,
+                dropped,
+                errors,
+            }
         });
     }
 

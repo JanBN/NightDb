@@ -2159,8 +2159,10 @@ impl NightDbApp {
             SidebarAction::DropMongoCollections(key, names) => {
                 self.confirm = Some(Confirm::DropMongoCollections { key, names });
             }
-            SidebarAction::DropMongoDatabase(key) => {
-                self.confirm = Some(Confirm::DropMongoDatabase { key });
+            SidebarAction::DropMongoDatabase(keys) => {
+                if !keys.is_empty() {
+                    self.confirm = Some(Confirm::DropMongoDatabase { keys });
+                }
             }
             SidebarAction::CreateDatabase(key) => {
                 if let Some(cfg) = self.config(&key.conn_id).cloned() {
@@ -2191,27 +2193,52 @@ impl NightDbApp {
                     });
                 }
             }
-            SidebarAction::DropDatabase(key) => {
-                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+            SidebarAction::DropDatabase(keys) => {
+                if let Some(first) = keys.first()
+                    && let Some(cfg) = self.config(&first.conn_id).cloned()
+                {
                     let force_lbl = match cfg.kind {
                         DbKind::Postgres => Some("Force disconnect active sessions (WITH FORCE)".into()),
                         DbKind::Mssql => Some("Rollback active transactions immediately (SINGLE_USER)".into()),
                         _ => None,
                     };
+                    let (title, description, submit_label) = if keys.len() == 1 {
+                        let db = &first.database;
+                        (
+                            format!("Drop Database \"{db}\""),
+                            format!(
+                                "This will permanently delete database '{db}' and all its tables/data."
+                            ),
+                            "Drop Database".into(),
+                        )
+                    } else {
+                        let preview_names: Vec<&str> =
+                            keys.iter().take(5).map(|k| k.database.as_str()).collect();
+                        let list = if keys.len() > 5 {
+                            format!("{}, … (+{} more)", preview_names.join(", "), keys.len() - 5)
+                        } else {
+                            preview_names.join(", ")
+                        };
+                        (
+                            format!("Drop {} Databases", keys.len()),
+                            format!(
+                                "This will permanently delete {} databases ({list}) and all their tables/data.",
+                                keys.len()
+                            ),
+                            format!("Drop {} Databases", keys.len()),
+                        )
+                    };
                     self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
-                        title: format!("Drop Database \"{}\"", key.database),
-                        description: format!(
-                            "This will permanently delete database '{}' and all its tables/data.",
-                            key.database
-                        ),
-                        input_label: Some("Confirm DB Name".into()),
+                        title,
+                        description,
+                        input_label: None,
                         input_value: String::new(),
                         checkbox_label: force_lbl,
                         checkbox_value: false,
                         danger: true,
-                        submit_label: "Drop Database".into(),
+                        submit_label,
                         target: crate::db_admin_dialog::SqlPromptTarget::DropDatabase {
-                            key,
+                            keys,
                             kind: cfg.kind,
                         },
                     });
@@ -3535,14 +3562,27 @@ impl NightDbApp {
                 ),
                 "Clear",
             ),
-            Confirm::DropMongoDatabase { key } => (
-                "Drop database?",
-                format!(
-                    "Permanently drop database “{}” and all its collections? This cannot be undone.",
-                    key.database
-                ),
-                "Drop Database",
-            ),
+            Confirm::DropMongoDatabase { keys } => {
+                if keys.len() == 1 {
+                    (
+                        "Drop database?",
+                        format!(
+                            "Permanently drop database “{}” and all its collections? This cannot be undone.",
+                            keys[0].database
+                        ),
+                        "Drop Database",
+                    )
+                } else {
+                    (
+                        "Drop databases?",
+                        format!(
+                            "Permanently drop {} databases and all their collections? This cannot be undone.",
+                            keys.len()
+                        ),
+                        "Drop Databases",
+                    )
+                }
+            }
             Confirm::Quit => (
                 "Quit with unsaved changes?",
                 "Some tables have row changes that were not committed.".to_string(),
@@ -3583,8 +3623,8 @@ impl NightDbApp {
             Some(Confirm::ClearMongoCollections { key, names }) if yes => {
                 self.clear_mongo_collections(key, names);
             }
-            Some(Confirm::DropMongoDatabase { key }) if yes => {
-                self.drop_mongo_database(key);
+            Some(Confirm::DropMongoDatabase { keys }) if yes => {
+                self.drop_mongo_databases(keys);
             }
             Some(Confirm::Quit) if yes => {
                 self.save_workspace();
@@ -4152,16 +4192,8 @@ impl NightDbApp {
                             true,
                         );
                     }
-                    crate::db_admin_dialog::SqlPromptTarget::DropDatabase { key, .. } => {
-                        let db = key.database.clone();
-                        self.execute_admin_sql(
-                            key,
-                            sql,
-                            format!("Drop database {db}"),
-                            true,
-                            Some(db),
-                            true,
-                        );
+                    crate::db_admin_dialog::SqlPromptTarget::DropDatabase { keys, kind } => {
+                        self.drop_sql_databases(keys, kind, dlg.checkbox_value);
                     }
                     crate::db_admin_dialog::SqlPromptTarget::RenameTable { key, table, .. } => {
                         self.execute_admin_sql(

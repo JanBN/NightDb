@@ -604,7 +604,7 @@ pub enum SqlPromptTarget {
         kind: DbKind,
     },
     DropDatabase {
-        key: SessionKey,
+        keys: Vec<SessionKey>,
         kind: DbKind,
     },
     RenameTable {
@@ -661,13 +661,10 @@ impl SqlPromptDialog {
                 db_admin::build_rename_database_sql(*kind, &key.database, &self.input_value)
                     .map(|s| vec![s])
             }
-            SqlPromptTarget::DropDatabase { key, kind } => {
-                if self.input_value.trim() != key.database {
-                    return Err(format!("Type '{}' to confirm deletion.", key.database));
-                }
-                db_admin::build_drop_database_sql(*kind, &key.database, self.checkbox_value)
-                    .map(|s| vec![s])
-            }
+            SqlPromptTarget::DropDatabase { keys, kind } => keys
+                .iter()
+                .map(|k| db_admin::build_drop_database_sql(*kind, &k.database, self.checkbox_value))
+                .collect(),
             SqlPromptTarget::RenameTable { kind, table, .. } => db_admin::build_rename_table_sql(
                 *kind,
                 table.schema.as_deref(),
