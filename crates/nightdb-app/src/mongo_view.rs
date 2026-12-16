@@ -1787,7 +1787,7 @@ fn render_leaf_filter(
 
     let frame = Rect::from_min_max(
         pos2(rect.left() + 4.0, rect.top() + 3.0),
-        pos2((rect.right() - 26.0).max(rect.left() + 24.0), rect.bottom() - 4.0),
+        pos2((rect.right() - 26.0).max(rect.left() + 24.0), rect.bottom() - 3.0),
     );
     let button = Rect::from_min_size(
         pos2(frame.right() + 2.0, frame.top()),
@@ -1808,21 +1808,30 @@ fn render_leaf_filter(
     ui.painter()
         .rect(frame, Radius::SM, fill, stroke, StrokeKind::Inside);
 
-    let mut inner = frame.shrink2(vec2(2.0, 1.0)).translate(vec2(0.0, -1.0));
+    let mut inner = frame.shrink2(vec2(4.0, 0.0));
     if active {
         inner.max.x -= 16.0;
     }
-    let mut response = ui.put(
-        inner,
-        egui::TextEdit::singleline(text)
-            .id(edit_id)
-            .font(FontId::proportional(TextSize::SM))
-            .frame(egui::Frame::NONE)
-            .margin(egui::Margin::symmetric(4, 0))
-            .min_size(vec2(0.0, inner.height()))
-            .hint_text("Filter")
-            .align(egui::Align2::LEFT_CENTER),
-    );
+    let edit_w = inner.width().max(8.0);
+    let mut response = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(edit_id)
+                        .font(FontId::proportional(TextSize::SM))
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .desired_width(edit_w)
+                        .hint_text("Filter")
+                        .align(egui::Align2::LEFT_CENTER),
+                )
+            },
+        )
+        .inner;
     if let Some(err) = &validation_err {
         response = response.on_hover_text(err);
     }
