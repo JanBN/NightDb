@@ -1,12 +1,13 @@
 //! SQL editor: syntax highlighting, line numbers and completion.
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
-use egui::{Align2, Color32, FontId, Id, Key, Modifiers, RichText, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Stroke, Ui, pos2, vec2};
 use nightdb_core::driver::quote_ident;
 use nightdb_core::model::{DatabaseSchema, DbKind};
 use nightdb_core::mongo::mongo_complete;
+use nightdb_core::mongo_debug::DebugVar;
 use nightdb_core::sql::{KEYWORDS, TokenKind, tokenize};
 
 use crate::theme::{Palette, Radius, TextSize};
@@ -473,9 +474,31 @@ fn suggest_mongo(
     Some(((start, end), items))
 }
 
+pub struct EditorDebugInfo<'a> {
+    pub tab_id: u64,
+    pub breakpoints: &'a BTreeSet<u32>,
+    pub paused_line: Option<u32>,
+    pub inline_vars: &'a [(String, String, String)],
+    pub hover_vars: &'a [DebugVar],
+    pub expanded_objects: &'a HashMap<String, Vec<DebugVar>>,
+}
+
 pub struct EditorOutput {
     /// Selected character range; both ends equal the cursor when nothing is selected.
     pub selection: Option<(usize, usize)>,
+    /// 1-based line number whose breakpoint was toggled in the gutter (or via F9).
+    pub toggled_breakpoint: Option<u32>,
+    /// Object ID requested to expand from the interactive hover variable popup.
+    pub debug_expand_object: Option<String>,
+    /// Variable requested to copy as JSON from the interactive hover variable popup.
+    pub debug_copy_json: Option<nightdb_core::mongo_debug::DebugVar>,
+}
+
+#[derive(Clone)]
+struct HoverVarPopupState {
+    var_name: String,
+    anchor_pos: Pos2,
+    last_popup_rect: Option<Rect>,
 }
 
 /// The editor fills `ui`; returns where the cursor is.
@@ -486,6 +509,19 @@ pub fn sql_editor(
     completion: &mut Completion,
     schema: &DatabaseSchema,
     kind: DbKind,
+) -> EditorOutput {
+    sql_editor_with_debug(ui, id, sql, completion, schema, kind, None)
+}
+
+/// The editor fills `ui` with optional debugger breakpoint gutter and paused-line highlight.
+pub fn sql_editor_with_debug(
+    ui: &mut Ui,
+    id: Id,
+    sql: &mut String,
+    completion: &mut Completion,
+    schema: &DatabaseSchema,
+    kind: DbKind,
+    debug_info: Option<EditorDebugInfo<'_>>,
 ) -> EditorOutput {
     let p = Palette::of(ui);
     let focused = ui.memory(|m| m.has_focus(id));
@@ -531,8 +567,10 @@ pub fn sql_editor(
         completion.open = false;
     }
 
+    let has_debug_gutter = debug_info.is_some();
     let line_count = sql.split('\n').count();
-    let gutter_w = line_count.to_string().len().max(2) as f32 * 8.0 + 20.0;
+    let gutter_w = line_count.to_string().len().max(2) as f32 * 8.0
+        + if has_debug_gutter { 34.0 } else { 20.0 };
     let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
         let mut job = highlight(text.as_str(), kind, p);
         job.wrap.max_width = f32::INFINITY;
@@ -540,6 +578,10 @@ pub fn sql_editor(
     };
 
     let mut selection = None;
+    let mut toggled_breakpoint = None;
+    let mut debug_expand_object = None;
+    let mut debug_copy_json = None;
+    let toggle_bp_key = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F9));
     let height = ui.available_height();
     egui::ScrollArea::both()
         .id_salt(id.with("scroll"))
@@ -560,27 +602,277 @@ pub fn sql_editor(
                 let origin = output.galley_pos;
 
                 let left = output.text_clip_rect.left() - gutter_w;
-                let mut line = 1;
+                let mut line: u32 = 1;
                 let mut new_line = true;
                 for row in &galley.rows {
                     if new_line {
+                        let row_y = origin.y + row.rect().center().y;
+                        let row_top = origin.y + row.rect().top();
+                        let row_bottom = origin.y + row.rect().bottom();
+
+                        if let Some(ref dbg) = debug_info {
+                            if dbg.paused_line == Some(line) {
+                                let highlight_rect = egui::Rect::from_min_max(
+                                    pos2(output.text_clip_rect.left(), row_top),
+                                    pos2(output.text_clip_rect.right(), row_bottom),
+                                );
+                                ui.painter().rect_filled(
+                                    highlight_rect,
+                                    0.0,
+                                    Color32::from_rgba_unmultiplied(235, 180, 40, 42),
+                                );
+                            }
+
+                            let bp_rect = egui::Rect::from_min_max(
+                                pos2(left, row_top),
+                                pos2(left + gutter_w - 2.0, row_bottom),
+                            );
+                            let resp = ui.interact(
+                                bp_rect,
+                                id.with(("bp_gutter", line)),
+                                egui::Sense::click(),
+                            );
+                            if resp.clicked() {
+                                toggled_breakpoint = Some(line);
+                            }
+                            let dot_center = pos2(left + 10.0, row_y);
+                            if dbg.breakpoints.contains(&line) {
+                                ui.painter().circle_filled(
+                                    dot_center,
+                                    4.5,
+                                    Color32::from_rgb(225, 68, 68),
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().circle_filled(
+                                    dot_center,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(225, 68, 68, 95),
+                                );
+                            }
+                            if dbg.paused_line == Some(line) {
+                                let arrow = vec![
+                                    pos2(dot_center.x - 4.0, dot_center.y - 4.0),
+                                    pos2(dot_center.x + 4.5, dot_center.y),
+                                    pos2(dot_center.x - 4.0, dot_center.y + 4.0),
+                                ];
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    arrow,
+                                    Color32::from_rgb(245, 195, 50),
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                        }
+
                         ui.painter().text(
-                            pos2(left + gutter_w - 10.0, origin.y + row.rect().center().y),
+                            pos2(left + gutter_w - 10.0, row_y),
                             Align2::RIGHT_CENTER,
                             line.to_string(),
                             FontId::monospace(TextSize::XS),
                             p.text_dim,
                         );
+
+                        // JetBrains-style inline gray variable values at end of executed lines.
+                        if let Some(ref dbg) = debug_info
+                            && let Some(paused) = dbg.paused_line
+                            && line <= paused
+                            && !dbg.inline_vars.is_empty()
+                        {
+                            let line_text = sql.split('\n').nth((line - 1) as usize).unwrap_or("");
+                            let mut hints = Vec::new();
+                            for (vname, vval, _) in dbg.inline_vars {
+                                if contains_ident(line_text, vname) && hints.len() < 3 {
+                                    let short_val = truncate_inline(vval, 44);
+                                    hints.push(format!("{vname}: {short_val}"));
+                                }
+                            }
+                            if !hints.is_empty() {
+                                let hint_str = format!("  // {}", hints.join("  "));
+                                let x_pos = (origin.x + row.rect().right() + 12.0)
+                                    .max(output.text_clip_rect.left() + 40.0);
+                                if x_pos < output.text_clip_rect.right() - 20.0 {
+                                    let muted = Color32::from_rgba_unmultiplied(
+                                        p.text_dim.r(),
+                                        p.text_dim.g(),
+                                        p.text_dim.b(),
+                                        175,
+                                    );
+                                    ui.painter().text(
+                                        pos2(x_pos, row_y),
+                                        Align2::LEFT_CENTER,
+                                        hint_str,
+                                        FontId::monospace(TextSize::XS),
+                                        muted,
+                                    );
+                                }
+                            }
+                        }
+
                         line += 1;
                     }
                     new_line = row.ends_with_newline;
                 }
+
+                // VS Code-style interactive hover popup over variables when paused in debugger.
+                // Anchored under the variable and kept open while the pointer is inside the popup
+                // so arrays/objects can be expanded and scrolled.
+                let hover_state_id = id.with("dbg_hover_state");
+                let mut hover_state: Option<HoverVarPopupState> =
+                    ui.data_mut(|d| d.get_temp(hover_state_id));
+                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+                if let Some(ref dbg) = debug_info
+                    && dbg.paused_line.is_some()
+                    && !dbg.hover_vars.is_empty()
+                    && !esc_pressed
+                {
+                    let pointer = ui.ctx().pointer_hover_pos();
+                    let in_popup = pointer.is_some_and(|pos| {
+                        hover_state
+                            .as_ref()
+                            .and_then(|s| s.last_popup_rect)
+                            .is_some_and(|r| r.expand(12.0).contains(pos))
+                    });
+
+                    if !in_popup {
+                        if output.response.hovered()
+                            && let Some(pos) = pointer
+                        {
+                            let rel = pos - origin;
+                            let ccursor = galley.cursor_from_pos(rel);
+                            let byte_idx = byte_of(sql, ccursor.index.0);
+                            if let Some(ident) = ident_at(sql, byte_idx)
+                                && dbg.hover_vars.iter().any(|v| v.name == ident)
+                            {
+                                let same = hover_state
+                                    .as_ref()
+                                    .is_some_and(|s| s.var_name == ident);
+                                if !same {
+                                    let caret = galley.pos_from_cursor(ccursor);
+                                    let anchor = pos2(
+                                        (origin.x + caret.left()).max(8.0),
+                                        origin.y + caret.bottom() + 2.0,
+                                    );
+                                    hover_state = Some(HoverVarPopupState {
+                                        var_name: ident.to_string(),
+                                        anchor_pos: anchor,
+                                        last_popup_rect: None,
+                                    });
+                                }
+                            } else {
+                                hover_state = None;
+                            }
+                        } else {
+                            hover_state = None;
+                        }
+                    }
+
+                    if let Some(ref mut st) = hover_state
+                        && let Some(var) = dbg.hover_vars.iter().find(|v| v.name == st.var_name)
+                    {
+                        let area_resp = egui::Area::new(id.with("dbg_hover_var"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(st.anchor_pos)
+                            .constrain(true)
+                            .show(ui.ctx(), |ui| {
+                                Frame::new()
+                                    .fill(p.panel_bg)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(Radius::MD as u8))
+                                    .shadow(ui.style().visuals.popup_shadow)
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(460.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&var.name)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(TextSize::SM),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("({})", var.type_name))
+                                                    .size(TextSize::XS)
+                                                    .color(p.text_dim),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if crate::widgets::icon_text_button(
+                                                        ui,
+                                                        crate::widgets::Icon::Copy,
+                                                        "Copy as JSON",
+                                                        false,
+                                                        None,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        debug_copy_json = Some(var.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.separator();
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(id.with("dbg_hover_scroll"))
+                                            .max_height(260.0)
+                                            .show(ui, |ui| {
+                                                if var.expandable {
+                                                    match crate::mongo_debug_panel::render_var_row(
+                                                        ui,
+                                                        var,
+                                                        dbg.expanded_objects,
+                                                        dbg.tab_id,
+                                                        ("hover", 0),
+                                                    ) {
+                                                        Some(crate::mongo_debug_panel::VarRowAction::Expand(oid)) => {
+                                                            debug_expand_object = Some(oid);
+                                                        }
+                                                        Some(crate::mongo_debug_panel::VarRowAction::CopyAsJson(v)) => {
+                                                            debug_copy_json = Some(v);
+                                                        }
+                                                        None => {}
+                                                    }
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&var.value)
+                                                                .monospace()
+                                                                .size(TextSize::XS)
+                                                                .color(p.accent),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                            });
+                        st.last_popup_rect = Some(area_resp.response.rect);
+                    } else {
+                        hover_state = None;
+                    }
+                } else {
+                    hover_state = None;
+                }
+
+                ui.data_mut(|d| {
+                    if let Some(st) = hover_state {
+                        d.insert_temp(hover_state_id, st);
+                    } else {
+                        d.remove::<HoverVarPopupState>(hover_state_id);
+                    }
+                });
 
                 let Some(range) = output.cursor_range else {
                     return;
                 };
                 let (a, b) = (range.primary.index.0, range.secondary.index.0);
                 selection = Some((a.min(b), a.max(b)));
+                if toggle_bp_key && has_debug_gutter {
+                    let byte_pos = byte_of(sql, a);
+                    let cur_line = sql[..byte_pos].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+                    toggled_breakpoint = Some(cur_line);
+                }
 
                 let typed = ui.input(|i| {
                     i.events.iter().any(|e| {
@@ -608,7 +900,77 @@ pub fn sql_editor(
                 }
             });
         });
-    EditorOutput { selection }
+    EditorOutput {
+        selection,
+        toggled_breakpoint,
+        debug_expand_object,
+        debug_copy_json,
+    }
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn ident_at(text: &str, byte_idx: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let idx = byte_idx.min(bytes.len().saturating_sub(1));
+    if !is_ident_char(bytes[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_ident_char(bytes[end]) {
+        end += 1;
+    }
+    let s = &text[start..end];
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn contains_ident(line: &str, ident: &str) -> bool {
+    if ident.is_empty() || !line.contains(ident) {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    while let Some(found) = line[pos..].find(ident) {
+        let start = pos + found;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn truncate_inline(s: &str, max_chars: usize) -> String {
+    let mut count = 0;
+    let mut end = s.len();
+    for (i, _) in s.char_indices() {
+        if count == max_chars {
+            end = i;
+            break;
+        }
+        count += 1;
+    }
+    if end < s.len() {
+        format!("{}…", &s[..end])
+    } else {
+        s.to_string()
+    }
 }
 
 fn popup(ui: &mut Ui, id: Id, at: egui::Pos2, completion: &mut Completion) {

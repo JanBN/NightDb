@@ -1400,7 +1400,7 @@ fn extract_upsert(options: Option<&MongoValue>) -> bool {
     false
 }
 
-fn docs_result(
+pub(crate) fn docs_result(
     collection: Option<String>,
     docs: Vec<MongoValue>,
     start: Instant,
@@ -1440,7 +1440,17 @@ impl MongoDriver {
         let script_owned = script.to_string();
 
         let output = tokio::task::spawn_blocking(move || {
-            run_boa_mongo_script(&client, &db_name, &handle, &script_owned, max_rows)
+            if crate::mongo_v8::is_v8_node_available() {
+                crate::mongo_v8::run_v8_mongo_script(
+                    Some(&client),
+                    &db_name,
+                    &handle,
+                    &script_owned,
+                    max_rows,
+                )
+            } else {
+                run_boa_mongo_script(&client, &db_name, &handle, &script_owned, max_rows)
+            }
         })
         .await
         .map_err(|e| DbError::Query(format!("JS runtime task panicked: {e}")))??;
@@ -1458,22 +1468,70 @@ impl MongoDriver {
         res.console_logs = output.logs;
         Ok(vec![res])
     }
+
+    /// Executes a MongoDB JS script under the V8 Inspector (CDP) debugger.
+    pub async fn debug_js_script(
+        &self,
+        script: &str,
+        max_rows: usize,
+        initial_breakpoints: Vec<u32>,
+        initial_watches: Vec<String>,
+        cmd_rx: std::sync::mpsc::Receiver<nightdb_core::mongo_debug::DebugCommand>,
+        event_tx: std::sync::mpsc::Sender<nightdb_core::mongo_debug::DebugEvent>,
+        aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> DbResult<Vec<QueryResult>> {
+        let start = Instant::now();
+        let client = self.get_client().await?.clone();
+        let db_name = self.active_database().await;
+        let handle = tokio::runtime::Handle::current();
+        let script_owned = script.to_string();
+
+        let output = tokio::task::spawn_blocking(move || {
+            crate::mongo_v8::debug_v8_mongo_script(
+                Some(&client),
+                &db_name,
+                &handle,
+                &script_owned,
+                max_rows,
+                initial_breakpoints,
+                initial_watches,
+                cmd_rx,
+                event_tx,
+                aborted,
+            )
+        })
+        .await
+        .map_err(|e| DbError::Query(format!("V8 debug task panicked: {e}")))??;
+
+        if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
+            return Ok(vec![QueryResult {
+                elapsed_ms: start.elapsed().as_millis(),
+                affected_rows: output.affected_rows,
+                console_logs: output.logs,
+                ..Default::default()
+            }]);
+        }
+        let mut res = docs_result(None, output.docs, start, false, None);
+        res.affected_rows = output.affected_rows;
+        res.console_logs = output.logs;
+        Ok(vec![res])
+    }
 }
 
 #[derive(Debug, Clone)]
-struct JsWriteOp {
-    db_name: String,
-    coll_name: String,
-    op: String,
-    args_preview: String,
-    result: serde_json::Value,
-    affected: u64,
+pub(crate) struct JsWriteOp {
+    pub(crate) db_name: String,
+    pub(crate) coll_name: String,
+    pub(crate) op: String,
+    pub(crate) args_preview: String,
+    pub(crate) result: serde_json::Value,
+    pub(crate) affected: u64,
 }
 
-struct JsScriptOutput {
-    docs: Vec<MongoValue>,
-    logs: Vec<String>,
-    affected_rows: Option<u64>,
+pub(crate) struct JsScriptOutput {
+    pub(crate) docs: Vec<MongoValue>,
+    pub(crate) logs: Vec<String>,
+    pub(crate) affected_rows: Option<u64>,
 }
 
 #[derive(Clone, boa_engine::Trace, boa_engine::Finalize)]
@@ -1837,7 +1895,7 @@ fn js_value_to_json(val: &JsValue, ctx: &mut Context) -> JsResult<serde_json::Va
     serde_json::from_str(&s).map_err(|e| JsError::from_opaque(js_string!(e.to_string()).into()))
 }
 
-async fn exec_bridge_op(
+pub(crate) async fn exec_bridge_op(
     client: &Client,
     db_name: &str,
     coll_name: &str,
@@ -2164,7 +2222,7 @@ async fn exec_bridge_op(
     }
 }
 
-fn is_write_or_ddl_op(op: &str) -> bool {
+pub(crate) fn is_write_or_ddl_op(op: &str) -> bool {
     matches!(
         op,
         "insertOne"
@@ -2180,7 +2238,7 @@ fn is_write_or_ddl_op(op: &str) -> bool {
     )
 }
 
-fn write_op_affected(op: &str, res: &serde_json::Value) -> u64 {
+pub(crate) fn write_op_affected(op: &str, res: &serde_json::Value) -> u64 {
     match op {
         "insertOne" => 1,
         "insertMany" => res
@@ -2211,7 +2269,7 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn format_js_args_preview(op: &str, args: &serde_json::Value) -> String {
+pub(crate) fn format_js_args_preview(op: &str, args: &serde_json::Value) -> String {
     const MAX_PREVIEW: usize = 100;
     match op {
         "drop" => String::new(),
@@ -2236,7 +2294,7 @@ fn format_js_args_preview(op: &str, args: &serde_json::Value) -> String {
     }
 }
 
-fn format_write_ops_log(ops: &[JsWriteOp]) -> String {
+pub(crate) fn format_write_ops_log(ops: &[JsWriteOp]) -> String {
     const MAX_LOGGED_WRITE_OPS: usize = 200;
     let mut blocks = Vec::with_capacity(ops.len().min(MAX_LOGGED_WRITE_OPS) + 2);
 

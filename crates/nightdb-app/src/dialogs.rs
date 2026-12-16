@@ -1250,3 +1250,135 @@ pub fn new_query_picker_dialog(
     }
     answer
 }
+
+#[derive(Debug, Clone)]
+pub struct V8RuntimeDialog {
+    pub pending_tab_id: u64,
+    pub pending_sql: String,
+    pub target_path: std::path::PathBuf,
+    pub downloading: bool,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub status: String,
+    pub error: Option<String>,
+    pub cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl V8RuntimeDialog {
+    pub fn new(pending_tab_id: u64, pending_sql: String, target_path: std::path::PathBuf) -> Self {
+        Self {
+            pending_tab_id,
+            pending_sql,
+            target_path,
+            downloading: false,
+            downloaded: 0,
+            total: None,
+            status: String::new(),
+            error: None,
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V8RuntimeAction {
+    Download,
+    Cancel,
+}
+
+/// Modal dialog prompting the user to download portable Node.js (V8) with live progress.
+pub fn v8_runtime_dialog(
+    ctx: &egui::Context,
+    dialog: &mut V8RuntimeDialog,
+) -> Option<V8RuntimeAction> {
+    let mut action = None;
+    let modal = egui::Modal::new(egui::Id::unique("v8-runtime-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(460.0);
+        ui.label(RichText::new("V8 Runtime Required for Debugging").font(semibold(TextSize::LG)));
+        ui.add_space(Space::SM);
+
+        ui.label(
+            RichText::new(
+                "Debugging MongoDB JavaScript requires the V8 runtime (portable Node.js). \
+                 RustDB can download the official portable node.exe automatically (~30 MB) \
+                 without any system installation.",
+            )
+            .size(TextSize::SM)
+            .color(p.text),
+        );
+        ui.add_space(Space::XS);
+        ui.label(
+            RichText::new(format!("Destination: {}", dialog.target_path.display()))
+                .monospace()
+                .size(TextSize::XS)
+                .color(p.text_dim),
+        );
+
+        if let Some(err) = &dialog.error {
+            ui.add_space(Space::SM);
+            egui::Frame::new()
+                .fill(p.deleted.gamma_multiply(0.1))
+                .stroke(egui::Stroke::new(1.0, p.deleted.gamma_multiply(0.35)))
+                .corner_radius(crate::theme::Radius::MD)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(err).size(TextSize::SM).color(p.deleted));
+                });
+        }
+
+        if dialog.downloading {
+            ui.add_space(Space::MD);
+            let frac = match dialog.total {
+                Some(t) if t > 0 => (dialog.downloaded as f32 / t as f32).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            let progress_text = match dialog.total {
+                Some(t) if t > 0 => format!(
+                    "{:.1} MB / {:.1} MB",
+                    dialog.downloaded as f64 / (1024.0 * 1024.0),
+                    t as f64 / (1024.0 * 1024.0)
+                ),
+                _ => format!("{:.1} MB", dialog.downloaded as f64 / (1024.0 * 1024.0)),
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .show_percentage()
+                    .text(progress_text),
+            );
+            ui.add_space(Space::XS);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(
+                    RichText::new(&dialog.status)
+                        .size(TextSize::XS)
+                        .color(p.text_dim),
+                );
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !dialog.downloading {
+                let label = if dialog.error.is_some() {
+                    "Retry Download"
+                } else {
+                    "Download & Debug"
+                };
+                if widgets::primary_button(ui, Some(Icon::Download), label).clicked() {
+                    action = Some(V8RuntimeAction::Download);
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(V8RuntimeAction::Cancel);
+            }
+        });
+    });
+
+    if modal.should_close() && action.is_none() {
+        action = Some(V8RuntimeAction::Cancel);
+    }
+    action
+}

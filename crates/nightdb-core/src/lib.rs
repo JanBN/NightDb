@@ -23,6 +23,7 @@ pub mod filter;
 pub mod mcp;
 pub mod model;
 pub mod mongo;
+pub mod mongo_debug;
 pub mod query_designer;
 pub mod search;
 pub mod sql;

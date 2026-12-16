@@ -6,6 +6,9 @@ use std::time::Instant;
 use nightdb_core::changes::RowChange;
 use nightdb_core::driver::{DbDriver, TransactionSession};
 use nightdb_core::mcp::McpLogEntry;
+use nightdb_core::mongo_debug::{
+    DebugEvent, DebugPausedState, DebugVar, MongoDebugSessionHandle,
+};
 use nightdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, QueryResult, SortDir, SortSpec, TableInfo,
     TableQuery,
@@ -128,6 +131,20 @@ pub enum AppEvent {
     },
     /// Result of updating a single MongoDB document via `replaceOne`.
     MongoDocUpdated(Result<String, String>),
+    /// Event from an active MongoDB V8 JS debug session.
+    MongoDebug {
+        tab: u64,
+        generation: u64,
+        event: DebugEvent,
+    },
+    /// Download progress for the managed portable V8 (Node.js) runtime.
+    V8DownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+        status: String,
+    },
+    /// Managed portable V8 (Node.js) runtime download finished.
+    V8DownloadFinished(Result<std::path::PathBuf, String>),
     DumpProgress(nightdb_core::dump::DumpProgress),
     DumpFinished(Result<nightdb_core::dump::DumpSummary, String>, String),
     /// MCP server started listening on the given port.
@@ -741,6 +758,28 @@ impl GridModel for ResultSet {
     }
 }
 
+#[derive(Default)]
+pub struct MongoDebugState {
+    pub breakpoints: BTreeSet<u32>,
+    pub session: Option<MongoDebugSessionHandle>,
+    pub paused: Option<DebugPausedState>,
+    pub watches: Vec<String>,
+    pub watch_input: String,
+    pub console_input: String,
+    pub console_history: Vec<(String, Result<DebugVar, String>)>,
+    pub expanded_objects: HashMap<String, Vec<DebugVar>>,
+    pub next_req_id: u64,
+    pub show_panel: bool,
+    pub engine_name: Option<String>,
+}
+
+impl MongoDebugState {
+    pub fn alloc_req_id(&mut self) -> u64 {
+        self.next_req_id += 1;
+        self.next_req_id
+    }
+}
+
 pub struct QueryTab {
     pub id: u64,
     pub target: Target,
@@ -756,6 +795,7 @@ pub struct QueryTab {
     pub messages: Vec<(bool, String)>,
     pub console_logs: Vec<String>,
     pub console_pretty: bool,
+    pub console_view: ConsoleViewState,
     pub running: Option<Instant>,
     pub generation: u64,
     pub editor_height: f32,
@@ -766,6 +806,42 @@ pub struct QueryTab {
     pub tx_session: Option<Arc<dyn TransactionSession>>,
     pub tx_busy: bool,
     pub mongo_view: crate::mongo_view::MongoViewState,
+    pub mongo_debug: MongoDebugState,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleViewState {
+    pub view_mode: crate::mongo_doc_dialog::MongoDocViewMode,
+    pub line_numbers: bool,
+    pub word_wrap: bool,
+    pub search: String,
+    pub search_match_idx: usize,
+    pub scroll_to_match: bool,
+    pub focus_search: bool,
+    pub expanded: std::collections::HashSet<String>,
+    pub cached_key: Option<(Option<usize>, bool, u64)>,
+    pub cached_text: String,
+    pub cached_doc: Option<nightdb_core::mongo::MongoValue>,
+}
+
+impl Default for ConsoleViewState {
+    fn default() -> Self {
+        let mut expanded = std::collections::HashSet::new();
+        expanded.insert("$".to_string());
+        Self {
+            view_mode: crate::mongo_doc_dialog::MongoDocViewMode::Json,
+            line_numbers: true,
+            word_wrap: true,
+            search: String::new(),
+            search_match_idx: 0,
+            scroll_to_match: false,
+            focus_search: false,
+            expanded,
+            cached_key: None,
+            cached_text: String::new(),
+            cached_doc: None,
+        }
+    }
 }
 
 impl QueryTab {
@@ -784,6 +860,7 @@ impl QueryTab {
             messages: Vec::new(),
             console_logs: Vec::new(),
             console_pretty: true,
+            console_view: ConsoleViewState::default(),
             running: None,
             generation: 0,
             editor_height: 220.0,
@@ -793,6 +870,7 @@ impl QueryTab {
             tx_session: None,
             tx_busy: false,
             mongo_view: Default::default(),
+            mongo_debug: Default::default(),
         }
     }
 }

@@ -23,6 +23,7 @@ mod mcp_view;
 mod mongo_copy_dialog;
 mod mongo_doc_dialog;
 mod mongo_query_builder;
+mod mongo_debug_panel;
 mod mongo_view;
 mod open_vsx;
 mod quick_open;
@@ -159,6 +160,7 @@ pub struct NightDbApp {
     pub sample_data_dlg: Option<db_admin_dialog::SampleDataDialog>,
     pub db_tools_dlg: Option<db_admin_dialog::DbToolsDialog>,
     pub password_prompt: Option<dialogs::PasswordPromptDialog>,
+    pub v8_runtime_dlg: Option<dialogs::V8RuntimeDialog>,
     pub new_query_picker: Option<dialogs::NewQueryPicker>,
     pub runtime_passwords: HashMap<String, String>,
     pub runtime_ssh_passwords: HashMap<String, String>,
@@ -170,6 +172,13 @@ pub struct NightDbApp {
 
 impl NightDbApp {
     pub fn new(ctx: &egui::Context) -> Self {
+        if let Some(dir) = config::config_dir() {
+            let exe = if cfg!(windows) { "node.exe" } else { "node" };
+            let managed = dir.join("v8-runtime").join(exe);
+            if managed.is_file() {
+                nightdb_drivers::mongo_v8::set_managed_node_path(managed);
+            }
+        }
         fonts::install(ctx);
         theme::setup(ctx);
         let settings = AppSettings::load();
@@ -263,6 +272,7 @@ impl NightDbApp {
             sample_data_dlg: None,
             db_tools_dlg: None,
             password_prompt: None,
+            v8_runtime_dlg: None,
             new_query_picker: None,
             runtime_passwords: HashMap::new(),
             runtime_ssh_passwords: HashMap::new(),
@@ -330,6 +340,7 @@ impl NightDbApp {
             || self.create_index_dlg.is_some()
             || self.sample_data_dlg.is_some()
             || self.db_tools_dlg.is_some()
+            || self.v8_runtime_dlg.is_some()
     }
 }
 

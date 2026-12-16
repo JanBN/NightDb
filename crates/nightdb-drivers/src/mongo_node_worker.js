@@ -1,0 +1,318 @@
+"use strict";
+
+const vm = require("vm");
+const net = require("net");
+const crypto = require("crypto");
+const { Worker, isMainThread, parentPort, workerData } = require("worker_threads");
+
+if (!isMainThread) {
+    // I/O worker thread: maintains a single persistent TCP connection to RustDB.
+    const { port, ctrlSab, dataSab } = workerData;
+    const ctrl = new Int32Array(ctrlSab);
+    const dataBuf = Buffer.from(dataSab);
+    const sock = net.connect({ host: "127.0.0.1", port });
+    let pendingBuf = "";
+    const queue = [];
+    let waitingInit = false;
+
+    function deliverPayload(jsonLine) {
+        const bytes = Buffer.from(jsonLine, "utf8");
+        const chunkCap = dataBuf.length;
+        let offset = 0;
+        while (offset < bytes.length || (bytes.length === 0 && offset === 0)) {
+            const end = Math.min(offset + chunkCap, bytes.length);
+            const len = end - offset;
+            if (len > 0) {
+                bytes.copy(dataBuf, 0, offset, end);
+            }
+            const hasMore = end < bytes.length ? 1 : 0;
+            Atomics.store(ctrl, 1, len);
+            Atomics.store(ctrl, 2, hasMore);
+            Atomics.store(ctrl, 0, 1);
+            Atomics.notify(ctrl, 0);
+            if (!hasMore) break;
+            offset = end;
+            // Wait for main thread to consume this chunk before writing next.
+            Atomics.wait(ctrl, 0, 1);
+        }
+    }
+
+    sock.on("data", (chunk) => {
+        pendingBuf += chunk.toString("utf8");
+        let nl;
+        while ((nl = pendingBuf.indexOf("\n")) !== -1) {
+            const line = pendingBuf.slice(0, nl);
+            pendingBuf = pendingBuf.slice(nl + 1);
+            if (line.length > 0) {
+                deliverPayload(line);
+            }
+        }
+    });
+
+    sock.on("error", (err) => {
+        deliverPayload(JSON.stringify({ ok: false, error: String(err) }));
+    });
+
+    parentPort.on("message", (msg) => {
+        if (sock.writable) {
+            sock.write(JSON.stringify(msg) + "\n");
+        }
+    });
+} else {
+    const port = parseInt(process.env.NIGHTDB_BRIDGE_PORT || "0", 10);
+    const isDebug = process.env.NIGHTDB_DEBUG === "1";
+
+    const ctrlSab = new SharedArrayBuffer(16);
+    const dataSab = new SharedArrayBuffer(1024 * 1024); // 1 MB chunk buffer
+    const ctrl = new Int32Array(ctrlSab);
+    const dataBuf = Buffer.from(dataSab);
+
+    const ioWorker = new Worker(__filename, {
+        workerData: { port, ctrlSab, dataSab },
+    });
+    ioWorker.unref();
+
+    let nextReqId = 1;
+
+    function bridgeCall(payload) {
+        const id = nextReqId++;
+        Atomics.store(ctrl, 0, 0);
+        ioWorker.postMessage({ id, ...payload });
+        const chunks = [];
+        for (;;) {
+            Atomics.wait(ctrl, 0, 0);
+            const len = Atomics.load(ctrl, 1);
+            const hasMore = Atomics.load(ctrl, 2);
+            if (len > 0) {
+                chunks.push(Buffer.from(dataBuf.subarray(0, len)));
+            }
+            if (hasMore) {
+                Atomics.store(ctrl, 0, 0);
+                Atomics.notify(ctrl, 0);
+            } else {
+                Atomics.store(ctrl, 0, 0);
+                break;
+            }
+        }
+        const raw = Buffer.concat(chunks).toString("utf8");
+        return JSON.parse(raw);
+    }
+
+    // Fetch user script from RustDB before starting inspector wait.
+    const initResp = bridgeCall({ type: "get_script" });
+    if (!initResp.ok) {
+        process.stderr.write("Failed to fetch script: " + (initResp.error || "unknown") + "\n");
+        process.exit(1);
+    }
+    const userScript = initResp.script || "";
+
+    function formatArg(a) {
+        if (a === undefined) return "undefined";
+        if (a === null) return "null";
+        if (typeof a === "object") {
+            try {
+                return JSON.stringify(a);
+            } catch (_) {
+                return String(a);
+            }
+        }
+        return String(a);
+    }
+
+    function sendLog(args) {
+        const line = args.map(formatArg).join(" ");
+        bridgeCall({ type: "log", line });
+    }
+
+    function randomObjectIdHex() {
+        const ts = Math.floor(Date.now() / 1000).toString(16).padStart(8, "0");
+        const rnd = crypto.randomBytes(8).toString("hex");
+        return ts + rnd;
+    }
+
+    const sandbox = {
+        ObjectId(hex) {
+            return { $oid: hex !== undefined ? String(hex) : randomObjectIdHex() };
+        },
+        ISODate(iso) {
+            return { $date: iso !== undefined ? String(iso) : new Date().toISOString() };
+        },
+        NumberLong(v) {
+            return { $numberLong: String(v) };
+        },
+        NumberDecimal(v) {
+            return { $numberDecimal: String(v) };
+        },
+        UUID(s) {
+            return s !== undefined ? String(s) : crypto.randomUUID();
+        },
+        print(...args) {
+            sendLog(args);
+        },
+        console: {
+            log: (...args) => sendLog(args),
+            info: (...args) => sendLog(args),
+            warn: (...args) => sendLog(args),
+            error: (...args) => sendLog(args),
+            debug: (...args) => sendLog(args),
+        },
+        __nightdb_exec(dbName, collName, op, argsJson) {
+            const resp = bridgeCall({
+                type: "exec",
+                db: dbName || "",
+                coll: collName || "",
+                op,
+                args: argsJson || "[]",
+            });
+            if (!resp.ok) {
+                throw new Error(resp.error || "MongoDB operation failed");
+            }
+            return resp.data;
+        },
+    };
+
+    const context = vm.createContext(sandbox);
+
+    const bootstrap = `
+        (function() {
+            function makeCursor(dbName, collName, filter, proj) {
+                const state = {
+                    filter: filter || {},
+                    projection: proj || null,
+                    sort: null,
+                    skip: null,
+                    limit: null
+                };
+                const cursor = {
+                    sort(s) { state.sort = s; return cursor; },
+                    skip(n) { state.skip = n; return cursor; },
+                    limit(n) { state.limit = n; return cursor; },
+                    projection(p) { state.projection = p; return cursor; },
+                    toArray() {
+                        return __nightdb_exec(dbName, collName, "find", JSON.stringify(state));
+                    },
+                    forEach(fn) {
+                        const rows = cursor.toArray();
+                        for (let i = 0; i < rows.length; i++) fn(rows[i], i);
+                    },
+                    map(fn) {
+                        return cursor.toArray().map(fn);
+                    },
+                    count() {
+                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([state.filter]));
+                    },
+                    pretty() {
+                        return cursor;
+                    },
+                    toJSON() {
+                        return cursor.toArray();
+                    }
+                };
+                Object.defineProperty(cursor, "__nightdb_cursor", { value: true, enumerable: false });
+                return cursor;
+            }
+
+            function makeCollection(dbName, collName) {
+                return {
+                    find(filter, proj) { return makeCursor(dbName, collName, filter, proj); },
+                    findOne(filter, proj) {
+                        return __nightdb_exec(dbName, collName, "findOne", JSON.stringify([filter || {}, proj || null]));
+                    },
+                    countDocuments(filter) {
+                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([filter || {}]));
+                    },
+                    estimatedDocumentCount() {
+                        return __nightdb_exec(dbName, collName, "estimatedDocumentCount", "[]");
+                    },
+                    aggregate(pipeline) {
+                        return __nightdb_exec(dbName, collName, "aggregate", JSON.stringify([pipeline || []]));
+                    },
+                    insertOne(doc) {
+                        return __nightdb_exec(dbName, collName, "insertOne", JSON.stringify([doc]));
+                    },
+                    insertMany(docs) {
+                        return __nightdb_exec(dbName, collName, "insertMany", JSON.stringify([docs]));
+                    },
+                    updateOne(filter, update, opts) {
+                        return __nightdb_exec(dbName, collName, "updateOne", JSON.stringify([filter, update, opts || {}]));
+                    },
+                    updateMany(filter, update, opts) {
+                        return __nightdb_exec(dbName, collName, "updateMany", JSON.stringify([filter, update, opts || {}]));
+                    },
+                    replaceOne(filter, replacement, opts) {
+                        return __nightdb_exec(dbName, collName, "replaceOne", JSON.stringify([filter, replacement, opts || {}]));
+                    },
+                    deleteOne(filter) {
+                        return __nightdb_exec(dbName, collName, "deleteOne", JSON.stringify([filter || {}]));
+                    },
+                    deleteMany(filter) {
+                        return __nightdb_exec(dbName, collName, "deleteMany", JSON.stringify([filter || {}]));
+                    },
+                    createIndex(keys, opts) {
+                        return __nightdb_exec(dbName, collName, "createIndex", JSON.stringify([keys, opts || {}]));
+                    },
+                    dropIndex(name) {
+                        return __nightdb_exec(dbName, collName, "dropIndex", JSON.stringify([name]));
+                    },
+                    getIndexes() {
+                        return __nightdb_exec(dbName, collName, "getIndexes", "[]");
+                    },
+                    drop() {
+                        return __nightdb_exec(dbName, collName, "drop", "[]");
+                    }
+                };
+            }
+
+            function makeDb(dbName) {
+                const base = {
+                    getCollection(name) { return makeCollection(dbName, name); },
+                    getSiblingDB(other) { return makeDb(other); },
+                    getCollectionNames() {
+                        return __nightdb_exec(dbName, "", "listCollectionNames", "[]");
+                    }
+                };
+                return new Proxy(base, {
+                    get(target, prop) {
+                        if (prop in target) return target[prop];
+                        if (typeof prop === "string") return makeCollection(dbName, prop);
+                        return undefined;
+                    }
+                });
+            }
+
+            globalThis.db = makeDb("");
+        })();
+    `;
+
+    vm.runInContext(bootstrap, context, { filename: "nightdb_bootstrap.js" });
+
+    if (isDebug) {
+        const inspector = require("inspector");
+        inspector.open(0, "127.0.0.1", true);
+        vm.runInContext("debugger;", context, { filename: "__nightdb_entry.js" });
+    }
+
+    try {
+        let val = vm.runInContext(userScript, context, {
+            filename: "nightdb_query.js",
+            lineOffset: 0,
+            columnOffset: 0,
+        });
+        if (val && typeof val === "object" && val.__nightdb_cursor) {
+            val = val.toArray();
+        }
+        const jsonVal = val === undefined ? null : JSON.parse(JSON.stringify(val));
+        bridgeCall({ type: "result", ok: true, value: jsonVal });
+        if (isDebug) {
+            try { require("inspector").close(); } catch (_) {}
+        }
+        process.exit(0);
+    } catch (err) {
+        const msg = err && err.stack ? String(err.stack) : String(err);
+        bridgeCall({ type: "result", ok: false, error: msg });
+        if (isDebug) {
+            try { require("inspector").close(); } catch (_) {}
+        }
+        process.exit(0);
+    }
+}
