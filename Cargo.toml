@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 
 [workspace.dependencies]
@@ -26,6 +26,7 @@ md-5 = "0.10"
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
 makiko = "0.2"
 rand = "0.8"
+rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -1,6 +1,7 @@
 //! Core MCP (Model Context Protocol) models, approval policies, read-only validation,
 //! and JSON-RPC 2.0 protocol helpers.
 
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,49 +30,43 @@ impl McpApprovalPolicy {
         McpApprovalPolicy::AutoApprove,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            McpApprovalPolicy::RequireAll => "Potvrdzovať všetko",
-            McpApprovalPolicy::AutoApproveReadOnly => "Iba SELECT a čítanie",
-            McpApprovalPolicy::AutoApprove => "Nepotvrdzovať nič",
+            McpApprovalPolicy::RequireAll => t!("mcp.policy.require_all_label").into_owned(),
+            McpApprovalPolicy::AutoApproveReadOnly => t!("mcp.policy.auto_read_label").into_owned(),
+            McpApprovalPolicy::AutoApprove => t!("mcp.policy.auto_all_label").into_owned(),
         }
     }
 
-    pub fn short_tag(self) -> &'static str {
+    pub fn short_tag(self) -> String {
         match self {
-            McpApprovalPolicy::RequireAll => "MAXIMÁLNA KONTROLA",
-            McpApprovalPolicy::AutoApproveReadOnly => "ODPORÚČANÉ PRE AI",
-            McpApprovalPolicy::AutoApprove => "PLNÁ AUTONÓMIA",
+            McpApprovalPolicy::RequireAll => t!("mcp.policy.require_all_tag").into_owned(),
+            McpApprovalPolicy::AutoApproveReadOnly => t!("mcp.policy.auto_read_tag").into_owned(),
+            McpApprovalPolicy::AutoApprove => t!("mcp.policy.auto_all_tag").into_owned(),
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn description(self) -> String {
         match self {
-            McpApprovalPolicy::RequireAll => {
-                "Každý SQL/Mongo dopyt aj načítanie zoznamu serverov vyžaduje manuálny súhlas."
-            }
-            McpApprovalPolicy::AutoApproveReadOnly => {
-                "Samostatný SELECT a Mongo čítanie (find, count) bežia ihneď. Zápisy (INSERT, UPDATE, DELETE, drop) sa schvaľujú."
-            }
-            McpApprovalPolicy::AutoApprove => {
-                "Všetky dopyty, zápisy aj zoznam serverov sa vykonajú okamžite bez akéhokoľvek pýtania."
-            }
+            McpApprovalPolicy::RequireAll => t!("mcp.policy.require_all_desc").into_owned(),
+            McpApprovalPolicy::AutoApproveReadOnly => t!("mcp.policy.auto_read_desc").into_owned(),
+            McpApprovalPolicy::AutoApprove => t!("mcp.policy.auto_all_desc").into_owned(),
         }
     }
 
-    pub fn db_rule_text(self) -> &'static str {
+    pub fn db_rule_text(self) -> String {
         match self {
-            McpApprovalPolicy::RequireAll => "DB: Potvrdzovať",
-            McpApprovalPolicy::AutoApproveReadOnly => "Čítanie: Voľné · Zápis: Schvaľovať",
-            McpApprovalPolicy::AutoApprove => "DB: Bez potvrdenia",
+            McpApprovalPolicy::RequireAll => t!("mcp.policy.require_all_db_rule").into_owned(),
+            McpApprovalPolicy::AutoApproveReadOnly => t!("mcp.policy.auto_read_db_rule").into_owned(),
+            McpApprovalPolicy::AutoApprove => t!("mcp.policy.auto_all_db_rule").into_owned(),
         }
     }
 
-    pub fn discovery_rule_text(self) -> &'static str {
+    pub fn discovery_rule_text(self) -> String {
         match self {
-            McpApprovalPolicy::RequireAll => "Discovery: Potvrdzovať",
+            McpApprovalPolicy::RequireAll => t!("mcp.policy.discovery_confirm").into_owned(),
             McpApprovalPolicy::AutoApproveReadOnly | McpApprovalPolicy::AutoApprove => {
-                "Discovery: Voľné"
+                t!("mcp.policy.discovery_auto").into_owned()
             }
         }
     }
@@ -255,7 +250,7 @@ pub struct McpLogEntry {
 pub fn is_safe_read_only_for_mcp(kind: DbKind, query: &str) -> Result<(), String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Err("Dopyt je prázdny".to_string());
+        return Err(t!("mcp.validation.empty_query").into_owned());
     }
 
     if kind != DbKind::Mongo {
@@ -265,41 +260,41 @@ pub fn is_safe_read_only_for_mcp(kind: DbKind, query: &str) -> Result<(), String
             .filter(|s| !s.is_empty())
             .collect();
         if non_empty_stmts.len() > 1 {
-            return Err("Dopyt obsahuje viacero príkazov oddelených bodkočiarkou (;)".to_string());
+            return Err(t!("mcp.validation.multi_statement").into_owned());
         }
     } else if has_mongo_multi_statement(trimmed) {
-        return Err("Za bodkočiarkou (;) sa nachádza ďalší kód alebo príkaz".to_string());
+        return Err(t!("mcp.validation.mongo_trailing_code").into_owned());
     }
 
     if let Some(op) = check_script_write(kind, trimmed) {
-        return Err(format!("Dopyt obsahuje modifikačnú operáciu '{op}'"));
+        return Err(t!("mcp.validation.modifying_op", op = op).into_owned());
     }
 
     Ok(())
 }
 
 /// Heuristic warning for the approval UI when a query is destructive or lacks a WHERE clause.
-pub fn dangerous_query_warning(kind: DbKind, query: &str) -> Option<&'static str> {
+pub fn dangerous_query_warning(kind: DbKind, query: &str) -> Option<String> {
     if kind == DbKind::Mongo {
         let lower = query.to_ascii_lowercase();
         if lower.contains(".dropdatabase(") || lower.contains(".drop(") {
-            return Some("POZOR: Príkaz maže celú kolekciu alebo databázu!");
+            return Some(t!("mcp.warning.mongo_drop").into_owned());
         }
         if lower.contains(".deletemany({})") || lower.contains(".deletemany({ })") {
-            return Some("POZOR: deleteMany({}) vymaže všetky dokumenty v kolekcii!");
+            return Some(t!("mcp.warning.mongo_delete_all").into_owned());
         }
         return None;
     }
 
     let upper = query.to_ascii_uppercase();
     if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("TRUNCATE") {
-        return Some("POZOR: Deštruktívny DDL/TRUNCATE príkaz!");
+        return Some(t!("mcp.warning.destructive_ddl").into_owned());
     }
     for range in split_statements(query, kind) {
         let stmt = query[range].trim();
         let u = stmt.to_ascii_uppercase();
         if (u.starts_with("DELETE ") || u.starts_with("UPDATE ")) && !u.contains(" WHERE ") {
-            return Some("POZOR: DELETE / UPDATE bez klauzuly WHERE ovplyvní všetky riadky!");
+            return Some(t!("mcp.warning.delete_update_no_where").into_owned());
         }
     }
     None

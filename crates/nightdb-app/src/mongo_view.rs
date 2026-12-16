@@ -9,9 +9,11 @@ use egui::{
 use nightdb_core::filter::{eval_cell, parse_filter, typed, validate_filter};
 use nightdb_core::model::{CellValue, IndexInfo, QueryResult, TypeClass};
 use nightdb_core::mongo::MongoValue;
+use rust_i18n::t;
 
+use crate::code_format::{self, ContentKind};
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TextSize};
-use crate::widgets::{self, Icon, paint_icon};
+use crate::widgets::{self, Icon, Pointer as _, paint_icon};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum MongoViewMode {
@@ -66,6 +68,14 @@ pub struct MongoViewState {
     pub col_widths: HashMap<String, f32>,
     /// Active sort column `(path_key, ascending)`.
     pub sort_column: Option<(String, bool)>,
+    /// Show line numbers in JSON view mode.
+    pub json_line_numbers: bool,
+    /// Wrap long lines in JSON view mode.
+    pub json_word_wrap: bool,
+    /// Search query inside JSON view mode.
+    pub json_search: String,
+    /// Active match index for JSON view search.
+    pub json_search_match_idx: usize,
 }
 
 impl Default for MongoViewState {
@@ -89,6 +99,10 @@ impl Default for MongoViewState {
             collapsed_col_nodes: HashSet::new(),
             col_widths: HashMap::new(),
             sort_column: None,
+            json_line_numbers: true,
+            json_word_wrap: false,
+            json_search: String::new(),
+            json_search_match_idx: 0,
         }
     }
 }
@@ -428,7 +442,7 @@ pub fn show_mongo_results(
             show_table_mode(ui, &col_tree, page_docs, state, actions, &p);
         }
         MongoViewMode::Json => {
-            show_json_mode(ui, page_docs, actions, &p);
+            show_json_mode(ui, page_docs, state, actions, &p);
         }
     }
 }
@@ -1948,6 +1962,7 @@ fn doc_field<'a>(doc: &'a MongoValue, key: &str) -> Option<&'a MongoValue> {
 fn show_json_mode(
     ui: &mut Ui,
     page_docs: &[MongoValue],
+    state: &mut MongoViewState,
     actions: &mut Vec<MongoViewAction>,
     p: &Palette,
 ) {
@@ -1967,6 +1982,7 @@ fn show_json_mode(
         out
     };
 
+    let mut active_idx = 0usize;
     ui.horizontal(|ui| {
         if ui.button("Copy All JSON").clicked() {
             actions.push(MongoViewAction::CopyText(all_json.clone()));
@@ -1976,21 +1992,79 @@ fn show_json_mode(
                 .size(TextSize::XS)
                 .color(p.text_dim),
         );
+
+        ui.separator();
+        if ui
+            .selectable_label(state.json_line_numbers, t!("mcp.ui.line_numbers").as_ref())
+            .pointer()
+            .clicked()
+        {
+            state.json_line_numbers = !state.json_line_numbers;
+        }
+        if ui
+            .selectable_label(state.json_word_wrap, t!("mcp.ui.word_wrap").as_ref())
+            .pointer()
+            .clicked()
+        {
+            state.json_word_wrap = !state.json_word_wrap;
+        }
+
+        ui.separator();
+        ui.add(
+            egui::TextEdit::singleline(&mut state.json_search)
+                .hint_text(t!("mcp.ui.search_hint").as_ref())
+                .desired_width(150.0),
+        );
+        if !state.json_search.trim().is_empty() {
+            let lower_t = all_json.to_ascii_lowercase();
+            let lower_q = state.json_search.trim().to_ascii_lowercase();
+            let count = lower_t.match_indices(&lower_q).count();
+            let cur = if count == 0 {
+                0
+            } else {
+                active_idx = state.json_search_match_idx % count;
+                active_idx + 1
+            };
+            ui.label(
+                RichText::new(format!("{cur}/{count}"))
+                    .monospace()
+                    .size(TextSize::XS)
+                    .color(if count == 0 { p.deleted } else { p.text_dim }),
+            );
+            if count > 0 {
+                if widgets::icon_button_bordered(ui, Icon::ChevronUp, "Previous match", 20.0)
+                    .clicked()
+                {
+                    state.json_search_match_idx =
+                        (state.json_search_match_idx + count - 1) % count;
+                    active_idx = state.json_search_match_idx % count;
+                }
+                if widgets::icon_button_bordered(ui, Icon::ChevronDown, "Next match", 20.0)
+                    .clicked()
+                {
+                    state.json_search_match_idx = (state.json_search_match_idx + 1) % count;
+                    active_idx = state.json_search_match_idx % count;
+                }
+            }
+        }
     });
 
     ui.add_space(Space::XS);
 
-    egui::ScrollArea::vertical()
-        .id_salt(ui.scope_id().with("mongo-json-scroll"))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut read_only_ref: &str = &all_json;
-            ui.add(
-                egui::TextEdit::multiline(&mut read_only_ref)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            );
-        });
+    let code_h = ui.available_height().max(120.0);
+    code_format::render_code_viewport(
+        ui,
+        *p,
+        ui.scope_id().with("mongo-json-scroll"),
+        &all_json,
+        ContentKind::Json,
+        p.text,
+        state.json_line_numbers,
+        state.json_word_wrap,
+        &state.json_search,
+        active_idx,
+        code_h,
+    );
 }
 
 fn bson_colors(val: &MongoValue, p: &Palette) -> (Color32, Color32) {

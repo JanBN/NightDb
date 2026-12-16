@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+rust_i18n::i18n!("../../locales", fallback = "en");
+
 mod backend;
 mod catalog;
 mod code_format;
@@ -13,6 +15,7 @@ mod editor;
 mod er_diagram_view;
 mod fonts;
 mod grid;
+mod i18n;
 mod inspector;
 mod markdown;
 mod mcp_server;

@@ -11,6 +11,7 @@ use egui::{
 };
 use nightdb_core::mcp::{McpApprovalPolicy, McpLogEntry, McpLogStatus};
 use nightdb_core::model::ConnectionConfig;
+use rust_i18n::t;
 
 use crate::code_format::{self, ContentKind};
 use crate::fonts::semibold;
@@ -222,9 +223,13 @@ pub fn render_mcp_tab(
                                     .size(TextSize::XS)
                                     .color(p.accent),
                             );
-                            let tip = if copied { "Skopírované!" } else { "Kopírovať URL" };
+                            let tip = if copied {
+                                t!("mcp.ui.copied")
+                            } else {
+                                t!("mcp.ui.copy_url")
+                            };
                             let icon = if copied { Icon::Check } else { Icon::Copy };
-                            if widgets::icon_button(ui, icon, tip).clicked() {
+                            if widgets::icon_button(ui, icon, tip.as_ref()).clicked() {
                                 ui.ctx().copy_text(endpoint_url.clone());
                                 mcp.copied_url_until = Some(now + Duration::from_secs(2));
                             }
@@ -235,19 +240,19 @@ pub fn render_mcp_tab(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                    // Zapnúť / Vypnúť
+                    // Start / Stop
                     let (btn_label, btn_fill, btn_stroke, btn_fg) = if mcp.enabled {
                         (
-                            "Vypnúť",
+                            t!("mcp.ui.turn_off"),
                             p.deleted.gamma_multiply(0.14),
                             p.deleted.gamma_multiply(0.55),
                             p.deleted,
                         )
                     } else {
-                        ("Zapnúť", p.added, p.added, Color32::WHITE)
+                        (t!("mcp.ui.turn_on"), p.added, p.added, Color32::WHITE)
                     };
                     let toggle_btn = egui::Button::new(
-                        RichText::new(btn_label).font(semibold(TextSize::SM)).color(btn_fg),
+                        RichText::new(btn_label.as_ref()).font(semibold(TextSize::SM)).color(btn_fg),
                     )
                     .fill(btn_fill)
                     .stroke(Stroke::new(1.0, btn_stroke))
@@ -257,18 +262,18 @@ pub fn render_mcp_tab(
                         actions.push(McpUiAction::ToggleServer);
                     }
 
-                    // Copy Nastavenie MCP (JSON) — placed before Nastavenie MCP so it appears to its right
+                    // Copy MCP Config (JSON) — placed before MCP Settings so it appears to its right
                     let copied_cfg = mcp.copied_cfg_until.is_some_and(|t| now < t);
                     let cfg_tip = if copied_cfg {
-                        "Skopírované!"
+                        t!("mcp.ui.copied")
                     } else {
-                        "Kopírovať nastavenie MCP (JSON)"
+                        t!("mcp.ui.copy_config_json")
                     };
                     let cfg_icon = if copied_cfg { Icon::Check } else { Icon::Copy };
                     if widgets::icon_button_tinted(
                         ui,
                         cfg_icon,
-                        cfg_tip,
+                        cfg_tip.as_ref(),
                         copied_cfg.then_some(p.added),
                     )
                     .clicked()
@@ -277,8 +282,8 @@ pub fn render_mcp_tab(
                         mcp.copied_cfg_until = Some(now + Duration::from_secs(2));
                     }
 
-                    // Nastavenie MCP
-                    if widgets::icon_text_button(ui, Icon::Settings, "Nastavenie MCP", false, None)
+                    // MCP Settings
+                    if widgets::icon_text_button(ui, Icon::Settings, &t!("mcp.ui.mcp_settings"), false, None)
                         .clicked()
                     {
                         mcp.port_input = port.to_string();
@@ -356,11 +361,11 @@ pub fn render_mcp_tab(
                                         let card_w = ((avail_w - gap) / 2.0).floor().max(80.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
-                                            metric_card(ui, p, "KLIENTI", &clients_count.to_string(), p.accent, card_w);
+                                            metric_card(ui, p, &t!("mcp.ui.clients"), &clients_count.to_string(), p.accent, card_w);
                                             metric_card(
                                                 ui,
                                                 p,
-                                                "ČAKAJÚCE",
+                                                &t!("mcp.ui.pending"),
                                                 &pending_count.to_string(),
                                                 if pending_count == 0 { p.text_dim } else { p.modified },
                                                 card_w,
@@ -371,12 +376,12 @@ pub fn render_mcp_tab(
                                             metric_card(
                                                 ui,
                                                 p,
-                                                "PRÁVE BEŽÍ",
+                                                &t!("mcp.ui.running"),
                                                 &active_count.to_string(),
                                                 if active_count == 0 { p.text_dim } else { p.added },
                                                 card_w,
                                             );
-                                            metric_card(ui, p, "DOPYTY", &total_requests.to_string(), p.accent, card_w);
+                                            metric_card(ui, p, &t!("mcp.ui.queries"), &total_requests.to_string(), p.accent, card_w);
                                         });
                                     }
                                 });
@@ -395,21 +400,19 @@ pub fn render_mcp_tab(
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.label(
-                                            RichText::new("MCP SERVER JE ZASTAVENÝ")
+                                            RichText::new(t!("mcp.ui.server_stopped_title").as_ref())
                                                 .font(semibold(TextSize::SM))
                                                 .color(p.modified),
                                         );
                                         ui.label(
-                                            RichText::new(
-                                                "AI agenti sa nemôžu pripojiť ani spúšťať príkazy. Kliknite na Zapnúť server, keď potrebujete sprístupniť databázy.",
-                                            )
-                                            .size(TextSize::SM)
-                                            .color(p.text_dim),
+                                            RichText::new(t!("mcp.ui.server_stopped_desc").as_ref())
+                                                .size(TextSize::SM)
+                                                .color(p.text_dim),
                                         );
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let btn = egui::Button::new(
-                                            RichText::new("Zapnúť server")
+                                            RichText::new(t!("mcp.ui.start_server").as_ref())
                                                 .font(semibold(TextSize::SM))
                                                 .color(Color32::WHITE),
                                         )
@@ -435,10 +438,10 @@ pub fn render_mcp_tab(
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 8.0;
                                     ui.label(
-                                        RichText::new(format!(
-                                            "PRÁVE BEŽIACE DOPYTY V DATABÁZE ({})",
-                                            mcp.active_executions.len()
-                                        ))
+                                        RichText::new(t!(
+                                            "mcp.ui.active_queries_title",
+                                            count = mcp.active_executions.len()
+                                        ).as_ref())
                                         .font(semibold(TextSize::SM))
                                         .color(p.added),
                                     );
@@ -495,7 +498,7 @@ pub fn render_mcp_tab(
                                                             }
                                                             let secs = exec.started_at.elapsed().as_secs_f32();
                                                             ui.label(
-                                                                RichText::new(format!("Beží {secs:.1}s"))
+                                                                RichText::new(t!("mcp.ui.running_secs", secs = format!("{secs:.1}")).as_ref())
                                                                     .monospace()
                                                                     .size(TextSize::XS)
                                                                     .color(p.added),
@@ -530,10 +533,10 @@ pub fn render_mcp_tab(
                                     ui.spacing_mut().item_spacing.y = 10.0;
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "ČAKAJÚCE ŽIADOSTI O SCHVÁLENIE ({})",
-                                                mcp.pending_requests.len()
-                                            ))
+                                            RichText::new(t!(
+                                                "mcp.ui.pending_approvals_title",
+                                                count = mcp.pending_requests.len()
+                                            ).as_ref())
                                             .font(semibold(TextSize::SM))
                                             .color(p.modified),
                                         );
@@ -541,7 +544,7 @@ pub fn render_mcp_tab(
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 let app_all = egui::Button::new(
-                                                    RichText::new("Schváliť všetky")
+                                                    RichText::new(t!("mcp.ui.approve_all").as_ref())
                                                         .font(semibold(TextSize::XS))
                                                         .color(Color32::WHITE),
                                                 )
@@ -551,7 +554,7 @@ pub fn render_mcp_tab(
                                                     actions.push(McpUiAction::ApproveAll);
                                                 }
                                                 let rej_all = egui::Button::new(
-                                                    RichText::new("Zamietnuť všetky")
+                                                    RichText::new(t!("mcp.ui.reject_all").as_ref())
                                                         .font(semibold(TextSize::XS))
                                                         .color(p.deleted),
                                                 )
@@ -576,7 +579,7 @@ pub fn render_mcp_tab(
                                                     ui.spacing_mut().item_spacing.y = 8.0;
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                                        badge(ui, &format!("Od: {}", req.caller), p.accent);
+                                                        badge(ui, &t!("mcp.ui.from_caller", caller = req.caller), p.accent);
                                                         if let Some(ip) = &req.caller_ip {
                                                             ui.label(
                                                                 RichText::new(format!("({ip})"))
@@ -595,10 +598,10 @@ pub fn render_mcp_tab(
                                                             badge(ui, &format!("DB: {}", req.database_name), p.text_dim);
                                                         }
                                                         let secs = req.created_at.elapsed().as_secs();
-                                                        let time_txt = format!("{} (pred {secs}s)", req.timestamp);
+                                                        let time_txt = t!("mcp.ui.ago_secs", ts = req.timestamp, secs = secs);
                                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                             ui.label(
-                                                                RichText::new(time_txt)
+                                                                RichText::new(time_txt.as_ref())
                                                                     .monospace()
                                                                     .size(TextSize::XS)
                                                                     .color(p.text_dim),
@@ -617,7 +620,7 @@ pub fn render_mcp_tab(
                                                             .show(ui, |ui| {
                                                                 ui.horizontal(|ui| {
                                                                     ui.label(
-                                                                        RichText::new("Dôvod agenta:")
+                                                                        RichText::new(t!("mcp.ui.agent_reason").as_ref())
                                                                             .font(semibold(TextSize::XS))
                                                                             .color(p.accent),
                                                                     );
@@ -654,7 +657,7 @@ pub fn render_mcp_tab(
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 6.0;
                                                             ui.label(
-                                                                RichText::new("SQL / Mongo príkaz:")
+                                                                RichText::new(t!("mcp.ui.sql_mongo_command").as_ref())
                                                                     .size(TextSize::XS)
                                                                     .color(p.text_dim),
                                                             );
@@ -662,27 +665,31 @@ pub fn render_mcp_tab(
                                                                 badge(ui, tag, p.accent);
                                                             }
                                                             if req.edited_query != req.query_text {
-                                                                badge(ui, "Upravené", p.modified);
+                                                                badge(ui, &t!("mcp.ui.edited"), p.modified);
                                                             }
                                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                                 ui.spacing_mut().item_spacing.x = 6.0;
                                                                 if widgets::icon_text_button(
                                                                     ui,
                                                                     Icon::Maximize,
-                                                                    "Zväčšiť",
+                                                                    &t!("mcp.ui.expand"),
                                                                     false,
                                                                     None,
                                                                 )
                                                                 .pointer()
-                                                                .on_hover_text("Otvoriť v prehľadnom veľkom okne")
+                                                                .on_hover_text(t!("mcp.ui.expand_tooltip").as_ref())
                                                                 .clicked()
                                                                 {
                                                                     mcp.inspect_modal = Some(InspectModalState::for_pending(req.id));
                                                                 }
-                                                                let prev_lbl = if is_preview { "Upraviť" } else { "Farebný náhľad" };
-                                                                if ui.selectable_label(is_preview, RichText::new(prev_lbl).size(TextSize::XS))
+                                                                let prev_lbl = if is_preview {
+                                                                    t!("mcp.ui.edit")
+                                                                } else {
+                                                                    t!("mcp.ui.syntax_preview")
+                                                                };
+                                                                if ui.selectable_label(is_preview, RichText::new(prev_lbl.as_ref()).size(TextSize::XS))
                                                                     .pointer()
-                                                                    .on_hover_text("Prepnúť medzi farebným náhľadom a úpravou textu")
+                                                                    .on_hover_text(t!("mcp.ui.toggle_preview_tooltip").as_ref())
                                                                     .clicked()
                                                                 {
                                                                     if is_preview {
@@ -694,20 +701,20 @@ pub fn render_mcp_tab(
                                                                 if widgets::icon_text_button(
                                                                     ui,
                                                                     Icon::Format,
-                                                                    "Formátovať",
+                                                                    &t!("mcp.ui.format"),
                                                                     false,
                                                                     None,
                                                                 )
                                                                 .pointer()
-                                                                .on_hover_text("Naformátovať (Beautify) príkaz pre lepšiu čitateľnosť")
+                                                                .on_hover_text(t!("mcp.ui.format_tooltip").as_ref())
                                                                 .clicked()
                                                                 {
                                                                     req.edited_query = code_format::beautify(&req.edited_query, detected_kind);
                                                                 }
                                                                 if req.edited_query != req.query_text
-                                                                    && ui.button(RichText::new("Obnoviť").size(TextSize::XS))
+                                                                    && ui.button(RichText::new(t!("mcp.ui.reset").as_ref()).size(TextSize::XS))
                                                                         .pointer()
-                                                                        .on_hover_text("Vrátiť pôvodný text od agenta")
+                                                                        .on_hover_text(t!("mcp.ui.reset_tooltip").as_ref())
                                                                         .clicked()
                                                                 {
                                                                     req.edited_query = req.query_text.clone();
@@ -760,7 +767,7 @@ pub fn render_mcp_tab(
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 8.0;
                                                         let approve_btn = egui::Button::new(
-                                                            RichText::new("Schváliť a spustiť")
+                                                            RichText::new(t!("mcp.ui.approve_and_run").as_ref())
                                                                 .font(semibold(TextSize::SM))
                                                                 .color(Color32::WHITE),
                                                         )
@@ -772,7 +779,7 @@ pub fn render_mcp_tab(
                                                         }
 
                                                         let reject_btn = egui::Button::new(
-                                                            RichText::new("Zamietnuť")
+                                                            RichText::new(t!("mcp.ui.reject").as_ref())
                                                                 .font(semibold(TextSize::SM))
                                                                 .color(p.deleted),
                                                         )
@@ -783,13 +790,13 @@ pub fn render_mcp_tab(
                                                         if ui.add(reject_btn).pointer().clicked() {
                                                             actions.push(McpUiAction::RejectRequest(
                                                                 req.id,
-                                                                "Zamietnuté používateľom v NightDB".to_string(),
+                                                                t!("mcp.server.rejected_reason").into_owned(),
                                                             ));
                                                         }
 
                                                         if req.request_type == "execute_query" {
                                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                if ui.button("Otvoriť v Query Tabe").pointer().clicked() {
+                                                                if ui.button(t!("mcp.ui.open_in_query_tab").as_ref()).pointer().clicked() {
                                                                     actions.push(McpUiAction::OpenInQueryTab {
                                                                         server_id: req.server_id.clone(),
                                                                         database: req.database_name.clone(),
@@ -820,7 +827,7 @@ pub fn render_mcp_tab(
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(
-                                            RichText::new("ŽIVÝ MONITOR A DENNÍK DOPYTOV MCP")
+                                            RichText::new(t!("mcp.ui.monitor_title").as_ref())
                                                 .font(semibold(TextSize::SM))
                                                 .color(p.text),
                                         );
@@ -828,7 +835,7 @@ pub fn render_mcp_tab(
                                     });
                                     ui.add(
                                         Label::new(
-                                            RichText::new("Reálny prehľad kto, kedy a aké query odoslal na databázu (kliknutím na riadok zobrazíte detail)")
+                                            RichText::new(t!("mcp.ui.monitor_subtitle").as_ref())
                                                 .size(TextSize::XS)
                                                 .color(p.text_dim),
                                         )
@@ -842,16 +849,16 @@ pub fn render_mcp_tab(
                                     ui.spacing_mut().item_spacing.y = 6.0;
                                     ui.add(
                                         TextEdit::singleline(&mut mcp.log_filter_text)
-                                            .hint_text("Filtrovať dopyty / volajúceho…")
+                                            .hint_text(t!("mcp.ui.filter_hint").as_ref())
                                             .desired_width(220.0),
                                     );
                                     for (flt, lbl) in [
-                                        (McpLogFilter::All, "Všetko"),
-                                        (McpLogFilter::DbOnly, "Iba DB"),
-                                        (McpLogFilter::DiscoveryOnly, "Zoznam serverov"),
+                                        (McpLogFilter::All, t!("mcp.ui.filter_all")),
+                                        (McpLogFilter::DbOnly, t!("mcp.ui.filter_db_only")),
+                                        (McpLogFilter::DiscoveryOnly, t!("mcp.ui.filter_discovery")),
                                     ] {
                                         let active = mcp.log_filter_kind == flt;
-                                        if ui.selectable_label(active, lbl).pointer().clicked() {
+                                        if ui.selectable_label(active, lbl.as_ref()).pointer().clicked() {
                                             mcp.log_filter_kind = flt;
                                         }
                                     }
@@ -859,7 +866,7 @@ pub fn render_mcp_tab(
                                         if widgets::icon_text_button(
                                             ui,
                                             Icon::ExpandAll,
-                                            "Rozbaliť všetko",
+                                            &t!("mcp.ui.expand_all"),
                                             false,
                                             None,
                                         )
@@ -871,7 +878,7 @@ pub fn render_mcp_tab(
                                         if widgets::icon_text_button(
                                             ui,
                                             Icon::CollapseAll,
-                                            "Zbaliť všetko",
+                                            &t!("mcp.ui.collapse_all"),
                                             false,
                                             None,
                                         )
@@ -881,7 +888,7 @@ pub fn render_mcp_tab(
                                             mcp.expanded_log_ids.clear();
                                         }
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.button("Vymazať").pointer().clicked() {
+                                            if ui.button(t!("mcp.ui.clear").as_ref()).pointer().clicked() {
                                                 actions.push(McpUiAction::ClearLog);
                                             }
                                         });
@@ -919,12 +926,12 @@ pub fn render_mcp_tab(
                                     ui.vertical_centered(|ui| {
                                         ui.spacing_mut().item_spacing.y = 4.0;
                                         ui.label(
-                                            RichText::new("Zatiaľ neboli zaznamenané žiadne dopyty cez MCP.")
+                                            RichText::new(t!("mcp.ui.empty_log_title").as_ref())
                                                 .font(semibold(TextSize::MD))
                                                 .color(p.text_dim),
                                         );
                                         ui.label(
-                                            RichText::new("Keď AI agent pošle dopyt, okamžite sa zobrazí v tomto monitore.")
+                                            RichText::new(t!("mcp.ui.empty_log_subtitle").as_ref())
                                                 .size(TextSize::XS)
                                                 .color(p.text_dim),
                                         );
@@ -968,15 +975,15 @@ pub fn render_mcp_tab(
                                                     Stroke::new(1.0, p.border),
                                                 );
                                                 let hdr_cols = [
-                                                    (w_time, "ČAS", Align2::LEFT_CENTER),
-                                                    (w_caller, "VOLAJÚCI (AGENT)", Align2::LEFT_CENTER),
-                                                    (w_status, "STAV", Align2::LEFT_CENTER),
-                                                    (w_server, "CIEĽOVÝ SERVER", Align2::LEFT_CENTER),
-                                                    (w_engine, "ENGINE / DB", Align2::LEFT_CENTER),
-                                                    (w_query, "DOPYT / AKCIA", Align2::LEFT_CENTER),
-                                                    (w_rows, "RIADKOV", Align2::RIGHT_CENTER),
-                                                    (w_dur, "TRVANIE", Align2::RIGHT_CENTER),
-                                                    (w_detail, "DETAIL", Align2::CENTER_CENTER),
+                                                    (w_time, t!("mcp.ui.col_time"), Align2::LEFT_CENTER),
+                                                    (w_caller, t!("mcp.ui.col_caller"), Align2::LEFT_CENTER),
+                                                    (w_status, t!("mcp.ui.col_status"), Align2::LEFT_CENTER),
+                                                    (w_server, t!("mcp.ui.col_server"), Align2::LEFT_CENTER),
+                                                    (w_engine, t!("mcp.ui.col_engine"), Align2::LEFT_CENTER),
+                                                    (w_query, t!("mcp.ui.col_query"), Align2::LEFT_CENTER),
+                                                    (w_rows, t!("mcp.ui.col_rows"), Align2::RIGHT_CENTER),
+                                                    (w_dur, t!("mcp.ui.col_duration"), Align2::RIGHT_CENTER),
+                                                    (w_detail, t!("mcp.ui.col_detail"), Align2::CENTER_CENTER),
                                                 ];
                                                 let mut hx = hdr_rect.left() + pad_x;
                                                 let hy = hdr_rect.center().y;
@@ -993,7 +1000,7 @@ pub fn render_mcp_tab(
                                                     ui.painter().with_clip_rect(cell_clip).text(
                                                         pos2(tx, hy),
                                                         align,
-                                                        title,
+                                                        title.as_ref(),
                                                         semibold(TextSize::XS),
                                                         p.text_dim,
                                                     );
@@ -1003,11 +1010,11 @@ pub fn render_mcp_tab(
                                                 for entry in &filtered {
                                                     let is_expanded = mcp.expanded_log_ids.contains(&entry.id);
                                                     let (status_lbl, status_col) = match entry.status {
-                                                        McpLogStatus::Approved => ("Schválené", p.added),
-                                                        McpLogStatus::AutoApproved => ("Auto-Schválené", p.added),
-                                                        McpLogStatus::Rejected => ("Zamietnuté", p.deleted),
-                                                        McpLogStatus::Stopped => ("Zastavené", p.modified),
-                                                        McpLogStatus::Error => ("Chyba", p.deleted),
+                                                        McpLogStatus::Approved => (t!("mcp.ui.status_approved"), p.added),
+                                                        McpLogStatus::AutoApproved => (t!("mcp.ui.status_auto_approved"), p.added),
+                                                        McpLogStatus::Rejected => (t!("mcp.ui.status_rejected"), p.deleted),
+                                                        McpLogStatus::Stopped => (t!("mcp.ui.status_stopped"), p.modified),
+                                                        McpLogStatus::Error => (t!("mcp.ui.status_error"), p.deleted),
                                                     };
 
                                                     let (row_rect, row_resp) =
@@ -1036,7 +1043,7 @@ pub fn render_mcp_tab(
                                                     let ry = row_rect.center().y;
                                                     let mut cx = row_rect.left() + pad_x;
 
-                                                    // ČAS
+                                                    // TIME
                                                     ui.painter().text(
                                                         pos2(cx, ry),
                                                         Align2::LEFT_CENTER,
@@ -1046,7 +1053,7 @@ pub fn render_mcp_tab(
                                                     );
                                                     cx += w_time;
 
-                                                    // VOLAJÚCI
+                                                    // CALLER
                                                     let caller_clip = egui::Rect::from_min_max(
                                                         pos2(cx, row_rect.top()),
                                                         pos2(cx + w_caller - 6.0, row_rect.bottom()),
@@ -1061,7 +1068,7 @@ pub fn render_mcp_tab(
                                                     );
                                                     cx += w_caller;
 
-                                                    // STAV pill
+                                                    // STATUS pill
                                                     let pill_rect = egui::Rect::from_center_size(
                                                         pos2(cx + (w_status - 8.0) * 0.5, ry),
                                                         vec2(w_status - 10.0, 20.0),
@@ -1082,7 +1089,7 @@ pub fn render_mcp_tab(
                                                     );
                                                     cx += w_status;
 
-                                                    // CIEĽOVÝ SERVER
+                                                    // TARGET SERVER
                                                     let srv_clip = egui::Rect::from_min_max(
                                                         pos2(cx, row_rect.top()),
                                                         pos2(cx + w_server - 6.0, row_rect.bottom()),
@@ -1218,7 +1225,7 @@ pub fn render_mcp_tab(
                                                                         ui.spacing_mut().item_spacing.x = 14.0;
                                                                         ui.spacing_mut().item_spacing.y = 4.0;
                                                                         ui.label(
-                                                                            RichText::new(format!("Volajúci: {}", entry.caller))
+                                                                            RichText::new(t!("mcp.ui.meta_caller", caller = entry.caller).as_ref())
                                                                                 .font(semibold(TextSize::XS))
                                                                                 .color(p.text),
                                                                         );
@@ -1231,25 +1238,25 @@ pub fn render_mcp_tab(
                                                                             );
                                                                         }
                                                                         ui.label(
-                                                                            RichText::new(format!("Typ: {}", entry.request_type))
+                                                                            RichText::new(t!("mcp.ui.meta_type", req_type = entry.request_type).as_ref())
                                                                                 .monospace()
                                                                                 .size(TextSize::XS)
                                                                                 .color(p.text_dim),
                                                                         );
                                                                         ui.label(
-                                                                            RichText::new(format!("Server: {}", entry.server_name))
+                                                                            RichText::new(t!("mcp.ui.meta_server", server = entry.server_name).as_ref())
                                                                                 .font(semibold(TextSize::XS))
                                                                                 .color(p.text),
                                                                         );
                                                                         if !entry.database_name.is_empty() {
                                                                             ui.label(
-                                                                                RichText::new(format!("Databáza: {}", entry.database_name))
+                                                                                RichText::new(t!("mcp.ui.meta_database", db = entry.database_name).as_ref())
                                                                                     .font(semibold(TextSize::XS))
                                                                                     .color(p.accent),
                                                                             );
                                                                         }
                                                                         ui.label(
-                                                                            RichText::new(format!("Čas: {}", entry.timestamp))
+                                                                            RichText::new(t!("mcp.ui.meta_time", ts = entry.timestamp).as_ref())
                                                                                 .monospace()
                                                                                 .size(TextSize::XS)
                                                                                 .color(p.text_dim),
@@ -1259,7 +1266,7 @@ pub fn render_mcp_tab(
                                                                             && let Some(conn) = connections.iter().find(|c| c.name == entry.server_name)
                                                                         {
                                                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                                if ui.button("Otvoriť v Tabe").pointer().clicked() {
+                                                                                if ui.button(t!("mcp.ui.open_in_tab").as_ref()).pointer().clicked() {
                                                                                     actions.push(McpUiAction::OpenInQueryTab {
                                                                                         server_id: conn.id.clone(),
                                                                                         database: entry.database_name.clone(),
@@ -1273,12 +1280,13 @@ pub fn render_mcp_tab(
                                                                     // 2-column detail boxes with syntax highlighting, pretty print, expand & copy
                                                                     let col_gap = 14.0;
                                                                     let col_w = ((ui.available_width() - col_gap) * 0.5).max(160.0);
+                                                                    let no_output = t!("mcp.ui.no_output_rows");
                                                                     let (out_txt, out_col, out_is_err) = if let Some(err) = &entry.error_message {
                                                                         (err.as_str(), p.deleted, true)
                                                                     } else if let Some(prev) = &entry.result_preview {
                                                                         (prev.as_str(), p.text, false)
                                                                     } else {
-                                                                        ("Príkaz prebehol bez výstupných riadkov.", p.text_dim, false)
+                                                                        (no_output.as_ref(), p.text_dim, false)
                                                                     };
 
                                                                     let q_pretty = !mcp.raw_log_boxes.contains(&(entry.id, 0));
@@ -1299,7 +1307,7 @@ pub fn render_mcp_tab(
                                                                             p,
                                                                             col_w,
                                                                             ("mcp-det-q", entry.id),
-                                                                            "CELÉ ZNENIE DOPYTU:",
+                                                                            &t!("mcp.ui.full_query_title"),
                                                                             &entry.query,
                                                                             q_kind,
                                                                             q_pretty,
@@ -1338,7 +1346,7 @@ pub fn render_mcp_tab(
                                                                             p,
                                                                             col_w,
                                                                             ("mcp-det-r", entry.id),
-                                                                            "VÝSLEDOK / CHYBOVÁ ODPOVEĎ:",
+                                                                            &t!("mcp.ui.result_error_title"),
                                                                             out_txt,
                                                                             r_kind,
                                                                             r_pretty,
@@ -1421,7 +1429,7 @@ fn render_policy_modal(
     if !modal_backdrop(ctx, "mcp-policy-backdrop", &mut mcp.show_policy_modal) {
         return;
     }
-    egui::Window::new("PRAVIDLO SCHVAĽOVANIA DOPYTOV (POLICY)")
+    egui::Window::new(t!("mcp.ui.policy_modal_title").as_ref())
         .id(Id::unique("mcp-policy-window"))
         .title_bar(false)
         .order(Order::Foreground)
@@ -1440,12 +1448,12 @@ fn render_policy_modal(
                 // Custom modal header (clean title + borderless close icon button)
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("PRAVIDLO SCHVAĽOVANIA DOPYTOV (POLICY)")
+                        RichText::new(t!("mcp.ui.policy_modal_title").as_ref())
                             .font(semibold(TextSize::MD))
                             .color(p.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, "Zavrieť").clicked() {
+                        if widgets::icon_button(ui, Icon::Close, &t!("mcp.ui.close")).clicked() {
                             mcp.show_policy_modal = false;
                         }
                     });
@@ -1453,7 +1461,7 @@ fn render_policy_modal(
                 ui.separator();
 
                 ui.label(
-                    RichText::new("Definuje, ktoré príkazy môžu AI agenti spustiť ihneď a kedy MCP server vyžaduje vaše manuálne potvrdenie.")
+                    RichText::new(t!("mcp.ui.policy_modal_desc").as_ref())
                         .size(TextSize::XS)
                         .color(p.text_dim),
                 );
@@ -1499,7 +1507,7 @@ fn render_policy_modal(
                                             );
                                         });
 
-                                        badge(ui, pol.short_tag(), col);
+                                        badge(ui, &pol.short_tag(), col);
 
                                         ui.add(
                                             Label::new(
@@ -1547,7 +1555,7 @@ fn render_policy_modal(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Zavrieť").font(semibold(TextSize::SM)))
+                            egui::Button::new(RichText::new(t!("mcp.ui.close").as_ref()).font(semibold(TextSize::SM)))
                                 .min_size(vec2(84.0, 28.0)),
                         )
                         .pointer()
@@ -1573,7 +1581,7 @@ fn render_config_modal(
     if !modal_backdrop(ctx, "mcp-config-backdrop", &mut mcp.show_config_modal) {
         return;
     }
-    egui::Window::new("Nastavenie MCP")
+    egui::Window::new(t!("mcp.ui.mcp_settings").as_ref())
         .id(Id::unique("mcp-config-window"))
         .title_bar(false)
         .order(Order::Foreground)
@@ -1591,12 +1599,12 @@ fn render_config_modal(
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Nastavenie MCP")
+                        RichText::new(t!("mcp.ui.mcp_settings").as_ref())
                             .font(semibold(TextSize::MD))
                             .color(p.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, "Zavrieť").clicked() {
+                        if widgets::icon_button(ui, Icon::Close, &t!("mcp.ui.close")).clicked() {
                             mcp.show_config_modal = false;
                         }
                     });
@@ -1606,7 +1614,7 @@ fn render_config_modal(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("HTTP / SSE Port:").font(semibold(TextSize::SM)).color(p.text));
                     ui.add(TextEdit::singleline(&mut mcp.port_input).desired_width(80.0));
-                    if ui.button("Uložiť port").pointer().clicked()
+                    if ui.button(t!("mcp.ui.save_port").as_ref()).pointer().clicked()
                         && let Ok(new_port) = mcp.port_input.trim().parse::<u16>()
                         && new_port >= 1024
                     {
@@ -1616,7 +1624,7 @@ fn render_config_modal(
 
                 let cfg_json = mcp_config_json(port);
                 ui.label(
-                    RichText::new("Konfigurácia JSON pre Antigravity / Cursor / Claude:")
+                    RichText::new(t!("mcp.ui.config_json_label").as_ref())
                         .size(TextSize::XS)
                         .color(p.text_dim),
                 );
@@ -1630,7 +1638,11 @@ fn render_config_modal(
                 ui.horizontal(|ui| {
                     let copied = mcp.copied_cfg_until.is_some_and(|t| Instant::now() < t);
                     if ui
-                        .button(if copied { "Skopírované!" } else { "Kopírovať JSON" })
+                        .button(if copied {
+                            t!("mcp.ui.copied").into_owned()
+                        } else {
+                            t!("mcp.ui.copy_json").into_owned()
+                        })
                         .pointer()
                         .clicked()
                     {
@@ -1640,7 +1652,7 @@ fn render_config_modal(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Zavrieť").font(semibold(TextSize::SM)))
+                                egui::Button::new(RichText::new(t!("mcp.ui.close").as_ref()).font(semibold(TextSize::SM)))
                                     .min_size(vec2(84.0, 28.0)),
                             )
                             .pointer()
@@ -1703,7 +1715,7 @@ fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
-                            RichText::new("PRAVIDLO SCHVAĽOVANIA")
+                            RichText::new(t!("mcp.ui.approval_policy_label").as_ref())
                                 .font(semibold(TextSize::XS))
                                 .color(p.text_dim),
                         );
@@ -1720,7 +1732,7 @@ fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full
                                 .size(TextSize::MD)
                                 .color(p.text_dim),
                         );
-                        badge(ui, policy.short_tag(), pol_col);
+                        badge(ui, &policy.short_tag(), pol_col);
                     });
                 });
             } else {
@@ -1729,7 +1741,7 @@ fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
-                            RichText::new("PRAVIDLO SCHVAĽOVANIA")
+                            RichText::new(t!("mcp.ui.approval_policy_label").as_ref())
                                 .font(semibold(TextSize::XS))
                                 .color(p.text_dim),
                         );
@@ -1740,7 +1752,7 @@ fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full
                                     .font(semibold(TextSize::MD))
                                     .color(p.text),
                             );
-                            badge(ui, policy.short_tag(), pol_col);
+                            badge(ui, &policy.short_tag(), pol_col);
                         });
                     });
                     ui.label(
@@ -1754,7 +1766,7 @@ fn policy_selector_card(ui: &mut Ui, p: Palette, policy: McpApprovalPolicy, full
         .response
         .interact(Sense::click())
         .pointer()
-        .on_hover_text("Kliknutím zmeníte pravidlo schvaľovania dopytov");
+        .on_hover_text(t!("mcp.ui.approval_policy_tooltip").as_ref());
     pol_resp.clicked()
 }
 
@@ -1767,11 +1779,11 @@ fn metric_cards_row(
     total_requests: u64,
     card_w: f32,
 ) {
-    metric_card(ui, p, "KLIENTI", &clients_count.to_string(), p.accent, card_w);
+    metric_card(ui, p, &t!("mcp.ui.clients"), &clients_count.to_string(), p.accent, card_w);
     metric_card(
         ui,
         p,
-        "ČAKAJÚCE",
+        &t!("mcp.ui.pending"),
         &pending_count.to_string(),
         if pending_count == 0 { p.text_dim } else { p.modified },
         card_w,
@@ -1779,12 +1791,12 @@ fn metric_cards_row(
     metric_card(
         ui,
         p,
-        "PRÁVE BEŽÍ",
+        &t!("mcp.ui.running"),
         &active_count.to_string(),
         if active_count == 0 { p.text_dim } else { p.added },
         card_w,
     );
-    metric_card(ui, p, "DOPYTY", &total_requests.to_string(), p.accent, card_w);
+    metric_card(ui, p, &t!("mcp.ui.queries"), &total_requests.to_string(), p.accent, card_w);
 }
 
 fn metric_card(ui: &mut Ui, p: Palette, label: &str, value: &str, accent: Color32, width: f32) {
@@ -1856,12 +1868,16 @@ fn detail_code_box(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let tip = if copied { "Skopírované!" } else { "Kopírovať" };
+                    let tip = if copied {
+                        t!("mcp.ui.copied")
+                    } else {
+                        t!("mcp.ui.copy")
+                    };
                     let icon = if copied { Icon::Check } else { Icon::Copy };
-                    if widgets::icon_button(ui, icon, tip).clicked() {
+                    if widgets::icon_button(ui, icon, tip.as_ref()).clicked() {
                         act.copy = true;
                     }
-                    if widgets::icon_button(ui, Icon::Maximize, "Zväčšiť v okne (Detail)").clicked() {
+                    if widgets::icon_button(ui, Icon::Maximize, &t!("mcp.ui.expand_detail_tooltip")).clicked() {
                         act.expand = true;
                     }
                     if kind != ContentKind::Plain {
@@ -1869,7 +1885,7 @@ fn detail_code_box(
                         if ui
                             .selectable_label(pretty, RichText::new(lbl).size(TextSize::XS))
                             .pointer()
-                            .on_hover_text("Prepnúť formátovanie (Pretty / Raw)")
+                            .on_hover_text(t!("mcp.ui.toggle_pretty_tooltip").as_ref())
                             .clicked()
                         {
                             act.toggle_pretty = true;
@@ -1955,12 +1971,13 @@ fn render_inspect_modal(
                         keep_open = false;
                         return;
                     };
+                    let no_output = t!("mcp.ui.no_output_rows");
                     let (out_txt, out_col, out_is_err) = if let Some(err) = &entry.error_message {
                         (err.as_str(), p.deleted, true)
                     } else if let Some(prev) = &entry.result_preview {
                         (prev.as_str(), p.text, false)
                     } else {
-                        ("Príkaz prebehol bez výstupných riadkov.", p.text_dim, false)
+                        (no_output.as_ref(), p.text_dim, false)
                     };
                     let q_kind = code_format::detect_kind(&entry.query, Some(&entry.engine));
                     let r_kind = if out_is_err {
@@ -1973,7 +1990,7 @@ fn render_inspect_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            RichText::new("DETAIL MCP DOPYTU")
+                            RichText::new(t!("mcp.ui.detail_modal_title").as_ref())
                                 .font(semibold(TextSize::LG))
                                 .color(p.text),
                         );
@@ -1984,13 +2001,18 @@ fn render_inspect_modal(
                         }
                         badge(ui, &entry.engine, p.text_dim);
                         ui.label(
-                            RichText::new(format!("{} · {} riadkov · {}ms", entry.timestamp, entry.row_count, entry.duration_ms))
+                            RichText::new(t!(
+                                "mcp.ui.detail_meta",
+                                ts = entry.timestamp,
+                                rows = entry.row_count,
+                                ms = entry.duration_ms
+                            ).as_ref())
                                 .monospace()
                                 .size(TextSize::XS)
                                 .color(p.text_dim),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, Icon::Close, "Zavrieť (Esc)").clicked() {
+                            if widgets::icon_button(ui, Icon::Close, &t!("mcp.ui.close_esc")).clicked() {
                                 keep_open = false;
                             }
                         });
@@ -2003,11 +2025,11 @@ fn render_inspect_modal(
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.spacing_mut().item_spacing.y = 6.0;
                         for (pane, lbl) in [
-                            (InspectPane::Query, "Dopyt (Query)"),
-                            (InspectPane::Result, "Výsledok / Odpoveď"),
-                            (InspectPane::Split, "Vedľa seba (Split)"),
+                            (InspectPane::Query, t!("mcp.ui.pane_query")),
+                            (InspectPane::Result, t!("mcp.ui.pane_result")),
+                            (InspectPane::Split, t!("mcp.ui.pane_split")),
                         ] {
-                            if ui.selectable_label(modal.pane == pane, lbl).pointer().clicked() {
+                            if ui.selectable_label(modal.pane == pane, lbl.as_ref()).pointer().clicked() {
                                 modal.pane = pane;
                                 modal.search_match_idx = 0;
                             }
@@ -2022,14 +2044,14 @@ fn render_inspect_modal(
                             modal.search_match_idx = 0;
                         }
                         if ui
-                            .selectable_label(modal.line_numbers, "Čísla riadkov")
+                            .selectable_label(modal.line_numbers, t!("mcp.ui.line_numbers").as_ref())
                             .pointer()
                             .clicked()
                         {
                             modal.line_numbers = !modal.line_numbers;
                         }
                         if ui
-                            .selectable_label(modal.word_wrap, "Zalamovať")
+                            .selectable_label(modal.word_wrap, t!("mcp.ui.word_wrap").as_ref())
                             .pointer()
                             .clicked()
                         {
@@ -2039,7 +2061,7 @@ fn render_inspect_modal(
                         ui.separator();
                         ui.add(
                             TextEdit::singleline(&mut modal.search_query)
-                                .hint_text("Hľadať…")
+                                .hint_text(t!("mcp.ui.search_hint").as_ref())
                                 .desired_width(150.0),
                         );
 
@@ -2095,11 +2117,15 @@ fn render_inspect_modal(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let copied = modal.copied_until.is_some_and(|t| now < t);
-                            let copy_lbl = if copied { "Skopírované!" } else { "Kopírovať" };
+                            let copy_lbl = if copied {
+                                t!("mcp.ui.copied")
+                            } else {
+                                t!("mcp.ui.copy")
+                            };
                             if widgets::icon_text_button(
                                 ui,
                                 if copied { Icon::Check } else { Icon::Copy },
-                                copy_lbl,
+                                copy_lbl.as_ref(),
                                 false,
                                 None,
                             )
@@ -2110,7 +2136,7 @@ fn render_inspect_modal(
                                 modal.copied_until = Some(now + Duration::from_secs(2));
                             }
                             if entry.request_type == "execute_query"
-                                && ui.button("Otvoriť v Query Tabe").pointer().clicked()
+                                && ui.button(t!("mcp.ui.open_in_query_tab").as_ref()).pointer().clicked()
                             {
                                 actions.push(McpUiAction::OpenInQueryTab {
                                     server_id: entry.server_name.clone(),
@@ -2135,7 +2161,7 @@ fn render_inspect_modal(
                             } else {
                                 entry.query.clone()
                             };
-                            render_code_viewport(
+                            code_format::render_code_viewport(
                                 ui,
                                 p,
                                 ("mcp-modal-q", entry.id),
@@ -2155,7 +2181,7 @@ fn render_inspect_modal(
                             } else {
                                 out_txt.to_string()
                             };
-                            render_code_viewport(
+                            code_format::render_code_viewport(
                                 ui,
                                 p,
                                 ("mcp-modal-r", entry.id),
@@ -2187,12 +2213,12 @@ fn render_inspect_modal(
                                 ui.allocate_ui(vec2(half_w, avail_h), |ui| {
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new("DOPYT (QUERY)")
+                                            RichText::new(t!("mcp.ui.query_upper").as_ref())
                                                 .font(semibold(TextSize::XS))
                                                 .color(p.text_dim),
                                         );
                                         ui.add_space(4.0);
-                                        render_code_viewport(
+                                        code_format::render_code_viewport(
                                             ui,
                                             p,
                                             ("mcp-modal-sq", entry.id),
@@ -2211,12 +2237,12 @@ fn render_inspect_modal(
                                 ui.allocate_ui(vec2(half_w, avail_h), |ui| {
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new("VÝSLEDOK / ODPOVEĎ")
+                                            RichText::new(t!("mcp.ui.result_upper").as_ref())
                                                 .font(semibold(TextSize::XS))
                                                 .color(p.text_dim),
                                         );
                                         ui.add_space(4.0);
-                                        render_code_viewport(
+                                        code_format::render_code_viewport(
                                             ui,
                                             p,
                                             ("mcp-modal-sr", entry.id),
@@ -2246,7 +2272,7 @@ fn render_inspect_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            RichText::new("KONTROLA A SCHVÁLENIE DOPYTU")
+                            RichText::new(t!("mcp.ui.review_modal_title").as_ref())
                                 .font(semibold(TextSize::LG))
                                 .color(p.modified),
                         );
@@ -2259,10 +2285,10 @@ fn render_inspect_modal(
                             badge(ui, tag, p.accent);
                         }
                         if req.edited_query != req.query_text {
-                            badge(ui, "Upravené", p.modified);
+                            badge(ui, &t!("mcp.ui.edited"), p.modified);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, Icon::Close, "Zavrieť (Esc)").clicked() {
+                            if widgets::icon_button(ui, Icon::Close, &t!("mcp.ui.close_esc")).clicked() {
                                 keep_open = false;
                             }
                         });
@@ -2276,7 +2302,7 @@ fn render_inspect_modal(
                         if widgets::icon_text_button(
                             ui,
                             Icon::Format,
-                            "Formátovať (Beautify)",
+                            &t!("mcp.ui.beautify"),
                             false,
                             None,
                         )
@@ -2285,35 +2311,43 @@ fn render_inspect_modal(
                         {
                             req.edited_query = code_format::beautify(&req.edited_query, kind);
                         }
-                        let edit_lbl = if modal.edit_mode { "Farebný náhľad" } else { "Upraviť text" };
-                        if ui.selectable_label(modal.edit_mode, edit_lbl).pointer().clicked() {
+                        let edit_lbl = if modal.edit_mode {
+                            t!("mcp.ui.syntax_preview")
+                        } else {
+                            t!("mcp.ui.edit_text")
+                        };
+                        if ui.selectable_label(modal.edit_mode, edit_lbl.as_ref()).pointer().clicked() {
                             modal.edit_mode = !modal.edit_mode;
                         }
                         if !modal.edit_mode {
-                            if ui.selectable_label(modal.line_numbers, "Čísla riadkov").pointer().clicked() {
+                            if ui.selectable_label(modal.line_numbers, t!("mcp.ui.line_numbers").as_ref()).pointer().clicked() {
                                 modal.line_numbers = !modal.line_numbers;
                             }
-                            if ui.selectable_label(modal.word_wrap, "Zalamovať").pointer().clicked() {
+                            if ui.selectable_label(modal.word_wrap, t!("mcp.ui.word_wrap").as_ref()).pointer().clicked() {
                                 modal.word_wrap = !modal.word_wrap;
                             }
                             ui.add(
                                 TextEdit::singleline(&mut modal.search_query)
-                                    .hint_text("Hľadať…")
+                                    .hint_text(t!("mcp.ui.search_hint").as_ref())
                                     .desired_width(150.0),
                             );
                         }
                         if req.edited_query != req.query_text
-                            && ui.button("Obnoviť pôvodný").pointer().clicked()
+                            && ui.button(t!("mcp.ui.restore_original").as_ref()).pointer().clicked()
                         {
                             req.edited_query = req.query_text.clone();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let copied = modal.copied_until.is_some_and(|t| now < t);
-                            let copy_lbl = if copied { "Skopírované!" } else { "Kopírovať" };
+                            let copy_lbl = if copied {
+                                t!("mcp.ui.copied")
+                            } else {
+                                t!("mcp.ui.copy")
+                            };
                             if widgets::icon_text_button(
                                 ui,
                                 if copied { Icon::Check } else { Icon::Copy },
-                                copy_lbl,
+                                copy_lbl.as_ref(),
                                 false,
                                 None,
                             )
@@ -2353,7 +2387,7 @@ fn render_inspect_modal(
                         } else {
                             req.edited_query.clone()
                         };
-                        render_code_viewport(
+                        code_format::render_code_viewport(
                             ui,
                             p,
                             ("mcp-modal-pend-view", req.id),
@@ -2372,7 +2406,7 @@ fn render_inspect_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let approve_btn = egui::Button::new(
-                            RichText::new("Schváliť a spustiť")
+                            RichText::new(t!("mcp.ui.approve_and_run").as_ref())
                                 .font(semibold(TextSize::SM))
                                 .color(Color32::WHITE),
                         )
@@ -2385,7 +2419,7 @@ fn render_inspect_modal(
                         }
 
                         let reject_btn = egui::Button::new(
-                            RichText::new("Zamietnuť")
+                            RichText::new(t!("mcp.ui.reject").as_ref())
                                 .font(semibold(TextSize::SM))
                                 .color(p.deleted),
                         )
@@ -2396,7 +2430,7 @@ fn render_inspect_modal(
                         if ui.add(reject_btn).pointer().clicked() {
                             actions.push(McpUiAction::RejectRequest(
                                 req.id,
-                                "Zamietnuté používateľom v NightDB".to_string(),
+                                t!("mcp.server.rejected_reason").into_owned(),
                             ));
                             keep_open = false;
                         }
@@ -2408,67 +2442,4 @@ fn render_inspect_modal(
     if keep_open {
         mcp.inspect_modal = Some(modal);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_code_viewport(
-    ui: &mut Ui,
-    p: Palette,
-    scroll_id: (&str, u64),
-    text: &str,
-    kind: ContentKind,
-    base_color: Color32,
-    line_numbers: bool,
-    word_wrap: bool,
-    search_query: &str,
-    active_match_idx: usize,
-    height: f32,
-) {
-    let mut job = code_format::highlight_code(text, kind, p, TextSize::SM, base_color);
-    let _matches = code_format::apply_search_highlights(
-        &mut job,
-        text,
-        search_query,
-        active_match_idx,
-        p,
-    );
-
-    Frame::new()
-        .fill(p.bg)
-        .corner_radius(Radius::MD)
-        .inner_margin(Margin::same(12))
-        .stroke(Stroke::new(1.0, p.border))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height((height - 24.0).max(80.0));
-            ScrollArea::both()
-                .id_salt(scroll_id)
-                .max_height((height - 24.0).max(80.0))
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        if line_numbers {
-                            let line_count = text.lines().count().max(1);
-                            let gutter: String = (1..=line_count)
-                                .map(|n| format!("{n:>4}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.add(
-                                Label::new(
-                                    RichText::new(gutter)
-                                        .monospace()
-                                        .size(TextSize::SM)
-                                        .color(p.text_dim.gamma_multiply(0.65)),
-                                )
-                                .selectable(false),
-                            );
-                            ui.add_space(10.0);
-                        }
-                        if word_wrap {
-                            ui.add(Label::new(job).wrap());
-                        } else {
-                            ui.add(Label::new(job).extend());
-                        }
-                    });
-                });
-        });
 }

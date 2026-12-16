@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.rc");
+    println!("cargo:rerun-if-changed=../../locales");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));

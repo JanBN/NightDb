@@ -5,6 +5,7 @@ use nightdb_core::changes::preview_sql;
 use nightdb_core::export::{ExportFormat, export};
 use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
 use nightdb_drivers::create_driver;
+use rust_i18n::t;
 
 use crate::state::*;
 use crate::tabs::TabGroupSide;
@@ -1282,7 +1283,7 @@ impl NightDbApp {
                 }
                 AppEvent::McpServerStarted(port) => {
                     self.mcp.enabled = true;
-                    self.toast(false, format!("MCP Server spustený na http://127.0.0.1:{port}/api/mcp"));
+                    self.toast(false, t!("mcp.server.started", port = port).into_owned());
                 }
                 AppEvent::McpServerFailed(err) => {
                     self.mcp.enabled = false;
@@ -2570,11 +2571,11 @@ impl NightDbApp {
             for mut req in self.mcp.pending_requests.drain(..) {
                 if let Some(tx) = req.responder.take() {
                     let _ = tx.send(crate::mcp_server::McpApprovalDecision::Reject {
-                        reason: "MCP Server bol vypnutý v NightDB.".to_string(),
+                        reason: t!("mcp.server.stopped_reject_reason").into_owned(),
                     });
                 }
             }
-            self.toast(false, "MCP Server bol zastavený.".to_string());
+            self.toast(false, t!("mcp.server.stopped_toast").into_owned());
         } else {
             let runtime = crate::mcp_server::McpServerRuntime::start(
                 &self.rt,
@@ -2612,7 +2613,7 @@ impl NightDbApp {
                             self.toggle_mcp_server();
                             self.toggle_mcp_server();
                         } else {
-                            self.toast(false, format!("MCP port nastavený na {new_port}."));
+                            self.toast(false, t!("mcp.server.port_set", port = new_port).into_owned());
                         }
                     }
                 }
@@ -2653,7 +2654,7 @@ impl NightDbApp {
                     for mut req in self.mcp.pending_requests.drain(..) {
                         if let Some(tx) = req.responder.take() {
                             let _ = tx.send(McpApprovalDecision::Reject {
-                                reason: "Hromadne zamietnuté používateľom v NightDB".to_string(),
+                                reason: t!("mcp.server.bulk_rejected_reason").into_owned(),
                             });
                         }
                     }

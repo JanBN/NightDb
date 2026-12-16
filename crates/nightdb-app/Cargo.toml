@@ -10,6 +10,7 @@ egui.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["default-formats"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.18"
+rust-i18n.workspace = true
 nightdb-core = { path = "../nightdb-core" }
 nightdb-drivers = { path = "../nightdb-drivers" }
 serde.workspace = true

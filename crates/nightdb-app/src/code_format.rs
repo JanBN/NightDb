@@ -1,11 +1,11 @@
 //! Code detection, beautification (JSON / MongoDB JS / SQL), and syntax highlighting.
 
 use egui::text::{ByteIndex, LayoutJob, TextFormat};
-use egui::{Color32, FontId};
+use egui::{Color32, FontId, Frame, Label, Margin, RichText, ScrollArea, Stroke, Ui};
 use nightdb_core::model::DbKind;
 use nightdb_core::sql::{TokenKind, tokenize};
 
-use crate::theme::Palette;
+use crate::theme::{Palette, Radius, TextSize};
 
 const HIGHLIGHT_LIMIT: usize = 200_000;
 
@@ -597,7 +597,7 @@ fn highlight_json(text: &str, p: Palette, font_size: f32, job: &mut LayoutJob) {
             continue;
         }
 
-        // true / false / null
+        // true / false / null and Mongo shell constructors (ObjectId, ISODate, ...)
         if b.is_ascii_alphabetic() {
             let start = i;
             i += 1;
@@ -605,7 +605,22 @@ fn highlight_json(text: &str, p: Palette, font_size: f32, job: &mut LayoutJob) {
                 i += 1;
             }
             let word = &text[start..i];
-            let color = if matches!(word, "true" | "false" | "null") {
+            let color = if matches!(
+                word,
+                "true"
+                    | "false"
+                    | "null"
+                    | "undefined"
+                    | "ObjectId"
+                    | "ISODate"
+                    | "NumberLong"
+                    | "NumberInt"
+                    | "NumberDecimal"
+                    | "UUID"
+                    | "BinData"
+                    | "RegExp"
+                    | "Timestamp"
+            ) {
                 p.conflict
             } else {
                 p.text
@@ -615,7 +630,7 @@ fn highlight_json(text: &str, p: Palette, font_size: f32, job: &mut LayoutJob) {
         }
 
         // Punctuation
-        if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+        if matches!(b, b'{' | b'}' | b'[' | b']' | b'(' | b')' | b':' | b',') {
             let start = i;
             i += 1;
             job.append(&text[start..i], 0.0, fmt(p.text_dim));
@@ -846,6 +861,65 @@ pub fn apply_search_highlights(
 
     job.sections = new_sections;
     matches
+}
+
+/// Renders syntax-highlighted code inside a framed scrollable viewport with optional
+/// line numbers, word wrap, and search match highlighting.
+#[allow(clippy::too_many_arguments)]
+pub fn render_code_viewport(
+    ui: &mut Ui,
+    p: Palette,
+    scroll_id: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+    kind: ContentKind,
+    base_color: Color32,
+    line_numbers: bool,
+    word_wrap: bool,
+    search_query: &str,
+    active_match_idx: usize,
+    height: f32,
+) {
+    let mut job = highlight_code(text, kind, p, TextSize::SM, base_color);
+    let _matches = apply_search_highlights(&mut job, text, search_query, active_match_idx, p);
+
+    Frame::new()
+        .fill(p.bg)
+        .corner_radius(Radius::MD)
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.0, p.border))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - 24.0).max(80.0));
+            ScrollArea::both()
+                .id_salt(scroll_id)
+                .max_height((height - 24.0).max(80.0))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        if line_numbers {
+                            let line_count = text.lines().count().max(1);
+                            let gutter: String = (1..=line_count)
+                                .map(|n| format!("{n:>4}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.add(
+                                Label::new(
+                                    RichText::new(gutter)
+                                        .monospace()
+                                        .size(TextSize::SM)
+                                        .color(p.text_dim.gamma_multiply(0.65)),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add_space(10.0);
+                        }
+                        if word_wrap {
+                            ui.add(Label::new(job).wrap());
+                        } else {
+                            ui.add(Label::new(job).extend());
+                        }
+                    });
+                });
+        });
 }
 
 #[cfg(test)]

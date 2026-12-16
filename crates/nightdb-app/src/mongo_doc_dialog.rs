@@ -3,15 +3,16 @@
 
 use std::collections::HashSet;
 
-use egui::{Color32, CornerRadius, FontId, Key, RichText, Sense, Stroke, Ui, vec2};
-use crate::widgets;
-use nightdb_core::model::DbKind;
+use egui::{Align2, Color32, CornerRadius, FontId, Key, RichText, Sense, Stroke, Ui, pos2, vec2};
 use nightdb_core::mongo::{
     MongoTypeWarning, MongoValue, check_mongo_doc_type_safety, parse_mongo_doc_literal,
 };
+use rust_i18n::t;
 
+use crate::code_format::{self, ContentKind};
 use crate::state::SessionKey;
 use crate::theme::{Palette, Radius, Space, TextSize};
+use crate::widgets::{self, Pointer as _};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum MongoDocViewMode {
@@ -37,6 +38,8 @@ pub struct MongoDocDialog {
     pub search_match_idx: usize,
     pub scroll_to_match: bool,
     pub focus_search: bool,
+    pub line_numbers: bool,
+    pub word_wrap: bool,
 }
 
 impl Default for MongoDocDialog {
@@ -58,6 +61,8 @@ impl Default for MongoDocDialog {
             search_match_idx: 0,
             scroll_to_match: false,
             focus_search: false,
+            line_numbers: true,
+            word_wrap: false,
         }
     }
 }
@@ -181,6 +186,46 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoDocDialog) -> Option<MongoDocAct
                                 .size(TextSize::XS)
                                 .color(p.text_dim),
                         );
+
+                        if dlg.view_mode == MongoDocViewMode::Json {
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    dlg.line_numbers,
+                                    t!("mcp.ui.line_numbers").as_ref(),
+                                )
+                                .pointer()
+                                .clicked()
+                            {
+                                dlg.line_numbers = !dlg.line_numbers;
+                            }
+                            if ui
+                                .selectable_label(dlg.word_wrap, t!("mcp.ui.word_wrap").as_ref())
+                                .pointer()
+                                .clicked()
+                            {
+                                dlg.word_wrap = !dlg.word_wrap;
+                            }
+                            if !dlg.read_only
+                                && ui
+                                    .button("Beautify")
+                                    .on_hover_text("Format JSON with indentation")
+                                    .clicked()
+                            {
+                                if let Ok(doc) = parse_mongo_doc_literal(&dlg.json_text) {
+                                    dlg.json_text = doc.to_shell_json(0);
+                                    dlg.type_warnings =
+                                        check_mongo_doc_type_safety(&dlg.original, &doc);
+                                    dlg.parsed_doc = Some(doc);
+                                    dlg.parse_error = None;
+                                } else {
+                                    dlg.json_text = code_format::beautify(
+                                        &dlg.json_text,
+                                        ContentKind::Mongo,
+                                    );
+                                }
+                            }
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !dlg.read_only
@@ -422,12 +467,23 @@ fn show_json_editor(
 ) {
     let p_copy = *p;
     let active_idx = dlg.search_match_idx;
+    let word_wrap = dlg.word_wrap;
     let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-        let mut job = crate::editor::highlight(text.as_str(), DbKind::Mongo, p_copy);
+        let mut job = code_format::highlight_code(
+            text.as_str(),
+            ContentKind::Json,
+            p_copy,
+            TextSize::SM,
+            p_copy.text,
+        );
         if !matches.is_empty() {
             highlight_search_in_layout_job(&mut job, matches, active_idx, &p_copy);
         }
-        job.wrap.max_width = wrap_width;
+        job.wrap.max_width = if word_wrap {
+            wrap_width
+        } else {
+            f32::INFINITY
+        };
         ui.fonts_mut(|f| f.layout_job(job))
     };
 
@@ -439,51 +495,97 @@ fn show_json_editor(
         None
     };
 
-    egui::ScrollArea::both()
-        .id_salt("mongo_doc_json_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let avail_h = ui.available_height();
-            let output = if dlg.read_only {
-                let mut ro_text = dlg.json_text.clone();
-                egui::TextEdit::multiline(&mut ro_text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .min_size(vec2(0.0, avail_h))
-                    .layouter(&mut layouter)
-                    .show(ui)
-            } else {
-                let out = egui::TextEdit::multiline(&mut dlg.json_text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .min_size(vec2(0.0, avail_h))
-                    .layouter(&mut layouter)
-                    .show(ui);
-                if out.response.changed() {
-                    match parse_mongo_doc_literal(&dlg.json_text) {
-                        Ok(doc) => {
-                            dlg.type_warnings = check_mongo_doc_type_safety(&dlg.original, &doc);
-                            dlg.parsed_doc = Some(doc);
-                            dlg.parse_error = None;
-                        }
-                        Err(err) => {
-                            dlg.parse_error = Some(err);
-                            dlg.parsed_doc = None;
-                        }
-                    }
-                }
-                out
-            };
+    let line_count = dlg.json_text.split('\n').count().max(1);
+    let gutter_w = if dlg.line_numbers {
+        line_count.to_string().len().max(2) as f32 * 8.0 + 18.0
+    } else {
+        0.0
+    };
 
-            if let Some((m_start, _)) = scroll_to
-                && m_start <= dlg.json_text.len()
-            {
-                let char_idx = dlg.json_text[..m_start].chars().count();
-                let cursor = egui::text::CCursor::new(char_idx);
-                let local_rect = output.galley.pos_from_cursor(cursor);
-                let target_rect = local_rect.translate(output.galley_pos.to_vec2());
-                ui.scroll_to_rect(target_rect.expand(12.0), Some(egui::Align::Center));
-            }
+    egui::Frame::new()
+        .fill(p.bg)
+        .corner_radius(CornerRadius::same(Radius::MD as u8))
+        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::new(1.0, p.border))
+        .show(ui, |ui| {
+            let inner_h = ui.available_height().max(80.0);
+            egui::ScrollArea::both()
+                .id_salt("mongo_doc_json_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        if dlg.line_numbers {
+                            ui.add_space(gutter_w);
+                        }
+                        let output = if dlg.read_only {
+                            let mut ro_text = dlg.json_text.clone();
+                            egui::TextEdit::multiline(&mut ro_text)
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(4, 4))
+                                .desired_width(f32::INFINITY)
+                                .min_size(vec2(0.0, inner_h))
+                                .layouter(&mut layouter)
+                                .show(ui)
+                        } else {
+                            let out = egui::TextEdit::multiline(&mut dlg.json_text)
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(4, 4))
+                                .desired_width(f32::INFINITY)
+                                .min_size(vec2(0.0, inner_h))
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            if out.response.changed() {
+                                match parse_mongo_doc_literal(&dlg.json_text) {
+                                    Ok(doc) => {
+                                        dlg.type_warnings =
+                                            check_mongo_doc_type_safety(&dlg.original, &doc);
+                                        dlg.parsed_doc = Some(doc);
+                                        dlg.parse_error = None;
+                                    }
+                                    Err(err) => {
+                                        dlg.parse_error = Some(err);
+                                        dlg.parsed_doc = None;
+                                    }
+                                }
+                            }
+                            out
+                        };
+
+                        if dlg.line_numbers {
+                            let left = output.text_clip_rect.left() - gutter_w;
+                            let mut line = 1usize;
+                            let mut new_line = true;
+                            for row in &output.galley.rows {
+                                if new_line {
+                                    ui.painter().text(
+                                        pos2(
+                                            left + gutter_w - 8.0,
+                                            output.galley_pos.y + row.rect().center().y,
+                                        ),
+                                        Align2::RIGHT_CENTER,
+                                        line.to_string(),
+                                        FontId::monospace(TextSize::SM),
+                                        p.text_dim.gamma_multiply(0.65),
+                                    );
+                                    line += 1;
+                                }
+                                new_line = row.ends_with_newline;
+                            }
+                        }
+
+                        if let Some((m_start, _)) = scroll_to
+                            && m_start <= dlg.json_text.len()
+                        {
+                            let char_idx = dlg.json_text[..m_start].chars().count();
+                            let cursor = egui::text::CCursor::new(char_idx);
+                            let local_rect = output.galley.pos_from_cursor(cursor);
+                            let target_rect = local_rect.translate(output.galley_pos.to_vec2());
+                            ui.scroll_to_rect(target_rect.expand(12.0), Some(egui::Align::Center));
+                        }
+                    });
+                });
         });
 }
 

@@ -14,6 +14,7 @@ use nightdb_core::mcp::{
 use nightdb_core::model::{ConnectionConfig, DbKind};
 use nightdb_core::write_guard::check_script_write;
 use nightdb_drivers::create_driver;
+use rust_i18n::t;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -202,9 +203,9 @@ impl McpServerRuntime {
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => l,
             Err(e) => {
-                self.emit(AppEvent::McpServerFailed(format!(
-                    "Nepodarilo sa spustiť MCP server na {addr}: {e}"
-                )));
+                self.emit(AppEvent::McpServerFailed(
+                    t!("mcp.server.bind_failed", addr = addr, err = e).into_owned(),
+                ));
                 return;
             }
         };
@@ -635,7 +636,7 @@ impl McpServerRuntime {
     ) -> Result<Option<String>, String> {
         let req_id = self.next_seq_id();
         let (tx, rx) = oneshot::channel();
-        let warning = kind.and_then(|k| dangerous_query_warning(k, query_text).map(str::to_string));
+        let warning = kind.and_then(|k| dangerous_query_warning(k, query_text));
 
         let pending = PendingMcpRequest {
             id: req_id,
@@ -717,6 +718,8 @@ impl McpServerRuntime {
     }
 
     async fn tool_get_servers(&self, id: Option<&Value>, caller: &McpCallerInfo) -> String {
+        let discovery_server = t!("mcp.server.discovery_server_label").into_owned();
+        let discovery_query = t!("mcp.server.discovery_log_query").into_owned();
         let policy = self.current_policy();
         let status = if policy == McpApprovalPolicy::RequireAll {
             match self
@@ -724,12 +727,12 @@ impl McpServerRuntime {
                     caller,
                     "get_available_servers",
                     "all",
-                    "Všetky servery (Discovery)",
+                    &discovery_server,
                     "NightDB",
                     None,
                     "-",
-                    "Požiadavka na načítanie zoznamu registrovaných databázových pripojení.",
-                    Some("Agent zisťuje dostupné databázy a pripojenia".to_string()),
+                    &t!("mcp.server.discovery_request_text"),
+                    Some(t!("mcp.server.discovery_reason").into_owned()),
                 )
                 .await
             {
@@ -738,10 +741,10 @@ impl McpServerRuntime {
                     self.log_entry(
                         caller,
                         "get_available_servers",
-                        "Všetky servery (Discovery)",
+                        &discovery_server,
                         "NightDB",
                         "",
-                        "Zoznam dostupných databázových serverov",
+                        &discovery_query,
                         McpLogStatus::Rejected,
                         0,
                         None,
@@ -763,13 +766,20 @@ impl McpServerRuntime {
         self.log_entry(
             caller,
             "get_available_servers",
-            "Všetky servery (Discovery)",
+            &discovery_server,
             "NightDB",
             "",
-            "Zoznam dostupných databázových serverov",
+            &discovery_query,
             status,
             elapsed,
-            Some(format!("{} serverov sprístupnených:\n{json_text}", servers.len())),
+            Some(
+                t!(
+                    "mcp.server.discovery_result_summary",
+                    count = servers.len(),
+                    json = json_text
+                )
+                .into_owned(),
+            ),
             servers.len(),
             None,
         );
@@ -801,7 +811,7 @@ impl McpServerRuntime {
                     Some(conn.kind),
                     &conn.database,
                     "list_databases()",
-                    Some("Agent zisťuje zoznam databáz na serveri".to_string()),
+                    Some(t!("mcp.server.list_databases_reason").into_owned()),
                 )
                 .await
             {
@@ -890,7 +900,7 @@ impl McpServerRuntime {
                     Some(conn.kind),
                     &conn.database,
                     "list_tables()",
-                    Some("Agent zisťuje zoznam tabuliek a schému databázy".to_string()),
+                    Some(t!("mcp.server.list_tables_reason").into_owned()),
                 )
                 .await
             {
@@ -990,10 +1000,12 @@ impl McpServerRuntime {
         if conn.read_only
             && let Some(op) = check_script_write(conn.kind, query)
         {
-            let msg = format!(
-                "Pripojenie '{}' je označené ako Read-Only — operácia '{op}' je zablokovaná.",
-                conn.name
-            );
+            let msg = t!(
+                "mcp.server.read_only_blocked",
+                name = conn.name,
+                op = op
+            )
+            .into_owned();
             self.log_entry(
                 caller,
                 "execute_query",
@@ -1072,10 +1084,12 @@ impl McpServerRuntime {
         if conn.read_only
             && let Some(op) = check_script_write(conn.kind, &final_query)
         {
-            let msg = format!(
-                "Pripojenie '{}' je Read-Only — operácia '{op}' je zablokovaná.",
-                conn.name
-            );
+            let msg = t!(
+                "mcp.server.read_only_blocked",
+                name = conn.name,
+                op = op
+            )
+            .into_owned();
             self.log_entry(
                 caller,
                 "execute_query",

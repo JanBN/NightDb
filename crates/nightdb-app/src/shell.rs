@@ -8,6 +8,7 @@ use egui::{Align2, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, Strok
 use nightdb_core::filter::parse_filter;
 use nightdb_core::model::{CellValue, ConnectionConfig, DbKind, new_connection_id};
 use nightdb_core::sql::split_statements;
+use rust_i18n::t;
 
 use crate::command_palette::{self, CommandAction, CommandPalette, PaletteResult};
 use crate::dialogs::{self, ConnectionForm, FormResult, GroupDialog, GroupDialogTarget};
@@ -769,7 +770,7 @@ impl NightDbApp {
                 .min_size(vec2(72.0, 26.0));
                 if ui
                     .add(tab_btn)
-                    .on_hover_text("Otvoriť MCP Server tab (dopyty a schvaľovanie)")
+                    .on_hover_text(t!("mcp.ui.tab_tooltip").as_ref())
                     .clicked()
                 {
                     self.open_mcp_tab();
@@ -798,9 +799,9 @@ impl NightDbApp {
                 let mcp_toggle = ui
                     .add(mcp_btn)
                     .on_hover_text(if self.mcp.enabled {
-                        "Vypnúť MCP Server"
+                        t!("mcp.ui.toggle_stop_tooltip").into_owned()
                     } else {
-                        "Zapnúť MCP Server"
+                        t!("mcp.ui.toggle_start_tooltip").into_owned()
                     });
                 if mcp_toggle.clicked() {
                     let was_off = !self.mcp.enabled;
