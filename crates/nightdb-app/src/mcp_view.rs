@@ -140,8 +140,33 @@ pub fn render_mcp_tab(
                         .color(p.text),
                 );
 
-                // Right-aligned actions using right-to-left layout (no hardcoded width guesses)
+                // URL pill + Copy (placed in left-to-right flow so the frame hugs its content)
                 let copied = mcp.copied_url_until.is_some_and(|t| now < t);
+                Frame::new()
+                    .fill(p.bg)
+                    .corner_radius(Radius::MD)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .stroke(Stroke::new(1.0, p.border))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("URL:").size(TextSize::XS).color(p.text_dim));
+                            ui.label(
+                                RichText::new(&endpoint_url)
+                                    .monospace()
+                                    .size(TextSize::XS)
+                                    .color(p.accent),
+                            );
+                            let tip = if copied { "Skopírované!" } else { "Kopírovať URL" };
+                            let icon = if copied { Icon::Check } else { Icon::Copy };
+                            if widgets::icon_button(ui, icon, tip).clicked() {
+                                ui.ctx().copy_text(endpoint_url.clone());
+                                mcp.copied_url_until = Some(now + Duration::from_secs(2));
+                            }
+                        });
+                    });
+
+                // Right-aligned actions using right-to-left layout (no hardcoded width guesses)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -167,6 +192,26 @@ pub fn render_mcp_tab(
                         actions.push(McpUiAction::ToggleServer);
                     }
 
+                    // Copy Nastavenie MCP (JSON) — placed before Nastavenie MCP so it appears to its right
+                    let copied_cfg = mcp.copied_cfg_until.is_some_and(|t| now < t);
+                    let cfg_tip = if copied_cfg {
+                        "Skopírované!"
+                    } else {
+                        "Kopírovať nastavenie MCP (JSON)"
+                    };
+                    let cfg_icon = if copied_cfg { Icon::Check } else { Icon::Copy };
+                    if widgets::icon_button_tinted(
+                        ui,
+                        cfg_icon,
+                        cfg_tip,
+                        copied_cfg.then_some(p.added),
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(mcp_config_json(port));
+                        mcp.copied_cfg_until = Some(now + Duration::from_secs(2));
+                    }
+
                     // Nastavenie MCP
                     if widgets::icon_text_button(ui, Icon::Settings, "Nastavenie MCP", false, None)
                         .clicked()
@@ -174,31 +219,6 @@ pub fn render_mcp_tab(
                         mcp.port_input = port.to_string();
                         mcp.show_config_modal = true;
                     }
-
-                    // URL pill + Copy (explicit left_to_right so order is never reversed by outer right_to_left)
-                    Frame::new()
-                        .fill(p.bg)
-                        .corner_radius(Radius::MD)
-                        .inner_margin(Margin::symmetric(10, 4))
-                        .stroke(Stroke::new(1.0, p.border))
-                        .show(ui, |ui| {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new("URL:").size(TextSize::XS).color(p.text_dim));
-                                ui.label(
-                                    RichText::new(&endpoint_url)
-                                        .monospace()
-                                        .size(TextSize::XS)
-                                        .color(p.accent),
-                                );
-                                let tip = if copied { "Skopírované!" } else { "Kopírovať URL" };
-                                let icon = if copied { Icon::Check } else { Icon::Copy };
-                                if widgets::icon_button(ui, icon, tip).clicked() {
-                                    ui.ctx().copy_text(endpoint_url.clone());
-                                    mcp.copied_url_until = Some(now + Duration::from_secs(2));
-                                }
-                            });
-                        });
                 });
             });
         });
@@ -670,6 +690,7 @@ pub fn render_mcp_tab(
                                     );
                                 });
 
+                                let mut expand_all_clicked = false;
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.spacing_mut().item_spacing.y = 6.0;
@@ -689,6 +710,30 @@ pub fn render_mcp_tab(
                                         }
                                     }
                                     if !mcp.activity_log.is_empty() {
+                                        if widgets::icon_text_button(
+                                            ui,
+                                            Icon::ExpandAll,
+                                            "Rozbaliť všetko",
+                                            false,
+                                            None,
+                                        )
+                                        .pointer()
+                                        .clicked()
+                                        {
+                                            expand_all_clicked = true;
+                                        }
+                                        if widgets::icon_text_button(
+                                            ui,
+                                            Icon::CollapseAll,
+                                            "Zbaliť všetko",
+                                            false,
+                                            None,
+                                        )
+                                        .pointer()
+                                        .clicked()
+                                        {
+                                            mcp.expanded_log_ids.clear();
+                                        }
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if ui.button("Vymazať").pointer().clicked() {
                                                 actions.push(McpUiAction::ClearLog);
@@ -712,10 +757,16 @@ pub fn render_mcp_tab(
                                         }
                                         e.caller.to_ascii_lowercase().contains(&q_filter)
                                             || e.server_name.to_ascii_lowercase().contains(&q_filter)
+                                            || e.database_name.to_ascii_lowercase().contains(&q_filter)
                                             || e.query.to_ascii_lowercase().contains(&q_filter)
                                     })
                                     .cloned()
                                     .collect();
+                                if expand_all_clicked {
+                                    for entry in &filtered {
+                                        mcp.expanded_log_ids.insert(entry.id);
+                                    }
+                                }
 
                                 if filtered.is_empty() {
                                     ui.add_space(36.0);
@@ -740,7 +791,7 @@ pub fn render_mcp_tab(
                                     let w_caller = 118.0;
                                     let w_status = 96.0;
                                     let w_server = 120.0;
-                                    let w_engine = 88.0;
+                                    let w_engine = 160.0;
                                     let w_rows = 52.0;
                                     let w_dur = 56.0;
                                     let w_detail = 42.0;
@@ -901,16 +952,21 @@ pub fn render_mcp_tab(
                                                     cx += w_server;
 
                                                     // ENGINE / DB
-                                                    let eng_txt = if entry.request_type == "execute_query" {
+                                                    let has_db_target = matches!(
+                                                        entry.request_type.as_str(),
+                                                        "execute_query" | "list_tables"
+                                                    );
+                                                    let full_eng = if has_db_target {
                                                         if entry.database_name.is_empty() {
                                                             entry.engine.to_uppercase()
                                                         } else {
-                                                            truncate_chars(&format!("{}/{}", entry.engine, entry.database_name), 12)
+                                                            format!("{}/{}", entry.engine, entry.database_name)
                                                         }
                                                     } else {
                                                         "DISCOVERY".to_string()
                                                     };
-                                                    let eng_col = if entry.request_type == "execute_query" {
+                                                    let eng_txt = truncate_chars(&full_eng, 23);
+                                                    let eng_col = if has_db_target {
                                                         p.accent
                                                     } else {
                                                         Color32::from_rgb(139, 92, 246)
@@ -929,10 +985,21 @@ pub fn render_mcp_tab(
                                                     ui.painter().with_clip_rect(eng_rect).text(
                                                         eng_rect.center(),
                                                         Align2::CENTER_CENTER,
-                                                        eng_txt,
+                                                        &eng_txt,
                                                         semibold(TextSize::XS),
                                                         eng_col,
                                                     );
+                                                    if has_db_target && !entry.database_name.is_empty() {
+                                                        ui.interact(
+                                                            eng_rect,
+                                                            ui.scope_id().with(("mcp-eng", entry.id)),
+                                                            Sense::hover(),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "{} · DB: {}",
+                                                            entry.engine, entry.database_name
+                                                        ));
+                                                    }
                                                     cx += w_engine;
 
                                                     // DOPYT / AKCIA
@@ -1023,6 +1090,18 @@ pub fn render_mcp_tab(
                                                                                 .size(TextSize::XS)
                                                                                 .color(p.text_dim),
                                                                         );
+                                                                        ui.label(
+                                                                            RichText::new(format!("Server: {}", entry.server_name))
+                                                                                .font(semibold(TextSize::XS))
+                                                                                .color(p.text),
+                                                                        );
+                                                                        if !entry.database_name.is_empty() {
+                                                                            ui.label(
+                                                                                RichText::new(format!("Databáza: {}", entry.database_name))
+                                                                                    .font(semibold(TextSize::XS))
+                                                                                    .color(p.accent),
+                                                                            );
+                                                                        }
                                                                         ui.label(
                                                                             RichText::new(format!("Čas: {}", entry.timestamp))
                                                                                 .monospace()
@@ -1335,9 +1414,7 @@ fn render_config_modal(
                     }
                 });
 
-                let cfg_json = format!(
-                    "{{\n  \"mcpServers\": {{\n    \"nightdb\": {{\n      \"serverUrl\": \"http://127.0.0.1:{port}/mcp/sse\",\n      \"url\": \"http://127.0.0.1:{port}/api/mcp\"\n    }}\n  }}\n}}"
-                );
+                let cfg_json = mcp_config_json(port);
                 ui.label(
                     RichText::new("Konfigurácia JSON pre Antigravity / Cursor / Claude:")
                         .size(TextSize::XS)
@@ -1376,6 +1453,12 @@ fn render_config_modal(
             });
             });
         });
+}
+
+fn mcp_config_json(port: u16) -> String {
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"nightdb\": {{\n      \"serverUrl\": \"http://127.0.0.1:{port}/mcp/sse\",\n      \"url\": \"http://127.0.0.1:{port}/api/mcp\"\n    }}\n  }}\n}}"
+    )
 }
 
 fn policy_color(p: Palette, pol: McpApprovalPolicy) -> Color32 {

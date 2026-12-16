@@ -252,7 +252,7 @@ impl SshTunneledDriver {
         }
     }
 
-    async fn ensure(&self) -> DbResult<&Arc<dyn DbDriver>> {
+    pub(crate) async fn ensure(&self) -> DbResult<&Arc<dyn DbDriver>> {
         let (driver, _) = self
             .inner
             .get_or_try_init(|| async {
@@ -325,5 +325,9 @@ impl DbDriver for SshTunneledDriver {
         if let Some((driver, _)) = self.inner.get() {
             driver.cancel().await;
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }

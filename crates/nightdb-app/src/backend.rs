@@ -27,11 +27,74 @@ impl NightDbApp {
         self.connections.iter().find(|c| c.id == conn_id)
     }
 
-    /// Open (or re-read) one database of a connection.
-    pub fn connect(&mut self, key: SessionKey) {
-        let Some(mut config) = self.config(&key.conn_id).cloned() else {
+    /// Connection configuration with any session-only (unsaved) passwords filled in.
+    pub fn resolved_config(&self, conn_id: &str) -> Option<ConnectionConfig> {
+        let mut config = self.config(conn_id)?.clone();
+        if (config.password.is_empty() || config.prompt_password)
+            && let Some(pw) = self.runtime_passwords.get(conn_id)
+        {
+            config.password = pw.clone();
+        }
+        if config.ssh.enabled
+            && config.ssh.auth_method == nightdb_core::model::SshAuthMethod::Password
+            && config.ssh.password.is_empty()
+            && let Some(pw) = self.runtime_ssh_passwords.get(conn_id)
+        {
+            config.ssh.password = pw.clone();
+        }
+        Some(config)
+    }
+
+    fn open_password_prompt(
+        &mut self,
+        key: SessionKey,
+        need_db_password: bool,
+        need_ssh_password: bool,
+        error_message: Option<String>,
+    ) {
+        let Some(cfg) = self.config(&key.conn_id).cloned() else {
             return;
         };
+        if !need_db_password && !need_ssh_password {
+            return;
+        }
+        self.password_prompt = Some(crate::dialogs::PasswordPromptDialog {
+            key,
+            conn_name: cfg.name,
+            kind: cfg.kind,
+            host: cfg.host,
+            username: cfg.username,
+            need_db_password,
+            need_ssh_password,
+            db_password: String::new(),
+            ssh_password: String::new(),
+            show_db_password: false,
+            show_ssh_password: false,
+            save_password: false,
+            error_message,
+            ssh_host: cfg.ssh.host,
+            ssh_username: cfg.ssh.username,
+        });
+    }
+
+    /// Open (or re-read) one database of a connection.
+    pub fn connect(&mut self, key: SessionKey) {
+        let Some(mut config) = self.resolved_config(&key.conn_id) else {
+            return;
+        };
+        let need_db_pw = config.kind != DbKind::Sqlite
+            && config.prompt_password
+            && config.password.is_empty();
+        let need_ssh_pw = config.ssh.enabled
+            && config.ssh.auth_method == nightdb_core::model::SshAuthMethod::Password
+            && config.ssh.password.is_empty()
+            && config.prompt_password;
+        if need_db_pw || need_ssh_pw {
+            if self.password_prompt.is_none() {
+                self.open_password_prompt(key, need_db_pw, need_ssh_pw, None);
+            }
+            return;
+        }
         if !key.database.is_empty() {
             config.database = key.database.clone();
         }
@@ -109,6 +172,8 @@ impl NightDbApp {
 
     pub fn disconnect(&mut self, conn_id: &str) {
         self.sessions.retain(|k, _| k.conn_id != conn_id);
+        self.runtime_passwords.remove(conn_id);
+        self.runtime_ssh_passwords.remove(conn_id);
     }
 
     pub fn test_connection(&mut self, config: ConnectionConfig) {
@@ -443,7 +508,7 @@ impl NightDbApp {
 
     /// Crawl all databases of a connection in the background and save their schemas to `catalog.db`.
     pub fn index_catalog(&mut self, conn_id: &str) {
-        let Some(base_config) = self.config(conn_id).cloned() else {
+        let Some(base_config) = self.resolved_config(conn_id) else {
             return;
         };
         let conn_name = base_config.name.clone();
@@ -903,11 +968,28 @@ impl NightDbApp {
                     self.log(&format!("Connect {}", key.database), 0, error.clone(), true);
                     self.pending_opens.retain(|(k, _)| k != &key);
                     if let Some(s) = self.sessions.get_mut(&key) {
-                        s.status = SessionStatus::Failed(error);
+                        s.status = SessionStatus::Failed(error.clone());
+                    }
+                    if is_auth_error(&error)
+                        && self.password_prompt.is_none()
+                        && let Some(cfg) = self.config(&key.conn_id).cloned()
+                        && cfg.kind != DbKind::Sqlite
+                    {
+                        let is_ssh_auth = error.to_ascii_lowercase().contains("ssh")
+                            && cfg.ssh.enabled
+                            && cfg.ssh.auth_method == nightdb_core::model::SshAuthMethod::Password;
+                        if is_ssh_auth {
+                            self.runtime_ssh_passwords.remove(&key.conn_id);
+                            self.open_password_prompt(key, false, true, Some(error));
+                        } else {
+                            self.runtime_passwords.remove(&key.conn_id);
+                            self.open_password_prompt(key, true, false, Some(error));
+                        }
                     }
                 }
                 AppEvent::CatalogDatabasesIndexed { conn_id, databases } => {
                     self.catalog.databases.insert(conn_id.clone(), databases.clone());
+                    self.sync_mcp_databases();
                     self.rt.spawn_blocking(move || {
                         crate::catalog::save_databases(&conn_id, &databases);
                     });
@@ -1026,6 +1108,46 @@ impl NightDbApp {
                         self.toast(true, format!("MongoDB update failed: {e}"));
                     }
                 },
+                AppEvent::DumpProgress(progress) => {
+                    self.db_dump_progress.progress = progress;
+                }
+                AppEvent::DumpFinished(result, conn_id) => {
+                    self.db_dump_progress.active = false;
+                    match result {
+                        Ok(summary) => {
+                            let msg = if summary.is_import {
+                                format!(
+                                    "Imported {} statements ({:.1} KB) from {}",
+                                    summary.statements,
+                                    summary.bytes as f64 / 1024.0,
+                                    summary.path
+                                )
+                            } else {
+                                format!(
+                                    "Exported {} database(s), {} tables, {} rows ({:.1} KB) to {}",
+                                    summary.databases,
+                                    summary.tables,
+                                    summary.rows,
+                                    summary.bytes as f64 / 1024.0,
+                                    summary.path
+                                )
+                            };
+                            self.toast(false, msg);
+                            if summary.is_import {
+                                let server_key = SessionKey {
+                                    conn_id,
+                                    database: String::new(),
+                                };
+                                if self.sessions.contains_key(&server_key) {
+                                    self.connect(server_key);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.toast(true, e);
+                        }
+                    }
+                }
                 AppEvent::McpServerStarted(port) => {
                     self.mcp.enabled = true;
                     self.toast(false, format!("MCP Server spustený na http://127.0.0.1:{port}/api/mcp"));
@@ -1063,6 +1185,114 @@ impl NightDbApp {
                         self.mcp.activity_log.truncate(LOG_LIMIT);
                     }
                 }
+                AppEvent::AdminSqlDone {
+                    key,
+                    description,
+                    refresh_server,
+                    dropped_database,
+                    result,
+                } => match result {
+                    Ok(msg) => {
+                        self.log(&description, 0, msg.clone(), false);
+                        self.toast(false, msg);
+                        if let Some(dropped_db) = dropped_database {
+                            let drop_key = SessionKey {
+                                conn_id: key.conn_id.clone(),
+                                database: dropped_db.clone(),
+                            };
+                            self.sessions.remove(&drop_key);
+                            self.tabs.retain(|t| t.session_key() != Some(&drop_key));
+                            if !self.tabs.iter().any(|t| Some(t.id()) == self.active_tab) {
+                                self.active_tab = self.tabs.first().map(|t| t.id());
+                            }
+                        }
+                        if refresh_server {
+                            let server_key = SessionKey {
+                                conn_id: key.conn_id.clone(),
+                                database: String::new(),
+                            };
+                            if self.sessions.contains_key(&server_key) {
+                                self.connect(server_key);
+                            }
+                        } else if self.sessions.contains_key(&key) {
+                            self.connect(key);
+                        }
+                    }
+                    Err(err) => {
+                        self.log(&description, 0, err.clone(), true);
+                        self.toast(true, err);
+                    }
+                },
+                AppEvent::DbSettingsLoaded { key, result } => {
+                    if let Some(dlg) = &mut self.db_settings_dlg
+                        && dlg.key == key
+                    {
+                        dlg.loading = false;
+                        dlg.applying = false;
+                        match result {
+                            Ok(results) => {
+                                apply_db_settings_results(dlg, &results);
+                            }
+                            Err(err) => {
+                                dlg.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppEvent::DbStorageLoaded { key, result } => {
+                    if let Some(dlg) = &mut self.db_tools_dlg
+                        && dlg.key == key
+                    {
+                        dlg.storage_loading = false;
+                        match result {
+                            Ok(results) => {
+                                dlg.storage_error = None;
+                                dlg.storage_rows = parse_storage_rows(&results);
+                            }
+                            Err(err) => {
+                                dlg.storage_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppEvent::DbActivityLoaded { key, result } => {
+                    if let Some(dlg) = &mut self.db_tools_dlg
+                        && dlg.key == key
+                    {
+                        dlg.activity_loading = false;
+                        match result {
+                            Ok(results) => {
+                                dlg.activity_error = None;
+                                dlg.processes = parse_process_rows(&results);
+                            }
+                            Err(err) => {
+                                dlg.activity_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppEvent::DbMaintenanceDone { key, label, result } => {
+                    if let Some(dlg) = &mut self.db_tools_dlg
+                        && dlg.key == key
+                    {
+                        dlg.maint_running = false;
+                        match result {
+                            Ok(results) => {
+                                let out = format_maintenance_results(&label, &results);
+                                dlg.maint_output = out;
+                                self.toast(false, format!("{label} completed."));
+                            }
+                            Err(err) => {
+                                dlg.maint_output = format!("{label} failed:\n{err}");
+                                self.toast(true, err);
+                            }
+                        }
+                    } else if let Err(err) = result {
+                        self.toast(true, err);
+                    } else {
+                        self.toast(false, format!("{label} completed."));
+                    }
+                }
             }
         }
     }
@@ -1089,6 +1319,7 @@ impl NightDbApp {
             self.catalog
                 .databases
                 .insert(key.conn_id.clone(), databases.clone());
+            self.sync_mcp_databases();
             let cid = key.conn_id.clone();
             self.rt.spawn_blocking(move || {
                 crate::catalog::save_databases(&cid, &databases);
@@ -1773,6 +2004,393 @@ impl NightDbApp {
         });
     }
 
+    pub fn execute_admin_sql(
+        &mut self,
+        key: SessionKey,
+        sql: String,
+        description: String,
+        refresh_server: bool,
+        dropped_database: Option<String>,
+        use_maintenance_db: bool,
+    ) {
+        if !self.ensure_conn_writable(&key.conn_id, &description) {
+            return;
+        }
+        let driver_res = if use_maintenance_db {
+            self.driver_for_admin_db_op(&key.conn_id)
+        } else {
+            self.driver_for_session_or_conn(&key)
+        };
+        let driver = match driver_res {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let desc = description.clone();
+        self.spawn(async move {
+            let res = driver
+                .execute_script(&sql, 100)
+                .await
+                .map(|_| format!("{desc} succeeded."))
+                .map_err(|e| e.to_string());
+            AppEvent::AdminSqlDone {
+                key,
+                description: desc,
+                refresh_server,
+                dropped_database,
+                result: res,
+            }
+        });
+    }
+
+    pub fn load_db_settings(&mut self, key: SessionKey, kind: DbKind) {
+        let Some(sql) = nightdb_core::db_admin::build_database_settings_query(kind, &key.database) else {
+            if let Some(dlg) = &mut self.db_settings_dlg {
+                dlg.loading = false;
+                dlg.error = Some("Database settings are not supported for this engine.".into());
+            }
+            return;
+        };
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(dlg) = &mut self.db_settings_dlg {
+                    dlg.loading = false;
+                    dlg.error = Some(e);
+                }
+                return;
+            }
+        };
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, 100)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::DbSettingsLoaded { key, result }
+        });
+    }
+
+    pub fn apply_db_settings(&mut self, key: SessionKey, kind: DbKind, stmts: Vec<String>) {
+        if !self.ensure_conn_writable(&key.conn_id, "update database settings") {
+            return;
+        }
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let sql = stmts.join("\n");
+        let reload_sql = nightdb_core::db_admin::build_database_settings_query(kind, &key.database);
+        if let Some(dlg) = &mut self.db_settings_dlg {
+            dlg.applying = true;
+        }
+        self.spawn(async move {
+            let res = driver.execute_script(&sql, 100).await;
+            match res {
+                Ok(_) => {
+                    if let Some(q) = reload_sql {
+                        let reloaded = driver.execute_script(&q, 100).await.map_err(|e| e.to_string());
+                        AppEvent::DbSettingsLoaded { key, result: reloaded }
+                    } else {
+                        AppEvent::DbSettingsLoaded {
+                            key,
+                            result: Ok(Vec::new()),
+                        }
+                    }
+                }
+                Err(e) => AppEvent::DbSettingsLoaded {
+                    key,
+                    result: Err(e.to_string()),
+                },
+            }
+        });
+    }
+
+    pub fn load_db_storage(&mut self, key: SessionKey, kind: DbKind) {
+        let Some(sql) = nightdb_core::db_admin::build_storage_breakdown_query(kind, &key.database)
+        else {
+            if let Some(dlg) = &mut self.db_tools_dlg {
+                dlg.storage_loading = false;
+                dlg.storage_error = Some("Storage breakdown is not supported for this engine.".into());
+            }
+            return;
+        };
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(dlg) = &mut self.db_tools_dlg {
+                    dlg.storage_loading = false;
+                    dlg.storage_error = Some(e);
+                }
+                return;
+            }
+        };
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, 2000)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::DbStorageLoaded { key, result }
+        });
+    }
+
+    pub fn load_db_activity(&mut self, key: SessionKey, kind: DbKind) {
+        let Some(sql) = nightdb_core::db_admin::build_process_list_query(kind) else {
+            if let Some(dlg) = &mut self.db_tools_dlg {
+                dlg.activity_loading = false;
+            }
+            return;
+        };
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(dlg) = &mut self.db_tools_dlg {
+                    dlg.activity_loading = false;
+                    dlg.activity_error = Some(e);
+                }
+                return;
+            }
+        };
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, 500)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::DbActivityLoaded { key, result }
+        });
+    }
+
+    pub fn kill_db_process(&mut self, key: SessionKey, kind: DbKind, pid: String) {
+        if !self.ensure_conn_writable(&key.conn_id, "kill process") {
+            return;
+        }
+        let sql = match nightdb_core::db_admin::build_kill_process_sql(kind, &pid) {
+            Ok(s) => s,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let reload_sql = nightdb_core::db_admin::build_process_list_query(kind);
+        self.spawn(async move {
+            match driver.execute_script(&sql, 10).await {
+                Ok(_) => {
+                    if let Some(q) = reload_sql {
+                        let result = driver.execute_script(&q, 500).await.map_err(|e| e.to_string());
+                        AppEvent::DbActivityLoaded { key, result }
+                    } else {
+                        AppEvent::DbActivityLoaded {
+                            key,
+                            result: Ok(Vec::new()),
+                        }
+                    }
+                }
+                Err(e) => AppEvent::DbActivityLoaded {
+                    key,
+                    result: Err(e.to_string()),
+                },
+            }
+        });
+    }
+
+    pub fn run_db_maintenance(&mut self, key: SessionKey, label: String, sql: String) {
+        if !self.ensure_conn_writable(&key.conn_id, &label) {
+            return;
+        }
+        let driver = match self.driver_for_session_or_conn(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        if let Some(dlg) = &mut self.db_tools_dlg {
+            dlg.maint_running = true;
+        }
+        self.spawn(async move {
+            let result = driver
+                .execute_script(&sql, 500)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::DbMaintenanceDone { key, label, result }
+        });
+    }
+
+    fn driver_for_session_or_conn(
+        &self,
+        key: &SessionKey,
+    ) -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+        if let Some(session) = self.sessions.get(key)
+            && matches!(session.status, SessionStatus::Ready)
+        {
+            return Ok(session.driver.clone());
+        }
+        let mut cfg = self
+            .resolved_config(&key.conn_id)
+            .ok_or_else(|| "Connection configuration not found.".to_string())?;
+        if !key.database.is_empty() {
+            cfg.database = key.database.clone();
+        }
+        create_driver(&cfg).map_err(|e| e.to_string())
+    }
+
+    fn driver_for_admin_db_op(
+        &self,
+        conn_id: &str,
+    ) -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+        let server_key = SessionKey {
+            conn_id: conn_id.to_string(),
+            database: String::new(),
+        };
+        if let Some(session) = self.sessions.get(&server_key)
+            && matches!(session.status, SessionStatus::Ready)
+        {
+            return Ok(session.driver.clone());
+        }
+        let mut cfg = self
+            .resolved_config(conn_id)
+            .ok_or_else(|| "Connection configuration not found.".to_string())?;
+        cfg.database = match cfg.kind {
+            DbKind::Postgres => "postgres".to_string(),
+            DbKind::Mssql => "master".to_string(),
+            _ => String::new(),
+        };
+        create_driver(&cfg).map_err(|e| e.to_string())
+    }
+
+    fn driver_for_connection(
+        &self,
+        conn_id: &str,
+    ) -> Result<std::sync::Arc<dyn nightdb_core::driver::DbDriver>, String> {
+        if let Some((_, session)) = self
+            .sessions
+            .iter()
+            .find(|(k, s)| k.conn_id == conn_id && matches!(s.status, SessionStatus::Ready))
+        {
+            return Ok(session.driver.clone());
+        }
+        let cfg = self
+            .resolved_config(conn_id)
+            .ok_or_else(|| "Connection configuration not found.".to_string())?;
+        create_driver(&cfg).map_err(|e| e.to_string())
+    }
+
+    pub fn start_mysql_export(
+        &mut self,
+        conn_id: String,
+        databases: Vec<String>,
+        options: nightdb_core::dump::DumpOptions,
+        destination: std::path::PathBuf,
+    ) {
+        if self.db_dump_progress.active {
+            self.toast(true, "Another export/import operation is already running.".into());
+            return;
+        }
+        let driver = match self.driver_for_connection(&conn_id) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.db_dump_progress = crate::db_dump_dialog::DbDumpProgressState {
+            active: true,
+            is_import: false,
+            progress: nightdb_core::dump::DumpProgress {
+                phase: "Exporting".into(),
+                database: databases.first().cloned().unwrap_or_default(),
+                db_index: 1,
+                db_total: databases.len(),
+                ..Default::default()
+            },
+            cancel_flag: cancel.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = nightdb_drivers::mysql_dump::export_mysql_databases(
+                &driver,
+                &databases,
+                &options,
+                &destination,
+                &cancel,
+                |progress| {
+                    let _ = tx.send(AppEvent::DumpProgress(progress));
+                    ctx.request_repaint();
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::DumpFinished(res, conn_id));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_mysql_import(
+        &mut self,
+        conn_id: String,
+        source_path: std::path::PathBuf,
+        target_database: Option<String>,
+    ) {
+        if self.db_dump_progress.active {
+            self.toast(true, "Another export/import operation is already running.".into());
+            return;
+        }
+        if !self.ensure_conn_writable(&conn_id, "import database") {
+            return;
+        }
+        let driver = match self.driver_for_connection(&conn_id) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.db_dump_progress = crate::db_dump_dialog::DbDumpProgressState {
+            active: true,
+            is_import: true,
+            progress: nightdb_core::dump::DumpProgress {
+                phase: "Importing".into(),
+                database: target_database.clone().unwrap_or_default(),
+                db_index: 1,
+                db_total: 1,
+                ..Default::default()
+            },
+            cancel_flag: cancel.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = nightdb_drivers::mysql_dump::import_mysql_path(
+                &driver,
+                &source_path,
+                target_database.as_deref(),
+                &cancel,
+                |progress| {
+                    let _ = tx.send(AppEvent::DumpProgress(progress));
+                    ctx.request_repaint();
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::DumpFinished(res, conn_id));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn open_mcp_tab(&mut self) {
         self.mcp.attention_requested = false;
         if let Some(existing_id) = self.tabs.iter().find_map(|t| match t {
@@ -1805,6 +2423,12 @@ impl NightDbApp {
         }
     }
 
+    pub fn sync_mcp_databases(&self) {
+        if let Some(rt) = &self.mcp.runtime {
+            rt.set_databases(self.catalog.databases.clone());
+        }
+    }
+
     pub fn toggle_mcp_server(&mut self) {
         if self.mcp.enabled || self.mcp.runtime.is_some() {
             self.mcp.attention_requested = false;
@@ -1826,6 +2450,7 @@ impl NightDbApp {
                 self.settings.mcp_port,
                 self.settings.mcp_policy,
                 self.connections.clone(),
+                self.catalog.databases.clone(),
                 self.tx.clone(),
                 self.ctx.clone(),
             );
@@ -1963,4 +2588,215 @@ fn changes_schema(sql: &str) -> bool {
                 .iter()
                 .any(|k| sql[range.clone()].eq_ignore_ascii_case(k))
         })
+}
+
+fn is_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "password",
+        "authentication failed",
+        "auth failed",
+        "auth error",
+        "access denied",
+        "login failed",
+        "28p01",
+        "28000",
+        "scram",
+        "sasl",
+        "unauthorized",
+        "invalid credentials",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn cell_str(cell: &nightdb_core::model::CellValue) -> String {
+    use nightdb_core::model::CellValue;
+    match cell {
+        CellValue::Null => String::new(),
+        other => other.as_display_string(),
+    }
+}
+
+fn cell_u64(cell: &nightdb_core::model::CellValue) -> u64 {
+    use nightdb_core::model::CellValue;
+    match cell {
+        CellValue::Int(i) => (*i).max(0) as u64,
+        CellValue::Float(f) => (*f).max(0.0) as u64,
+        CellValue::Text(s) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn cell_i64(cell: &nightdb_core::model::CellValue) -> i64 {
+    use nightdb_core::model::CellValue;
+    match cell {
+        CellValue::Int(i) => *i,
+        CellValue::Float(f) => *f as i64,
+        CellValue::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn apply_db_settings_results(
+    dlg: &mut crate::db_admin_dialog::DbSettingsDialog,
+    results: &[nightdb_core::model::QueryResult],
+) {
+    match dlg.kind {
+        DbKind::Postgres => {
+            if let Some(row) = results.first().and_then(|r| r.rows.first()) {
+                if row.len() >= 9 {
+                    dlg.pg_owner = cell_str(&row[1]);
+                    dlg.pg_encoding = cell_str(&row[2]);
+                    dlg.pg_lc_collate = cell_str(&row[3]);
+                    dlg.pg_lc_ctype = cell_str(&row[4]);
+                    dlg.pg_conn_limit = cell_i64(&row[5]) as i32;
+                    dlg.size_bytes = cell_u64(&row[6]);
+                    dlg.pg_comment = cell_str(&row[7]);
+                    dlg.server_version = cell_str(&row[8]);
+                }
+            }
+        }
+        DbKind::Mysql => {
+            if let Some(row) = results.first().and_then(|r| r.rows.first()) {
+                if row.len() >= 5 {
+                    dlg.mysql_charset = cell_str(&row[1]);
+                    dlg.mysql_collation = cell_str(&row[2]);
+                    dlg.size_bytes = cell_u64(&row[3]);
+                    dlg.server_version = cell_str(&row[4]);
+                }
+            }
+        }
+        DbKind::Mssql => {
+            if let Some(row) = results.first().and_then(|r| r.rows.first()) {
+                if row.len() >= 8 {
+                    dlg.mssql_owner = cell_str(&row[1]);
+                    dlg.mssql_collation = cell_str(&row[2]);
+                    dlg.mssql_recovery_model = cell_str(&row[3]);
+                    dlg.mssql_read_only = matches!(
+                        row[4],
+                        nightdb_core::model::CellValue::Bool(true)
+                            | nightdb_core::model::CellValue::Int(1)
+                    );
+                    dlg.mssql_user_access = cell_str(&row[5]);
+                    dlg.size_bytes = cell_u64(&row[6]);
+                    dlg.server_version = cell_str(&row[7]);
+                }
+            }
+        }
+        DbKind::Sqlite => {
+            let val_at = |idx: usize| -> String {
+                results
+                    .get(idx)
+                    .and_then(|r| r.rows.first())
+                    .and_then(|row| row.first())
+                    .map(cell_str)
+                    .unwrap_or_default()
+            };
+            let int_at = |idx: usize| -> i64 {
+                results
+                    .get(idx)
+                    .and_then(|r| r.rows.first())
+                    .and_then(|row| row.first())
+                    .map(cell_i64)
+                    .unwrap_or(0)
+            };
+            dlg.sqlite_journal_mode = val_at(0);
+            dlg.sqlite_synchronous = match int_at(1) {
+                0 => "OFF".into(),
+                1 => "NORMAL".into(),
+                2 => "FULL".into(),
+                3 => "EXTRA".into(),
+                _ => val_at(1),
+            };
+            dlg.sqlite_foreign_keys = int_at(2) != 0;
+            dlg.sqlite_auto_vacuum = match int_at(3) {
+                0 => "NONE".into(),
+                1 => "FULL".into(),
+                2 => "INCREMENTAL".into(),
+                _ => val_at(3),
+            };
+            dlg.sqlite_cache_size = int_at(4);
+            dlg.sqlite_temp_store = match int_at(5) {
+                0 => "DEFAULT".into(),
+                1 => "FILE".into(),
+                2 => "MEMORY".into(),
+                _ => val_at(5),
+            };
+            dlg.sqlite_busy_timeout = int_at(6);
+            dlg.sqlite_page_size = int_at(7);
+            dlg.sqlite_page_count = int_at(8);
+            dlg.size_bytes = (dlg.sqlite_page_size.max(0) as u64)
+                .saturating_mul(dlg.sqlite_page_count.max(0) as u64);
+            dlg.server_version = format!("SQLite {}", val_at(9));
+        }
+        DbKind::Mongo => {}
+    }
+}
+
+fn parse_storage_rows(
+    results: &[nightdb_core::model::QueryResult],
+) -> Vec<crate::db_admin_dialog::StorageTableRow> {
+    let Some(res) = results.first() else {
+        return Vec::new();
+    };
+    res.rows
+        .iter()
+        .filter(|row| row.len() >= 6)
+        .map(|row| crate::db_admin_dialog::StorageTableRow {
+            schema: cell_str(&row[0]),
+            table: cell_str(&row[1]),
+            row_estimate: cell_u64(&row[2]),
+            data_bytes: cell_u64(&row[3]),
+            index_bytes: cell_u64(&row[4]),
+            total_bytes: cell_u64(&row[5]),
+        })
+        .collect()
+}
+
+fn parse_process_rows(
+    results: &[nightdb_core::model::QueryResult],
+) -> Vec<crate::db_admin_dialog::ProcessRow> {
+    let Some(res) = results.first() else {
+        return Vec::new();
+    };
+    res.rows
+        .iter()
+        .filter(|row| row.len() >= 6)
+        .map(|row| crate::db_admin_dialog::ProcessRow {
+            pid: cell_str(&row[0]),
+            username: cell_str(&row[1]),
+            database: cell_str(&row[2]),
+            state: cell_str(&row[3]),
+            duration_sec: cell_u64(&row[4]),
+            query: cell_str(&row[5]),
+        })
+        .collect()
+}
+
+fn format_maintenance_results(
+    label: &str,
+    results: &[nightdb_core::model::QueryResult],
+) -> String {
+    let mut out = format!("=== {label} ===\n");
+    for (i, res) in results.iter().enumerate() {
+        if res.rows.is_empty() {
+            out.push_str(&format!(
+                "Statement {}: OK ({} affected rows, {} ms)\n",
+                i + 1,
+                res.affected_rows.unwrap_or(0),
+                res.elapsed_ms
+            ));
+        } else {
+            let hdr: Vec<&str> = res.columns.iter().map(|c| c.name.as_str()).collect();
+            out.push_str(&hdr.join(" | "));
+            out.push('\n');
+            for row in &res.rows {
+                let vals: Vec<String> = row.iter().map(cell_str).collect();
+                out.push_str(&vals.join(" | "));
+                out.push('\n');
+            }
+        }
+    }
+    out
 }

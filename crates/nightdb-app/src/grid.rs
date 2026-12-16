@@ -138,6 +138,9 @@ pub struct GridState {
 }
 
 impl GridState {
+    pub fn cursor_row(&self) -> Option<usize> {
+        self.cursor.map(|(r, _)| r)
+    }
     /// Keep order/width/visibility in step with the columns; layout survives reloads.
     fn sync(&mut self, model: &dyn GridModel, painter: &Painter) {
         let columns = model.columns();

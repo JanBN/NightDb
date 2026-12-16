@@ -79,6 +79,9 @@ pub enum SidebarAction {
     OpenRoutine(SessionKey, RoutineInfo),
     CopyCollections(SessionKey, Vec<String>, Vec<String>),
     CopyDatabase(SessionKey),
+    ExportDatabases(Vec<SessionKey>),
+    ImportDatabases(SessionKey),
+    ImportIntoDatabase(SessionKey),
     PasteCollections(SessionKey),
     CreateMongoDatabase(SessionKey),
     CreateMongoCollection(SessionKey),
@@ -87,10 +90,33 @@ pub enum SidebarAction {
     ClearMongoCollections(SessionKey, Vec<String>),
     DropMongoCollections(SessionKey, Vec<String>),
     DropMongoDatabase(SessionKey),
+    // SQL & cross-engine database / object management
+    CreateDatabase(SessionKey),
+    DatabaseSettings(SessionKey),
+    RenameDatabase(SessionKey),
+    DropDatabase(SessionKey),
+    OpenDbTools(SessionKey, crate::db_admin_dialog::DbToolsTab),
+    CreateTable(SessionKey),
+    RenameTable(SessionKey, TableInfo),
+    DuplicateTable(SessionKey, TableInfo),
+    TruncateTable(SessionKey, TableInfo),
+    DropTable(SessionKey, TableInfo),
+    DropRoutine(SessionKey, RoutineInfo),
+    CreateIndex(SessionKey, TableInfo),
+    GenerateSampleData(SessionKey, TableInfo),
+    GenerateTableSql(SessionKey, TableInfo, SqlTemplateKind),
     ToggleObjectsSideBySide,
     HideConnectionsPanel,
     HideObjectsPanel,
     ShowConnectionsPanel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlTemplateKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +180,8 @@ pub struct SidebarState {
     last_conn_search: String,
     scroll_to_selected: bool,
     pub selected_tables: HashSet<(SessionKey, String)>,
+    pub selected_databases: HashSet<SessionKey>,
+    pub last_database_anchor: Option<SessionKey>,
     sidebar_focused: bool,
     drag: Option<SidebarDrag>,
 }
@@ -207,7 +235,10 @@ impl Default for SidebarState {
             toggled: HashSet::new(),
             open_tables: HashSet::new(),
             focus_search: false,
-            scope: SearchScope::default(),
+            scope: SearchScope {
+                columns: false,
+                ..SearchScope::default()
+            },
             cache: None,
             selected: 0,
             search_collapsed: HashSet::new(),
@@ -216,6 +247,8 @@ impl Default for SidebarState {
             last_conn_search: String::new(),
             scroll_to_selected: false,
             selected_tables: HashSet::new(),
+            selected_databases: HashSet::new(),
+            last_database_anchor: None,
             sidebar_focused: false,
             drag: None,
         }
@@ -3364,6 +3397,41 @@ fn render_rows(
                                         if ui.button("Paste Database").clicked() {
                                             picked = Some(SidebarAction::PasteCollections(key.clone()));
                                         }
+                                    } else {
+                                        if matches!(
+                                            config.kind,
+                                            DbKind::Postgres | DbKind::Mysql | DbKind::Mssql
+                                        ) && ui.button("Create Database…").clicked()
+                                        {
+                                            picked = Some(SidebarAction::CreateDatabase(key.clone()));
+                                        }
+                                        if config.kind == DbKind::Sqlite {
+                                            if ui.button("Create Table…").clicked() {
+                                                picked = Some(SidebarAction::CreateTable(key.clone()));
+                                            }
+                                            if ui.button("Database Settings…").clicked() {
+                                                picked = Some(SidebarAction::DatabaseSettings(key.clone()));
+                                            }
+                                        }
+                                        if ui.button("Storage & Maintenance…").clicked() {
+                                            picked = Some(SidebarAction::OpenDbTools(
+                                                key.clone(),
+                                                crate::db_admin_dialog::DbToolsTab::Storage,
+                                            ));
+                                        }
+                                        if config.kind != DbKind::Sqlite
+                                            && ui.button("Activity Monitor…").clicked()
+                                        {
+                                            picked = Some(SidebarAction::OpenDbTools(
+                                                key.clone(),
+                                                crate::db_admin_dialog::DbToolsTab::Activity,
+                                            ));
+                                        }
+                                        if config.kind == DbKind::Mysql {
+                                            if ui.button("Import Database(s) from SQL / ZIP…").clicked() {
+                                                picked = Some(SidebarAction::ImportDatabases(key.clone()));
+                                            }
+                                        }
                                     }
                                     if ui.button("Refresh").clicked() {
                                         picked = Some(SidebarAction::Refresh(key.clone()));
@@ -3508,7 +3576,8 @@ fn render_rows(
                             });
                     }
                     Row::Database(key, depth, marks) => {
-                        let is_selected = state.selected_source.as_ref() == Some(key);
+                        let is_selected = state.selected_source.as_ref() == Some(key)
+                            || state.selected_databases.contains(key);
                         let db_session = sessions.get(key);
                         let is_connected_db = db_session.is_some();
                         let is_cached_db = !is_connected_db && catalog.schema_for(key).is_some();
@@ -3547,6 +3616,49 @@ fn render_rows(
                                 actions.push(SidebarAction::Connect(key.clone()));
                             }
                         } else if line.response.clicked() {
+                            let mods = ui.input(|i| i.modifiers);
+                            if mods.ctrl || mods.command {
+                                if state.selected_databases.is_empty()
+                                    && let Some(prev) = state.selected_source.clone()
+                                    && !prev.database.is_empty()
+                                    && prev.conn_id == key.conn_id
+                                {
+                                    state.selected_databases.insert(prev);
+                                }
+                                if !state.selected_databases.insert(key.clone()) {
+                                    state.selected_databases.remove(key);
+                                }
+                                state.last_database_anchor = Some(key.clone());
+                            } else if mods.shift
+                                && let Some(anchor) = state.last_database_anchor.clone()
+                                && anchor.conn_id == key.conn_id
+                            {
+                                state.selected_databases.clear();
+                                let db_keys: Vec<SessionKey> = rows
+                                    .iter()
+                                    .filter_map(|r| match r {
+                                        Row::Database(k, _, _) if k.conn_id == key.conn_id => {
+                                            Some(k.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if let (Some(a), Some(b)) = (
+                                    db_keys.iter().position(|k| k == &anchor),
+                                    db_keys.iter().position(|k| k == key),
+                                ) {
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    for k in &db_keys[lo..=hi] {
+                                        state.selected_databases.insert(k.clone());
+                                    }
+                                } else {
+                                    state.selected_databases.insert(key.clone());
+                                }
+                            } else {
+                                state.selected_databases.clear();
+                                state.selected_databases.insert(key.clone());
+                                state.last_database_anchor = Some(key.clone());
+                            }
                             state.selected_source = Some(key.clone());
                             state.selected_tables.clear();
                             // Single click shows cached schema offline; if uncached and server is connected, connect.
@@ -3573,6 +3685,10 @@ fn render_rows(
                                 ui.close();
                             }
                             if !is_mongo_db {
+                                if ui.button("Create Table…").clicked() {
+                                    actions.push(SidebarAction::CreateTable(key.clone()));
+                                    ui.close();
+                                }
                                 if ui.button("New query designer").clicked() {
                                     actions.push(SidebarAction::NewQueryDesigner(key.clone()));
                                     ui.close();
@@ -3580,6 +3696,77 @@ fn render_rows(
                                 if ui.button("ER Diagram").clicked() {
                                     actions.push(SidebarAction::OpenErDiagram(key.clone()));
                                     ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Database Settings…").clicked() {
+                                    actions.push(SidebarAction::DatabaseSettings(key.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Storage & Maintenance…").clicked() {
+                                    actions.push(SidebarAction::OpenDbTools(
+                                        key.clone(),
+                                        crate::db_admin_dialog::DbToolsTab::Storage,
+                                    ));
+                                    ui.close();
+                                }
+                                let db_kind = connections
+                                    .iter()
+                                    .find(|c| c.id == key.conn_id)
+                                    .map(|c| c.kind);
+                                if db_kind != Some(DbKind::Sqlite)
+                                    && ui.button("Activity Monitor…").clicked()
+                                {
+                                    actions.push(SidebarAction::OpenDbTools(
+                                        key.clone(),
+                                        crate::db_admin_dialog::DbToolsTab::Activity,
+                                    ));
+                                    ui.close();
+                                }
+                                if matches!(db_kind, Some(DbKind::Postgres | DbKind::Mssql))
+                                    && ui.button("Rename Database…").clicked()
+                                {
+                                    actions.push(SidebarAction::RenameDatabase(key.clone()));
+                                    ui.close();
+                                }
+                                if matches!(
+                                    db_kind,
+                                    Some(DbKind::Postgres | DbKind::Mysql | DbKind::Mssql)
+                                ) && ui.button("Drop Database…").clicked()
+                                {
+                                    actions.push(SidebarAction::DropDatabase(key.clone()));
+                                    ui.close();
+                                }
+                                let is_mysql_db = db_kind == Some(DbKind::Mysql);
+                                if is_mysql_db {
+                                    ui.separator();
+                                    let mut export_keys: Vec<SessionKey> = if state.selected_databases.contains(key) {
+                                        state
+                                            .selected_databases
+                                            .iter()
+                                            .filter(|k| k.conn_id == key.conn_id && !k.database.is_empty())
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if export_keys.is_empty() {
+                                        export_keys.push(key.clone());
+                                    } else {
+                                        export_keys.sort_by(|a, b| a.database.cmp(&b.database));
+                                    }
+                                    let export_lbl = if export_keys.len() > 1 {
+                                        format!("Export {} Databases…", export_keys.len())
+                                    } else {
+                                        "Export Database…".to_string()
+                                    };
+                                    if ui.button(export_lbl).clicked() {
+                                        actions.push(SidebarAction::ExportDatabases(export_keys));
+                                        ui.close();
+                                    }
+                                    if ui.button(format!("Import SQL into `{}`…", key.database)).clicked() {
+                                        actions.push(SidebarAction::ImportIntoDatabase(key.clone()));
+                                        ui.close();
+                                    }
                                 }
                             }
                             if is_mongo_db {
@@ -3897,6 +4084,83 @@ fn render_rows(
                                     ),
                                 );
                                 ui.separator();
+                            } else {
+                                ui.menu_button("Generate SQL", |ui| {
+                                    ui.set_min_width(150.0);
+                                    pick(
+                                        ui,
+                                        "SELECT …",
+                                        SidebarAction::GenerateTableSql(
+                                            key.clone(),
+                                            table.clone(),
+                                            SqlTemplateKind::Select,
+                                        ),
+                                    );
+                                    if !table.is_view {
+                                        pick(
+                                            ui,
+                                            "INSERT …",
+                                            SidebarAction::GenerateTableSql(
+                                                key.clone(),
+                                                table.clone(),
+                                                SqlTemplateKind::Insert,
+                                            ),
+                                        );
+                                        pick(
+                                            ui,
+                                            "UPDATE …",
+                                            SidebarAction::GenerateTableSql(
+                                                key.clone(),
+                                                table.clone(),
+                                                SqlTemplateKind::Update,
+                                            ),
+                                        );
+                                        pick(
+                                            ui,
+                                            "DELETE …",
+                                            SidebarAction::GenerateTableSql(
+                                                key.clone(),
+                                                table.clone(),
+                                                SqlTemplateKind::Delete,
+                                            ),
+                                        );
+                                    }
+                                });
+                                if !table.is_view {
+                                    pick(
+                                        ui,
+                                        "Generate Sample Rows…",
+                                        SidebarAction::GenerateSampleData(key.clone(), table.clone()),
+                                    );
+                                    pick(
+                                        ui,
+                                        "Create Index…",
+                                        SidebarAction::CreateIndex(key.clone(), table.clone()),
+                                    );
+                                    pick(
+                                        ui,
+                                        "Duplicate Table…",
+                                        SidebarAction::DuplicateTable(key.clone(), table.clone()),
+                                    );
+                                }
+                                pick(
+                                    ui,
+                                    if table.is_view { "Rename View…" } else { "Rename Table…" },
+                                    SidebarAction::RenameTable(key.clone(), table.clone()),
+                                );
+                                if !table.is_view {
+                                    pick(
+                                        ui,
+                                        "Truncate Table…",
+                                        SidebarAction::TruncateTable(key.clone(), table.clone()),
+                                    );
+                                }
+                                pick(
+                                    ui,
+                                    if table.is_view { "Drop View…" } else { "Drop Table…" },
+                                    SidebarAction::DropTable(key.clone(), table.clone()),
+                                );
+                                ui.separator();
                             }
                             if ui.button("Copy name").clicked() {
                                 ui.ctx().copy_text(name.clone());
@@ -4020,6 +4284,27 @@ fn render_rows(
                             }
                             actions.extend(open_row(row, sessions, catalog));
                         }
+                        line.response.context_menu(|ui| {
+                            ui.set_min_width(160.0);
+                            if ui.button("Open definition").clicked() {
+                                actions.push(SidebarAction::OpenRoutine(key.clone(), routine.clone()));
+                                ui.close();
+                            }
+                            let drop_lbl = match routine.kind {
+                                RoutineKind::Procedure => "Drop Procedure…",
+                                RoutineKind::Function => "Drop Function…",
+                                RoutineKind::Trigger => "Drop Trigger…",
+                            };
+                            if ui.button(drop_lbl).clicked() {
+                                actions.push(SidebarAction::DropRoutine(key.clone(), routine.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy name").clicked() {
+                                ui.ctx().copy_text(routine.name.clone());
+                                ui.close();
+                            }
+                        });
                     }
                 }
             }

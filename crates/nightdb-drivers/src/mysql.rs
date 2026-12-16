@@ -54,7 +54,7 @@ impl MysqlDriver {
         }
     }
 
-    async fn conn(&self) -> DbResult<mysql_async::Conn> {
+    pub(crate) async fn conn(&self) -> DbResult<mysql_async::Conn> {
         self.pool
             .get_conn()
             .await
@@ -127,7 +127,7 @@ fn column_info(column: &Column) -> ColumnInfo {
     ColumnInfo::named(column.name_str().into_owned(), type_name(column))
 }
 
-fn row_cells(row: Row) -> Vec<CellValue> {
+pub(crate) fn row_cells(row: Row) -> Vec<CellValue> {
     let columns = row.columns();
     row.unwrap()
         .into_iter()
@@ -470,5 +470,9 @@ impl DbDriver for MysqlDriver {
                 let _ = conn.query_drop(format!("KILL QUERY {id}")).await;
             }
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }

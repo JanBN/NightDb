@@ -170,10 +170,13 @@ pub struct McpServerInfo {
     pub default_database: String,
     pub environment: String,
     pub read_only: bool,
+    pub databases: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub databases_note: Option<String>,
 }
 
 impl McpServerInfo {
-    pub fn from_config(c: &ConnectionConfig) -> Self {
+    pub fn from_config(c: &ConnectionConfig, loaded_databases: Option<&[String]>) -> Self {
         let engine = match c.kind {
             DbKind::Sqlite => "sqlite",
             DbKind::Postgres => "postgres",
@@ -186,13 +189,21 @@ impl McpServerInfo {
         } else {
             c.database.clone()
         };
+        let databases = loaded_databases.map(<[String]>::to_vec).unwrap_or_default();
+        let databases_note = if databases.is_empty() {
+            Some("Database names not yet loaded; call list_databases(serverId) on demand.".to_string())
+        } else {
+            None
+        };
         Self {
             server_id: c.id.clone(),
             name: c.name.clone(),
             engine: engine.to_string(),
             default_database: default_db,
-            environment: c.environment.clone(),
+            environment: c.effective_environment().to_string(),
             read_only: c.read_only,
+            databases,
+            databases_note,
         }
     }
 }
@@ -368,11 +379,40 @@ pub fn format_query_results_json(
     let mut sets = Vec::with_capacity(results.len());
 
     for qr in results {
+        if let Some(ref mongo_res) = qr.mongo {
+            if mongo_res.is_explain && mongo_res.docs.is_empty() {
+                if let Some(ref ej) = mongo_res.explain_json {
+                    if let Ok(val) = serde_json::from_str::<Value>(ej) {
+                        sets.push(val);
+                        continue;
+                    }
+                }
+            }
+            if mongo_res.docs.is_empty() && !qr.console_logs.is_empty() {
+                sets.push(json!({ "consoleLogs": qr.console_logs }));
+                continue;
+            }
+            let mut rows_json = Vec::new();
+            for doc in &mongo_res.docs {
+                total_rows += 1;
+                if total_rows > max_rows {
+                    truncated = true;
+                    break;
+                }
+                rows_json.push(doc.to_json_value());
+            }
+            sets.push(Value::Array(rows_json));
+            continue;
+        }
         if qr.columns.is_empty() && qr.affected_rows.is_some() {
             sets.push(json!({
                 "affectedRows": qr.affected_rows.unwrap_or(0),
                 "message": "Command completed successfully."
             }));
+            continue;
+        }
+        if qr.columns.is_empty() && qr.rows.is_empty() && !qr.console_logs.is_empty() {
+            sets.push(json!({ "consoleLogs": qr.console_logs }));
             continue;
         }
         let mut rows_json = Vec::new();
@@ -436,7 +476,7 @@ pub fn mcp_tools_list() -> Value {
         "tools": [
             {
                 "name": "get_available_servers",
-                "description": "Returns a list of all configured database connections registered in NightDB (SQLite, PostgreSQL, MySQL, MSSQL, MongoDB). Contains serverId, name, engine, defaultDatabase, environment, and readOnly. Does not expose credentials.",
+                "description": "Returns all configured database connections registered in NightDB (SQLite, PostgreSQL, MySQL, MSSQL, MongoDB) along with already-loaded database names in 'databases' to avoid extra list_databases roundtrips. When 'databases' is empty for a server, 'databasesNote' indicates that database names can be fetched on demand via list_databases(serverId). Does not expose credentials.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -445,7 +485,7 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "list_databases",
-                "description": "Lists databases on a registered server.",
+                "description": "Lists databases on a registered server on demand. Check the 'databases' field from get_available_servers first to avoid unnecessary roundtrips; call this only if 'databases' is empty or you need a fresh live list.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -584,5 +624,88 @@ mod tests {
             dangerous_query_warning(DbKind::Postgres, "DELETE FROM users WHERE id = 1").is_none()
         );
         assert!(dangerous_query_warning(DbKind::Mssql, "DROP TABLE orders").is_some());
+    }
+
+    #[test]
+    fn server_info_includes_loaded_databases_or_on_demand_note() {
+        let mut cfg = ConnectionConfig::default();
+        cfg.id = "srv-1".to_string();
+        cfg.name = "AVE-produkce".to_string();
+        cfg.kind = DbKind::Mssql;
+        cfg.database = "master".to_string();
+
+        let with_dbs = McpServerInfo::from_config(
+            &cfg,
+            Some(&["AGRO_TEST".to_string(), "TST_TISK".to_string()]),
+        );
+        assert_eq!(with_dbs.databases, vec!["AGRO_TEST", "TST_TISK"]);
+        assert!(with_dbs.databases_note.is_none());
+        assert_eq!(with_dbs.environment, "Prod");
+
+        cfg.environment = "CustomStage".to_string();
+        let without_dbs = McpServerInfo::from_config(&cfg, None);
+        assert!(without_dbs.databases.is_empty());
+        assert_eq!(without_dbs.environment, "CustomStage");
+        assert!(
+            without_dbs
+                .databases_note
+                .as_deref()
+                .is_some_and(|n| n.contains("list_databases"))
+        );
+    }
+
+    #[test]
+    fn format_query_results_json_handles_mongo_strings_and_documents() {
+        use crate::mongo::{MongoResult, MongoValue};
+
+        let collections_qr = QueryResult {
+            columns: vec![],
+            rows: vec![
+                vec![CellValue::Text("users".into())],
+                vec![CellValue::Text("orders".into())],
+            ],
+            mongo: Some(MongoResult {
+                collection: None,
+                docs: vec![
+                    MongoValue::String("users".into()),
+                    MongoValue::String("orders".into()),
+                ],
+                total_count: None,
+                explain_json: None,
+                is_explain: false,
+            }),
+            ..Default::default()
+        };
+        let (json_text, count, truncated) = format_query_results_json(&[collections_qr], 100);
+        assert_eq!(count, 2);
+        assert!(!truncated);
+        let parsed: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed, json!(["users", "orders"]));
+
+        let docs_qr = QueryResult {
+            mongo: Some(MongoResult {
+                collection: Some("districtVehicleCrew".into()),
+                docs: vec![MongoValue::Document(vec![
+                    ("_id".into(), MongoValue::ObjectId("507f1f77bcf86cd799439011".into())),
+                    ("districtName".into(), MongoValue::String("Center".into())),
+                    ("meta".into(), MongoValue::Document(vec![("active".into(), MongoValue::Boolean(true))])),
+                ])],
+                total_count: None,
+                explain_json: None,
+                is_explain: false,
+            }),
+            ..Default::default()
+        };
+        let (docs_json, count2, _) = format_query_results_json(&[docs_qr], 100);
+        assert_eq!(count2, 1);
+        let parsed2: Value = serde_json::from_str(&docs_json).unwrap();
+        assert_eq!(
+            parsed2,
+            json!([{
+                "_id": "507f1f77bcf86cd799439011",
+                "districtName": "Center",
+                "meta": { "active": true }
+            }])
+        );
     }
 }

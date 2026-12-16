@@ -182,6 +182,9 @@ pub fn split_batches(sql: &str) -> Vec<(Range<usize>, u32)> {
 /// Byte ranges of the individual statements (without the terminating `;`).
 /// `CREATE TRIGGER/PROCEDURE/FUNCTION ... BEGIN ... END` bodies stay in one piece.
 pub fn split_statements(sql: &str, kind: DbKind) -> Vec<Range<usize>> {
+    if kind == DbKind::Mysql {
+        return split_mysql_statements(sql);
+    }
     if kind != DbKind::Mssql {
         return split_on_semicolons(sql, kind);
     }
@@ -193,6 +196,81 @@ pub fn split_statements(sql: &str, kind: DbKind) -> Vec<Range<usize>> {
                 .map(move |r| r.start + batch.start..r.end + batch.start)
         })
         .collect()
+}
+
+fn split_mysql_statements(sql: &str) -> Vec<Range<usize>> {
+    if !sql.to_ascii_uppercase().contains("DELIMITER") {
+        return split_on_semicolons(sql, DbKind::Mysql);
+    }
+    let mut out = Vec::new();
+    let mut delim = ";".to_string();
+    let mut chunk_start = 0usize;
+    let mut pos = 0usize;
+    for line in sql.split_inclusive('\n') {
+        let line_end = pos + line.len();
+        let trimmed = line.trim();
+        if trimmed.len() >= 10
+            && trimmed[..9].eq_ignore_ascii_case("DELIMITER")
+            && trimmed.as_bytes()[9].is_ascii_whitespace()
+        {
+            let new_delim = trimmed[9..].trim();
+            if !new_delim.is_empty() {
+                if pos > chunk_start {
+                    split_mysql_chunk(&sql[chunk_start..pos], chunk_start, &delim, &mut out);
+                }
+                delim = new_delim.to_string();
+                chunk_start = line_end;
+            }
+        }
+        pos = line_end;
+    }
+    if chunk_start < sql.len() {
+        split_mysql_chunk(&sql[chunk_start..], chunk_start, &delim, &mut out);
+    }
+    out
+}
+
+fn split_mysql_chunk(chunk: &str, base: usize, delim: &str, out: &mut Vec<Range<usize>>) {
+    if delim == ";" {
+        for r in split_on_semicolons(chunk, DbKind::Mysql) {
+            out.push(r.start + base..r.end + base);
+        }
+        return;
+    }
+    let tokens = tokenize(chunk, DbKind::Mysql);
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let d_bytes = delim.as_bytes();
+    while i < tokens.len() {
+        let (tok, ref range) = tokens[i];
+        if matches!(tok, TokenKind::Space | TokenKind::Comment) {
+            i += 1;
+            continue;
+        }
+        if first.is_some() && chunk[range.start..].as_bytes().starts_with(d_bytes) {
+            let delim_end = range.start + d_bytes.len();
+            if let Some(start) = first.take()
+                && last > start
+            {
+                out.push(start + base..last + base);
+            }
+            while i < tokens.len() && tokens[i].1.end <= delim_end {
+                i += 1;
+            }
+            continue;
+        }
+        if first.is_none() {
+            first = Some(range.start);
+        }
+        last = range.end;
+        i += 1;
+    }
+    if let Some(start) = first
+        && last > start
+    {
+        out.push(start + base..last + base);
+    }
 }
 
 fn split_on_semicolons(sql: &str, kind: DbKind) -> Vec<Range<usize>> {
@@ -352,5 +430,16 @@ mod tests {
         let sql = "select 1;\nselect 2;";
         let r = statement_at(sql, DbKind::Sqlite, 12).unwrap();
         assert_eq!(&sql[r], "select 2");
+    }
+
+    #[test]
+    fn mysql_delimiter_blocks() {
+        let sql = "CREATE TABLE a (id INT);\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT '$$'; END$$\nDELIMITER ;\nSELECT 2;";
+        let stmts = parts(sql, DbKind::Mysql);
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(stmts[0], "CREATE TABLE a (id INT)");
+        assert!(stmts[1].starts_with("CREATE PROCEDURE p()"));
+        assert!(stmts[1].ends_with("END"));
+        assert_eq!(stmts[2], "SELECT 2");
     }
 }

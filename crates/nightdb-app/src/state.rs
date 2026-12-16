@@ -112,6 +112,8 @@ pub enum AppEvent {
     },
     /// Result of updating a single MongoDB document via `replaceOne`.
     MongoDocUpdated(Result<String, String>),
+    DumpProgress(nightdb_core::dump::DumpProgress),
+    DumpFinished(Result<nightdb_core::dump::DumpSummary, String>, String),
     /// MCP server started listening on the given port.
     McpServerStarted(u16),
     /// MCP server failed to bind / start.
@@ -126,6 +128,35 @@ pub enum AppEvent {
     McpExecutionFinished(u64),
     /// A completed/rejected MCP call to append to the activity log.
     McpLogAdded(McpLogEntry),
+    /// Result of an admin DDL/database operation.
+    AdminSqlDone {
+        key: SessionKey,
+        description: String,
+        refresh_server: bool,
+        dropped_database: Option<String>,
+        result: Result<String, String>,
+    },
+    /// Database settings / properties query completed.
+    DbSettingsLoaded {
+        key: SessionKey,
+        result: Result<Vec<QueryResult>, String>,
+    },
+    /// Database storage breakdown query completed.
+    DbStorageLoaded {
+        key: SessionKey,
+        result: Result<Vec<QueryResult>, String>,
+    },
+    /// Database activity / process list query completed.
+    DbActivityLoaded {
+        key: SessionKey,
+        result: Result<Vec<QueryResult>, String>,
+    },
+    /// Database maintenance action completed.
+    DbMaintenanceDone {
+        key: SessionKey,
+        label: String,
+        result: Result<Vec<QueryResult>, String>,
+    },
 }
 
 /// Action deferred until an offline connection/database finishes connecting.
@@ -865,6 +896,16 @@ impl WorkspaceTab {
             WorkspaceTab::QueryDesigner(d) => d.id,
             WorkspaceTab::ErDiagram(e) => e.id,
             WorkspaceTab::Mcp(m) => m.id,
+        }
+    }
+
+    pub fn session_key(&self) -> Option<&SessionKey> {
+        match self {
+            WorkspaceTab::Table(t) => Some(&t.target.key),
+            WorkspaceTab::Query(q) => Some(&q.target.key),
+            WorkspaceTab::QueryDesigner(d) => Some(&d.target.key),
+            WorkspaceTab::ErDiagram(e) => Some(&e.target.key),
+            WorkspaceTab::Mcp(_) => None,
         }
     }
 

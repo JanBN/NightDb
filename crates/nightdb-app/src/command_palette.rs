@@ -28,6 +28,12 @@ pub enum CommandAction {
     ZoomReset,
     ReloadActiveTable,
     ReviewActiveChanges,
+    CreateDatabase,
+    DatabaseSettings,
+    CreateTable,
+    StorageBreakdown,
+    ActivityMonitor,
+    MaintenanceTools,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +90,42 @@ const COMMANDS: &[CommandDef] = &[
     CommandDef {
         action: CommandAction::NewQueryDesigner,
         label: "File: Visual Query Designer",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::CreateDatabase,
+        label: "Database: Create Database…",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::DatabaseSettings,
+        label: "Database: Settings & Properties…",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::CreateTable,
+        label: "Database: Create Table…",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::StorageBreakdown,
+        label: "Database: Storage & Table Sizes…",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::ActivityMonitor,
+        label: "Database: Activity Monitor / Process List…",
+        shortcut: "",
+        requires_active_table: false,
+    },
+    CommandDef {
+        action: CommandAction::MaintenanceTools,
+        label: "Database: Maintenance & Optimization…",
         shortcut: "",
         requires_active_table: false,
     },

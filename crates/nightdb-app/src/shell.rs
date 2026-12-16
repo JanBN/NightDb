@@ -443,6 +443,64 @@ impl NightDbApp {
                     self.review_changes(id);
                 }
             }
+            CommandAction::CreateDatabase => {
+                if let Some(key) = self.current_key()
+                    && let Some(cfg) = self.config(&key.conn_id).cloned()
+                {
+                    if matches!(cfg.kind, DbKind::Postgres | DbKind::Mysql | DbKind::Mssql) {
+                        self.create_db_dlg = Some(crate::db_admin_dialog::CreateDbDialog::new(
+                            key.conn_id,
+                            cfg.kind,
+                        ));
+                    } else {
+                        self.toast(true, format!("Create Database is not supported for {}.", cfg.kind.label()));
+                    }
+                } else {
+                    self.toast(true, "Connect to a server first.".into());
+                }
+            }
+            CommandAction::DatabaseSettings => {
+                if let Some(key) = self.current_key() {
+                    self.open_db_settings_modal(key);
+                } else {
+                    self.toast(true, "Select or connect to a database first.".into());
+                }
+            }
+            CommandAction::CreateTable => {
+                if let Some(key) = self.current_key()
+                    && let Some(cfg) = self.config(&key.conn_id).cloned()
+                {
+                    if cfg.kind.is_sql() {
+                        self.create_table_dlg =
+                            Some(crate::db_admin_dialog::CreateTableDialog::new(key, cfg.kind));
+                    } else {
+                        self.toast(true, "Use Create Collection for MongoDB.".into());
+                    }
+                } else {
+                    self.toast(true, "Select or connect to a database first.".into());
+                }
+            }
+            CommandAction::StorageBreakdown => {
+                if let Some(key) = self.current_key() {
+                    self.open_db_tools_modal(key, crate::db_admin_dialog::DbToolsTab::Storage);
+                } else {
+                    self.toast(true, "Select or connect to a database first.".into());
+                }
+            }
+            CommandAction::ActivityMonitor => {
+                if let Some(key) = self.current_key() {
+                    self.open_db_tools_modal(key, crate::db_admin_dialog::DbToolsTab::Activity);
+                } else {
+                    self.toast(true, "Select or connect to a database first.".into());
+                }
+            }
+            CommandAction::MaintenanceTools => {
+                if let Some(key) = self.current_key() {
+                    self.open_db_tools_modal(key, crate::db_admin_dialog::DbToolsTab::Maintenance);
+                } else {
+                    self.toast(true, "Select or connect to a database first.".into());
+                }
+            }
         }
     }
 
@@ -1824,6 +1882,38 @@ impl NightDbApp {
                 self.mongo_clipboard = Some(crate::MongoClipboard::Database { key });
                 self.toast(false, format!("Copied database '{db}' to clipboard"));
             }
+            SidebarAction::ExportDatabases(keys) => {
+                if let Some(first) = keys.first() {
+                    let conn_id = first.conn_id.clone();
+                    let conn_name = self
+                        .config(&conn_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| conn_id.clone());
+                    let databases: Vec<String> = keys
+                        .into_iter()
+                        .filter(|k| k.conn_id == conn_id && !k.database.is_empty())
+                        .map(|k| k.database)
+                        .collect();
+                    if !databases.is_empty() {
+                        self.db_export_dlg.open_for(conn_id, conn_name, databases);
+                    }
+                }
+            }
+            SidebarAction::ImportDatabases(key) => {
+                let conn_name = self
+                    .config(&key.conn_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| key.conn_id.clone());
+                self.db_import_dlg.open_server(key.conn_id, conn_name);
+            }
+            SidebarAction::ImportIntoDatabase(key) => {
+                let conn_name = self
+                    .config(&key.conn_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| key.conn_id.clone());
+                self.db_import_dlg
+                    .open_database(key.conn_id, conn_name, key.database);
+            }
             SidebarAction::CreateMongoDatabase(key) => {
                 self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
                     title: "Create MongoDB Database".into(),
@@ -1878,6 +1968,213 @@ impl NightDbApp {
             }
             SidebarAction::DropMongoDatabase(key) => {
                 self.confirm = Some(Confirm::DropMongoDatabase { key });
+            }
+            SidebarAction::CreateDatabase(key) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.create_db_dlg = Some(crate::db_admin_dialog::CreateDbDialog::new(
+                        key.conn_id,
+                        cfg.kind,
+                    ));
+                }
+            }
+            SidebarAction::DatabaseSettings(key) => {
+                self.open_db_settings_modal(key);
+            }
+            SidebarAction::RenameDatabase(key) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Rename Database \"{}\"", key.database),
+                        description: "Renames the database on the server.".into(),
+                        input_label: Some("New Name".into()),
+                        input_value: key.database.clone(),
+                        checkbox_label: None,
+                        checkbox_value: false,
+                        danger: false,
+                        submit_label: "Rename".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::RenameDatabase {
+                            key,
+                            kind: cfg.kind,
+                        },
+                    });
+                }
+            }
+            SidebarAction::DropDatabase(key) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let force_lbl = match cfg.kind {
+                        DbKind::Postgres => Some("Force disconnect active sessions (WITH FORCE)".into()),
+                        DbKind::Mssql => Some("Rollback active transactions immediately (SINGLE_USER)".into()),
+                        _ => None,
+                    };
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Drop Database \"{}\"", key.database),
+                        description: format!(
+                            "This will permanently delete database '{}' and all its tables/data.",
+                            key.database
+                        ),
+                        input_label: Some("Confirm DB Name".into()),
+                        input_value: String::new(),
+                        checkbox_label: force_lbl,
+                        checkbox_value: false,
+                        danger: true,
+                        submit_label: "Drop Database".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DropDatabase {
+                            key,
+                            kind: cfg.kind,
+                        },
+                    });
+                }
+            }
+            SidebarAction::OpenDbTools(key, tab) => {
+                self.open_db_tools_modal(key, tab);
+            }
+            SidebarAction::CreateTable(key) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.create_table_dlg =
+                        Some(crate::db_admin_dialog::CreateTableDialog::new(key, cfg.kind));
+                }
+            }
+            SidebarAction::RenameTable(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let obj = if table.is_view { "View" } else { "Table" };
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Rename {obj} \"{}\"", table.name),
+                        description: String::new(),
+                        input_label: Some("New Name".into()),
+                        input_value: table.name.clone(),
+                        checkbox_label: None,
+                        checkbox_value: false,
+                        danger: false,
+                        submit_label: "Rename".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::RenameTable {
+                            key,
+                            kind: cfg.kind,
+                            table,
+                        },
+                    });
+                }
+            }
+            SidebarAction::DuplicateTable(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Duplicate Table \"{}\"", table.name),
+                        description: "Creates a copy of this table in the same schema.".into(),
+                        input_label: Some("New Table Name".into()),
+                        input_value: format!("{}_copy", table.name),
+                        checkbox_label: Some("Copy existing rows (data)".into()),
+                        checkbox_value: true,
+                        danger: false,
+                        submit_label: "Duplicate".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DuplicateTable {
+                            key,
+                            kind: cfg.kind,
+                            table,
+                        },
+                    });
+                }
+            }
+            SidebarAction::TruncateTable(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Truncate Table \"{}\"", table.name),
+                        description: "Deletes ALL rows from this table. The table structure is kept.".into(),
+                        input_label: None,
+                        input_value: String::new(),
+                        checkbox_label: None,
+                        checkbox_value: false,
+                        danger: true,
+                        submit_label: "Truncate".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::TruncateTable {
+                            key,
+                            kind: cfg.kind,
+                            table,
+                        },
+                    });
+                }
+            }
+            SidebarAction::DropTable(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let obj = if table.is_view { "View" } else { "Table" };
+                    let cascade_lbl = if matches!(cfg.kind, DbKind::Postgres | DbKind::Mysql) {
+                        Some("CASCADE (drop dependent views/constraints)".into())
+                    } else {
+                        None
+                    };
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Drop {obj} \"{}\"", table.name),
+                        description: format!("Permanently deletes {obj} '{}' and all its data.", table.name),
+                        input_label: None,
+                        input_value: String::new(),
+                        checkbox_label: cascade_lbl,
+                        checkbox_value: false,
+                        danger: true,
+                        submit_label: format!("Drop {obj}"),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DropTable {
+                            key,
+                            kind: cfg.kind,
+                            table,
+                        },
+                    });
+                }
+            }
+            SidebarAction::DropRoutine(key, routine) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let cascade_lbl = if matches!(cfg.kind, DbKind::Postgres | DbKind::Mysql) {
+                        Some("CASCADE".into())
+                    } else {
+                        None
+                    };
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Drop \"{}\"", routine.name),
+                        description: format!("Permanently deletes '{}' from the database.", routine.name),
+                        input_label: None,
+                        input_value: String::new(),
+                        checkbox_label: cascade_lbl,
+                        checkbox_value: false,
+                        danger: true,
+                        submit_label: "Drop".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DropRoutine {
+                            key,
+                            kind: cfg.kind,
+                            routine,
+                        },
+                    });
+                }
+            }
+            SidebarAction::CreateIndex(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.create_index_dlg = Some(crate::db_admin_dialog::CreateIndexDialog::new(
+                        key, cfg.kind, &table,
+                    ));
+                }
+            }
+            SidebarAction::GenerateSampleData(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    self.sample_data_dlg = Some(crate::db_admin_dialog::SampleDataDialog {
+                        key,
+                        kind: cfg.kind,
+                        table,
+                        row_count: 10,
+                    });
+                }
+            }
+            SidebarAction::GenerateTableSql(key, table, tmpl) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let sql = match tmpl {
+                        sidebar::SqlTemplateKind::Select => {
+                            nightdb_core::db_admin::build_select_template(cfg.kind, &table)
+                        }
+                        sidebar::SqlTemplateKind::Insert => {
+                            nightdb_core::db_admin::build_insert_template(cfg.kind, &table)
+                        }
+                        sidebar::SqlTemplateKind::Update => {
+                            nightdb_core::db_admin::build_update_template(cfg.kind, &table)
+                        }
+                        sidebar::SqlTemplateKind::Delete => {
+                            nightdb_core::db_admin::build_delete_template(cfg.kind, &table)
+                        }
+                    };
+                    self.open_query(&key, Some(format!("{} SQL", table.name)), sql);
+                }
             }
             SidebarAction::PasteCollections(dst_key) => {
                 match self.mongo_clipboard.clone() {
@@ -2085,6 +2382,89 @@ impl NightDbApp {
                 self.settings.mongo_view_mode = mode.as_pref().to_string();
                 self.settings.mongo_page_size = ps;
                 self.settings.save();
+            }
+            TableAction::AddColumn => {
+                if let Some(t) = self.table_mut(master).map(|t| (t.target.key.clone(), t.target.kind, t.table.clone())) {
+                    self.add_column_dlg = Some(crate::db_admin_dialog::AddColumnDialog::new(
+                        t.0, t.1, t.2.schema, t.2.name,
+                    ));
+                }
+            }
+            TableAction::RenameColumn(old_col) => {
+                if let Some((key, kind, table)) = self
+                    .table_mut(master)
+                    .map(|t| (t.target.key.clone(), t.target.kind, t.table.clone()))
+                {
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Rename Column \"{old_col}\""),
+                        description: format!("Table: {}", table.display_name()),
+                        input_label: Some("New Column Name".into()),
+                        input_value: old_col.clone(),
+                        checkbox_label: None,
+                        checkbox_value: false,
+                        danger: false,
+                        submit_label: "Rename".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::RenameColumn {
+                            key,
+                            kind,
+                            schema: table.schema,
+                            table: table.name,
+                            old_col,
+                        },
+                    });
+                }
+            }
+            TableAction::DropColumn(col_name) => {
+                if let Some((key, kind, table)) = self
+                    .table_mut(master)
+                    .map(|t| (t.target.key.clone(), t.target.kind, t.table.clone()))
+                {
+                    let sql = nightdb_core::db_admin::build_drop_column_sql(
+                        kind,
+                        table.schema.as_deref(),
+                        &table.name,
+                        &col_name,
+                    );
+                    self.execute_admin_sql(
+                        key,
+                        sql,
+                        format!("Drop column {col_name}"),
+                        false,
+                        None,
+                        false,
+                    );
+                }
+            }
+            TableAction::CreateIndex => {
+                if let Some((key, kind, table)) = self
+                    .table_mut(master)
+                    .map(|t| (t.target.key.clone(), t.target.kind, t.table.clone()))
+                {
+                    self.create_index_dlg = Some(crate::db_admin_dialog::CreateIndexDialog::new(
+                        key, kind, &table,
+                    ));
+                }
+            }
+            TableAction::DropIndex(idx_name) => {
+                if let Some((key, kind, table)) = self
+                    .table_mut(master)
+                    .map(|t| (t.target.key.clone(), t.target.kind, t.table.clone()))
+                {
+                    let sql = nightdb_core::db_admin::build_drop_index_sql(
+                        kind,
+                        table.schema.as_deref(),
+                        &table.name,
+                        &idx_name,
+                    );
+                    self.execute_admin_sql(
+                        key,
+                        sql,
+                        format!("Drop index {idx_name}"),
+                        false,
+                        None,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -2581,6 +2961,24 @@ impl NightDbApp {
                 }
             }
         }
+        if let Some(crate::db_dump_dialog::DbExportAction::StartExport {
+            conn_id,
+            databases,
+            options,
+            destination,
+        }) = crate::db_dump_dialog::show_export(ctx, &mut self.db_export_dlg)
+        {
+            self.start_mysql_export(conn_id, databases, options, destination);
+        }
+        if let Some(crate::db_dump_dialog::DbImportAction::StartImport {
+            conn_id,
+            source_path,
+            target_database,
+        }) = crate::db_dump_dialog::show_import(ctx, &mut self.db_import_dlg)
+        {
+            self.start_mysql_import(conn_id, source_path, target_database);
+        }
+        crate::db_dump_dialog::show_progress(ctx, &self.db_dump_progress);
         if let Some(action) = crate::mongo_copy_dialog::show(ctx, &mut self.mongo_copy_dlg) {
             match action {
                 crate::mongo_copy_dialog::MongoCopyAction::Execute(dlg) => {
@@ -2611,6 +3009,40 @@ impl NightDbApp {
                 }
             }
         }
+        if let Some(dialog) = &mut self.password_prompt
+            && let Some(confirmed) = dialogs::password_prompt_dialog(ctx, dialog)
+        {
+            let dialog = self.password_prompt.take().unwrap();
+            if confirmed {
+                if dialog.need_db_password {
+                    self.runtime_passwords
+                        .insert(dialog.key.conn_id.clone(), dialog.db_password.clone());
+                }
+                if dialog.need_ssh_password {
+                    self.runtime_ssh_passwords
+                        .insert(dialog.key.conn_id.clone(), dialog.ssh_password.clone());
+                }
+                if dialog.save_password {
+                    if let Some(c) = self
+                        .connections
+                        .iter_mut()
+                        .find(|c| c.id == dialog.key.conn_id)
+                    {
+                        if dialog.need_db_password {
+                            c.password = dialog.db_password;
+                            c.prompt_password = false;
+                        }
+                        if dialog.need_ssh_password {
+                            c.ssh.password = dialog.ssh_password;
+                        }
+                    }
+                    self.save_connections();
+                }
+                self.connect(dialog.key);
+            } else {
+                self.pending_opens.retain(|(k, _)| k != &dialog.key);
+            }
+        }
         if let Some(dialog) = &mut self.mongo_prompt
             && let Some(confirmed) = dialogs::mongo_prompt_dialog(ctx, dialog)
         {
@@ -2638,6 +3070,7 @@ impl NightDbApp {
                 }
             }
         }
+        self.render_db_admin_modals(ctx);
         if let Some(dialog) = &mut self.group_dialog
             && let Some(confirmed) = dialogs::group_dialog(ctx, dialog)
         {
@@ -3405,6 +3838,326 @@ fn replace_statement_at_cursor(
             sql.push('\n');
         }
         sql.push_str(replacement);
+    }
+}
+
+impl NightDbApp {
+    fn open_db_settings_modal(&mut self, key: SessionKey) {
+        let Some(cfg) = self.config(&key.conn_id).cloned() else {
+            return;
+        };
+        let (tables, views, routines) = self
+            .sessions
+            .get(&key)
+            .map(|s| {
+                let t = s.schema.tables.iter().filter(|t| !t.is_view).count();
+                let v = s.schema.tables.iter().filter(|t| t.is_view).count();
+                let r = s.schema.routines.len();
+                (t, v, r)
+            })
+            .unwrap_or((0, 0, 0));
+        self.db_settings_dlg = Some(crate::db_admin_dialog::DbSettingsDialog::new(
+            key.clone(),
+            cfg.kind,
+            tables,
+            views,
+            routines,
+        ));
+        self.load_db_settings(key, cfg.kind);
+    }
+
+    fn open_db_tools_modal(&mut self, key: SessionKey, tab: crate::db_admin_dialog::DbToolsTab) {
+        let Some(cfg) = self.config(&key.conn_id).cloned() else {
+            return;
+        };
+        let tables = self
+            .sessions
+            .get(&key)
+            .map(|s| s.schema.tables.clone())
+            .or_else(|| self.catalog.schemas.get(&key).map(|s| s.tables.clone()))
+            .unwrap_or_default();
+        self.db_tools_dlg = Some(crate::db_admin_dialog::DbToolsDialog::new(
+            key.clone(),
+            cfg.kind,
+            tab,
+            tables,
+        ));
+        match tab {
+            crate::db_admin_dialog::DbToolsTab::Storage => self.load_db_storage(key, cfg.kind),
+            crate::db_admin_dialog::DbToolsTab::Activity => self.load_db_activity(key, cfg.kind),
+            crate::db_admin_dialog::DbToolsTab::Maintenance => {}
+        }
+    }
+
+    fn render_db_admin_modals(&mut self, ctx: &egui::Context) {
+        if let Some(dlg) = &mut self.create_db_dlg
+            && let Some(confirmed) = crate::db_admin_dialog::show_create_db_dialog(ctx, dlg)
+        {
+            let dlg = self.create_db_dlg.take().unwrap();
+            if confirmed {
+                match nightdb_core::db_admin::build_create_database_sql(dlg.kind, &dlg.spec()) {
+                    Ok(sql) => {
+                        let key = SessionKey {
+                            conn_id: dlg.conn_id,
+                            database: String::new(),
+                        };
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Create database {}", dlg.name.trim()),
+                            true,
+                            None,
+                            true,
+                        );
+                    }
+                    Err(e) => self.toast(true, e),
+                }
+            }
+        }
+
+        let db_settings_ro = self
+            .db_settings_dlg
+            .as_ref()
+            .is_some_and(|d| self.config(&d.key.conn_id).is_some_and(|c| c.read_only));
+        if let Some(dlg) = &mut self.db_settings_dlg {
+            if let Some(act) = crate::db_admin_dialog::show_db_settings_dialog(ctx, dlg, db_settings_ro) {
+                match act {
+                    crate::db_admin_dialog::DbSettingsAction::Close => {
+                        self.db_settings_dlg = None;
+                    }
+                    crate::db_admin_dialog::DbSettingsAction::Refresh => {
+                        let key = dlg.key.clone();
+                        let kind = dlg.kind;
+                        dlg.loading = true;
+                        dlg.error = None;
+                        self.load_db_settings(key, kind);
+                    }
+                    crate::db_admin_dialog::DbSettingsAction::Apply(stmts) => {
+                        let key = dlg.key.clone();
+                        let kind = dlg.kind;
+                        self.apply_db_settings(key, kind, stmts);
+                    }
+                }
+            }
+        }
+
+        if let Some(dlg) = &mut self.sql_prompt_dlg
+            && let Some(res) = crate::db_admin_dialog::show_sql_prompt_dialog(ctx, dlg)
+        {
+            let dlg = self.sql_prompt_dlg.take().unwrap();
+            if let Ok(stmts) = res {
+                let sql = stmts.join("\n");
+                match dlg.target {
+                    crate::db_admin_dialog::SqlPromptTarget::RenameDatabase { key, .. } => {
+                        let old_db = key.database.clone();
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Rename database {old_db}"),
+                            true,
+                            Some(old_db),
+                            true,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::DropDatabase { key, .. } => {
+                        let db = key.database.clone();
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Drop database {db}"),
+                            true,
+                            Some(db),
+                            true,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::RenameTable { key, table, .. } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Rename {}", table.name),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::DuplicateTable { key, table, .. } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Duplicate {}", table.name),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::TruncateTable { key, table, .. } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Truncate {}", table.name),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::DropTable { key, table, .. } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Drop {}", table.name),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::DropRoutine { key, routine, .. } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Drop {}", routine.name),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                    crate::db_admin_dialog::SqlPromptTarget::RenameColumn {
+                        key, old_col, ..
+                    } => {
+                        self.execute_admin_sql(
+                            key,
+                            sql,
+                            format!("Rename column {old_col}"),
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(dlg) = &mut self.create_table_dlg
+            && let Some(res) = crate::db_admin_dialog::show_create_table_dialog(ctx, dlg)
+        {
+            let dlg = self.create_table_dlg.take().unwrap();
+            if let Ok(sql) = res {
+                self.execute_admin_sql(
+                    dlg.key,
+                    sql,
+                    format!("Create table {}", dlg.name.trim()),
+                    false,
+                    None,
+                    false,
+                );
+            }
+        }
+
+        if let Some(dlg) = &mut self.add_column_dlg
+            && let Some(res) = crate::db_admin_dialog::show_add_column_dialog(ctx, dlg)
+        {
+            let dlg = self.add_column_dlg.take().unwrap();
+            if let Ok(sql) = res {
+                self.execute_admin_sql(
+                    dlg.key,
+                    sql,
+                    format!("Add column {}", dlg.col.name.trim()),
+                    false,
+                    None,
+                    false,
+                );
+            }
+        }
+
+        if let Some(dlg) = &mut self.create_index_dlg
+            && let Some(res) = crate::db_admin_dialog::show_create_index_dialog(ctx, dlg)
+        {
+            let dlg = self.create_index_dlg.take().unwrap();
+            if let Ok(sql) = res {
+                self.execute_admin_sql(
+                    dlg.key,
+                    sql,
+                    format!("Create index {}", dlg.idx_name.trim()),
+                    false,
+                    None,
+                    false,
+                );
+            }
+        }
+
+        if let Some(dlg) = &mut self.sample_data_dlg
+            && let Some(act) = crate::db_admin_dialog::show_sample_data_dialog(ctx, dlg)
+        {
+            let dlg = self.sample_data_dlg.take().unwrap();
+            match act {
+                crate::db_admin_dialog::SampleDataAction::Cancel => {}
+                crate::db_admin_dialog::SampleDataAction::Execute(sql) => {
+                    self.execute_admin_sql(
+                        dlg.key,
+                        sql,
+                        format!("Insert {} sample rows into {}", dlg.row_count, dlg.table.name),
+                        false,
+                        None,
+                        false,
+                    );
+                }
+                crate::db_admin_dialog::SampleDataAction::OpenInQuery(sql) => {
+                    self.open_query(
+                        &dlg.key,
+                        Some(format!("Sample {}", dlg.table.name)),
+                        sql,
+                    );
+                }
+            }
+        }
+
+        let db_tools_ro = self
+            .db_tools_dlg
+            .as_ref()
+            .is_some_and(|d| self.config(&d.key.conn_id).is_some_and(|c| c.read_only));
+        if let Some(dlg) = &mut self.db_tools_dlg {
+            if let Some(act) = crate::db_admin_dialog::show_db_tools_dialog(ctx, dlg, db_tools_ro) {
+                match act {
+                    crate::db_admin_dialog::DbToolsAction::Close => {
+                        self.db_tools_dlg = None;
+                    }
+                    crate::db_admin_dialog::DbToolsAction::RefreshStorage => {
+                        let key = dlg.key.clone();
+                        let kind = dlg.kind;
+                        dlg.storage_loading = true;
+                        dlg.storage_error = None;
+                        self.load_db_storage(key, kind);
+                    }
+                    crate::db_admin_dialog::DbToolsAction::RefreshActivity => {
+                        let key = dlg.key.clone();
+                        let kind = dlg.kind;
+                        dlg.activity_loading = true;
+                        dlg.activity_error = None;
+                        self.load_db_activity(key, kind);
+                    }
+                    crate::db_admin_dialog::DbToolsAction::KillProcess(pid) => {
+                        let key = dlg.key.clone();
+                        let kind = dlg.kind;
+                        self.kill_db_process(key, kind, pid);
+                    }
+                    crate::db_admin_dialog::DbToolsAction::RunMaintenance { action_id, sql } => {
+                        let key = dlg.key.clone();
+                        self.run_db_maintenance(key, action_id, sql);
+                    }
+                    crate::db_admin_dialog::DbToolsAction::OpenTable(schema, table) => {
+                        let key = dlg.key.clone();
+                        let found = dlg
+                            .available_tables
+                            .iter()
+                            .find(|t| t.name == table && (schema.is_empty() || t.schema.as_deref() == Some(&schema)))
+                            .cloned();
+                        self.db_tools_dlg = None;
+                        if let Some(tbl) = found {
+                            self.open_table(&key, tbl);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

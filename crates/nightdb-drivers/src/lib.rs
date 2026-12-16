@@ -1,6 +1,7 @@
 pub mod mongo;
 pub mod mssql;
 pub mod mysql;
+pub mod mysql_dump;
 pub mod postgres;
 pub mod sample;
 pub mod sqlite;

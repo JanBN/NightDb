@@ -318,16 +318,31 @@ fn flatten_docs_to_table(docs: &[MongoValue]) -> (Vec<ColumnInfo>, Vec<Vec<CellV
     }
     ordered.extend(col_names);
 
-    let columns: Vec<ColumnInfo> = ordered
-        .iter()
-        .map(|name| ColumnInfo {
-            name: name.clone(),
-            data_type: (*type_hints.get(name).unwrap_or(&"Mixed")).to_string(),
-            nullable: name != "_id",
-            is_primary_key: name == "_id",
+    let columns: Vec<ColumnInfo> = if ordered.is_empty() && !docs.is_empty() {
+        let data_type = docs
+            .iter()
+            .find(|d| !matches!(d, MongoValue::Null | MongoValue::Undefined))
+            .map(|d| d.type_name())
+            .unwrap_or("Mixed");
+        vec![ColumnInfo {
+            name: "value".to_string(),
+            data_type: data_type.to_string(),
+            nullable: true,
+            is_primary_key: false,
             default_value: None,
-        })
-        .collect();
+        }]
+    } else {
+        ordered
+            .iter()
+            .map(|name| ColumnInfo {
+                name: name.clone(),
+                data_type: (*type_hints.get(name).unwrap_or(&"Mixed")).to_string(),
+                nullable: name != "_id",
+                is_primary_key: name == "_id",
+                default_value: None,
+            })
+            .collect()
+    };
 
     let rows = docs
         .iter()
@@ -1443,9 +1458,26 @@ fn run_boa_mongo_script(
     register_mongo_globals(&mut ctx, &bridge)
         .map_err(|e| DbError::Query(format!("Failed to initialize JS runtime: {e}")))?;
 
-    let val = ctx
+    let mut val = ctx
         .eval(Source::from_bytes(script.as_bytes()))
         .map_err(|e| DbError::Query(format!("JS execution error: {e}")))?;
+
+    // Auto-materialize unconsumed Mongo cursors (e.g. `db.coll.find(...).limit(20)` without `.toArray()`).
+    if let Some(obj) = val.as_object() {
+        let is_cursor = obj
+            .get(js_string!("__nightdb_cursor"), &mut ctx)
+            .map(|v| v.to_boolean())
+            .unwrap_or(false);
+        if is_cursor {
+            if let Ok(to_array) = obj.get(js_string!("toArray"), &mut ctx) {
+                if let Some(callable) = to_array.as_callable() {
+                    val = callable
+                        .call(&val, &[], &mut ctx)
+                        .map_err(|e| DbError::Query(format!("Cursor evaluation error: {e}")))?;
+                }
+            }
+        }
+    }
 
     let mut out_docs = Vec::new();
     if !val.is_undefined() && !val.is_null() {
@@ -1620,8 +1652,15 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
                     },
                     count() {
                         return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([state.filter]));
+                    },
+                    pretty() {
+                        return cursor;
+                    },
+                    toJSON() {
+                        return cursor.toArray();
                     }
                 };
+                Object.defineProperty(cursor, "__nightdb_cursor", { value: true, enumerable: false });
                 return cursor;
             }
 
@@ -2608,5 +2647,20 @@ mod tests {
         .unwrap();
         assert!(docs.is_empty());
         assert_eq!(logs, vec!["a", "b", "c", "d 42"]);
+    }
+
+    #[test]
+    fn flatten_docs_to_table_adds_value_column_for_scalar_results() {
+        let docs = vec![
+            MongoValue::String("coll_a".into()),
+            MongoValue::String("coll_b".into()),
+        ];
+        let (cols, rows) = flatten_docs_to_table(&docs);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].name, "value");
+        assert_eq!(cols[0].data_type, "String");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], vec![CellValue::Text("coll_a".into())]);
+        assert_eq!(rows[1], vec![CellValue::Text("coll_b".into())]);
     }
 }

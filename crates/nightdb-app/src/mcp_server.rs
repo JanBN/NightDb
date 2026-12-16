@@ -83,6 +83,7 @@ pub struct McpServerRuntime {
     pub port: u16,
     policy: RwLock<McpApprovalPolicy>,
     connections: RwLock<Vec<ConnectionConfig>>,
+    known_databases: RwLock<HashMap<String, Vec<String>>>,
     total_requests: AtomicU64,
     next_id: AtomicU64,
     clients: Mutex<HashMap<String, McpClientRecord>>,
@@ -98,6 +99,7 @@ impl McpServerRuntime {
         port: u16,
         policy: McpApprovalPolicy,
         connections: Vec<ConnectionConfig>,
+        known_databases: HashMap<String, Vec<String>>,
         ui_tx: std::sync::mpsc::Sender<AppEvent>,
         ctx: egui::Context,
     ) -> Arc<Self> {
@@ -106,6 +108,7 @@ impl McpServerRuntime {
             port,
             policy: RwLock::new(policy),
             connections: RwLock::new(connections),
+            known_databases: RwLock::new(known_databases),
             total_requests: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             clients: Mutex::new(HashMap::new()),
@@ -139,6 +142,12 @@ impl McpServerRuntime {
     pub fn set_connections(&self, connections: Vec<ConnectionConfig>) {
         if let Ok(mut c) = self.connections.write() {
             *c = connections;
+        }
+    }
+
+    pub fn set_databases(&self, databases: HashMap<String, Vec<String>>) {
+        if let Ok(mut d) = self.known_databases.write() {
+            *d = databases;
         }
     }
 
@@ -597,9 +606,18 @@ impl McpServerRuntime {
     }
 
     fn all_public_servers(&self) -> Vec<McpServerInfo> {
+        let dbs_guard = self.known_databases.read();
+        let dbs_map = dbs_guard.as_ref().ok();
         self.connections
             .read()
-            .map(|list| list.iter().map(McpServerInfo::from_config).collect())
+            .map(|list| {
+                list.iter()
+                    .map(|c| {
+                        let dbs = dbs_map.and_then(|m| m.get(&c.id)).map(Vec::as_slice);
+                        McpServerInfo::from_config(c, dbs)
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -816,6 +834,13 @@ impl McpServerRuntime {
         };
         match tokio::time::timeout(Duration::from_secs(EXECUTION_TIMEOUT_SECS), driver.list_databases()).await {
             Ok(Ok(dbs)) => {
+                if let Ok(mut known) = self.known_databases.write() {
+                    known.insert(conn.id.clone(), dbs.clone());
+                }
+                self.emit(AppEvent::CatalogDatabasesIndexed {
+                    conn_id: conn.id.clone(),
+                    databases: dbs.clone(),
+                });
                 let json_text = serde_json::to_string_pretty(&dbs).unwrap_or_else(|_| "[]".into());
                 self.log_entry(
                     caller,

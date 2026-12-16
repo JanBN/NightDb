@@ -135,7 +135,9 @@ fn window_walkthrough() {
 
     app(&mut h).show_table_panel = false;
 
-    // Explorer search: columns are found, Enter opens the table at the match.
+    // Explorer search: enable Columns scope, find column, Enter opens the table at the match.
+    h.get_by_label("Columns").click();
+    h.step();
     app(&mut h).sidebar.focus_search = true;
     h.step();
     h.step();

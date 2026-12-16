@@ -5,6 +5,8 @@ mod catalog;
 mod command_palette;
 mod config;
 mod conn_transfer_dialog;
+mod db_admin_dialog;
+mod db_dump_dialog;
 mod dialogs;
 mod editor;
 mod er_diagram_view;
@@ -138,9 +140,23 @@ pub struct NightDbApp {
     pub brand_icon: Option<egui::TextureHandle>,
     pub mongo_vqb: mongo_query_builder::MongoQueryBuilderDialog,
     pub mongo_copy_dlg: mongo_copy_dialog::MongoCopyDialog,
+    pub db_export_dlg: db_dump_dialog::DbExportDialog,
+    pub db_import_dlg: db_dump_dialog::DbImportDialog,
+    pub db_dump_progress: db_dump_dialog::DbDumpProgressState,
     pub mongo_doc_dlg: mongo_doc_dialog::MongoDocDialog,
     pub mongo_clipboard: Option<MongoClipboard>,
     pub mongo_prompt: Option<dialogs::MongoPromptDialog>,
+    pub create_db_dlg: Option<db_admin_dialog::CreateDbDialog>,
+    pub db_settings_dlg: Option<db_admin_dialog::DbSettingsDialog>,
+    pub sql_prompt_dlg: Option<db_admin_dialog::SqlPromptDialog>,
+    pub create_table_dlg: Option<db_admin_dialog::CreateTableDialog>,
+    pub add_column_dlg: Option<db_admin_dialog::AddColumnDialog>,
+    pub create_index_dlg: Option<db_admin_dialog::CreateIndexDialog>,
+    pub sample_data_dlg: Option<db_admin_dialog::SampleDataDialog>,
+    pub db_tools_dlg: Option<db_admin_dialog::DbToolsDialog>,
+    pub password_prompt: Option<dialogs::PasswordPromptDialog>,
+    pub runtime_passwords: HashMap<String, String>,
+    pub runtime_ssh_passwords: HashMap<String, String>,
     pub export_modal: conn_transfer_dialog::ExportConnectionsModal,
     pub import_modal: conn_transfer_dialog::ImportConnectionsModal,
     pub last_workspace_save: Instant,
@@ -227,9 +243,23 @@ impl NightDbApp {
             brand_icon: load_brand_texture(ctx),
             mongo_vqb: Default::default(),
             mongo_copy_dlg: Default::default(),
+            db_export_dlg: Default::default(),
+            db_import_dlg: Default::default(),
+            db_dump_progress: Default::default(),
             mongo_doc_dlg: Default::default(),
             mongo_clipboard: None,
             mongo_prompt: None,
+            create_db_dlg: None,
+            db_settings_dlg: None,
+            sql_prompt_dlg: None,
+            create_table_dlg: None,
+            add_column_dlg: None,
+            create_index_dlg: None,
+            sample_data_dlg: None,
+            db_tools_dlg: None,
+            password_prompt: None,
+            runtime_passwords: HashMap::new(),
+            runtime_ssh_passwords: HashMap::new(),
             export_modal: Default::default(),
             import_modal: Default::default(),
             last_workspace_save: Instant::now(),
@@ -283,6 +313,17 @@ impl NightDbApp {
             || self.mongo_vqb.open
             || self.mongo_copy_dlg.open
             || self.mongo_doc_dlg.open
+            || self.db_export_dlg.open
+            || self.db_import_dlg.open
+            || self.db_dump_progress.active
+            || self.create_db_dlg.is_some()
+            || self.db_settings_dlg.is_some()
+            || self.sql_prompt_dlg.is_some()
+            || self.create_table_dlg.is_some()
+            || self.add_column_dlg.is_some()
+            || self.create_index_dlg.is_some()
+            || self.sample_data_dlg.is_some()
+            || self.db_tools_dlg.is_some()
     }
 }
 

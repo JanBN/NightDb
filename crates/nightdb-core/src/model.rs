@@ -60,6 +60,8 @@ pub struct ConnectionConfig {
     pub database: String,
     pub username: String,
     pub password: String,
+    /// Ask for the password when connecting instead of saving it.
+    pub prompt_password: bool,
     pub file_path: String,
     /// Require TLS for server connections.
     pub ssl: bool,
@@ -142,7 +144,20 @@ impl ConnectionConfig {
             haystack.push_str(&self.host.to_ascii_lowercase());
         }
         // Check explicit environment tokens in priority order.
-        if contains_any(&haystack, &["prod", "ostra", "ostrá", "production", "live"]) {
+        if contains_any(
+            &haystack,
+            &[
+                "prod",
+                "produkce",
+                "produkcia",
+                "produkční",
+                "produkčná",
+                "ostra",
+                "ostrá",
+                "production",
+                "live",
+            ],
+        ) {
             "Prod"
         } else if contains_any(&haystack, &["staging", "stage", "stg", "uat", "preprod"]) {
             "Staging"

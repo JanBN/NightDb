@@ -38,6 +38,11 @@ pub enum TableAction {
         mode: crate::mongo_doc_dialog::MongoDocViewMode,
     },
     MongoViewPrefsChanged(crate::mongo_view::MongoViewMode, usize),
+    AddColumn,
+    RenameColumn(String),
+    DropColumn(String),
+    CreateIndex,
+    DropIndex(String),
 }
 
 /// Tables that reference `table` or are referenced by it.
@@ -310,7 +315,7 @@ fn pane(
             TableView::Data => data(ui, tab, actions),
             TableView::Form => form(ui, tab, actions),
             TableView::Json => json_view(ui, tab),
-            TableView::Structure => structure(ui, tab),
+            TableView::Structure => structure(ui, tab, actions),
             TableView::Ddl => ddl(ui, tab, actions),
         });
     let _ = tab_id;
@@ -1101,8 +1106,50 @@ fn sheet(columns: &[&str], rows: Vec<Vec<String>>) -> Sheet {
     }
 }
 
-fn structure(ui: &mut Ui, tab: &mut TableTab) {
+fn structure(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let p = Palette::of(ui);
+    if !tab.target.read_only && tab.target.kind != DbKind::Mongo && !tab.table.is_view {
+        let sel_col = tab
+            .structure_grids[0]
+            .cursor_row()
+            .and_then(|r| tab.table.columns.get(r))
+            .map(|c| c.name.clone());
+        let sel_idx = tab
+            .structure_grids[1]
+            .cursor_row()
+            .and_then(|r| tab.table.indexes.get(r))
+            .filter(|i| !i.primary)
+            .map(|i| i.name.clone());
+        Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(Margin::symmetric(12, 6))
+            .stroke(Stroke::new(1.0, p.border))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::icon_text_button(ui, Icon::Plus, "Add Column", false, None).clicked() {
+                        actions.push(TableAction::AddColumn);
+                    }
+                    if widgets::icon_text_button(ui, Icon::Plus, "Create Index", false, None).clicked() {
+                        actions.push(TableAction::CreateIndex);
+                    }
+                    if let Some(col_name) = sel_col {
+                        ui.separator();
+                        if ui.button(format!("Rename `{col_name}`…")).clicked() {
+                            actions.push(TableAction::RenameColumn(col_name.clone()));
+                        }
+                        if ui.button(format!("Drop `{col_name}`")).clicked() {
+                            actions.push(TableAction::DropColumn(col_name));
+                        }
+                    }
+                    if let Some(idx_name) = sel_idx {
+                        ui.separator();
+                        if ui.button(format!("Drop Index `{idx_name}`")).clicked() {
+                            actions.push(TableAction::DropIndex(idx_name));
+                        }
+                    }
+                });
+            });
+    }
     let table = &tab.table;
     let yes = |b: bool| if b { "yes" } else { "" }.to_string();
     let columns = sheet(

@@ -123,6 +123,9 @@ impl ConnectionForm {
                 }
             }
         }
+        if c.prompt_password && c.kind != DbKind::Sqlite {
+            c.password.clear();
+        }
         if c.name.trim().is_empty() {
             c.name = if c.kind == DbKind::Sqlite {
                 std::path::Path::new(&c.file_path)
@@ -159,22 +162,35 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: boo
 }
 
 fn password_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, show: &mut bool) {
+    password_field_enabled(ui, label, value, hint, show, true);
+}
+
+fn password_field_enabled(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    show: &mut bool,
+    enabled: bool,
+) {
     let p = Palette::of(ui);
     ui.label(RichText::new(label).color(p.text_dim));
-    ui.horizontal(|ui| {
-        let btn_w = 24.0;
-        let gap = ui.spacing().item_spacing.x;
-        widgets::clearable_text_edit(ui, value, Some(300.0 - btn_w - gap), |te| {
-            te.hint_text(hint).password(!*show)
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            let btn_w = 24.0;
+            let gap = ui.spacing().item_spacing.x;
+            widgets::clearable_text_edit(ui, value, Some(300.0 - btn_w - gap), |te| {
+                te.hint_text(hint).password(!*show)
+            });
+            let (icon, tip) = if *show {
+                (Icon::ViewOff, "Hide password")
+            } else {
+                (Icon::View, "Show password")
+            };
+            if widgets::icon_button(ui, icon, tip).clicked() {
+                *show = !*show;
+            }
         });
-        let (icon, tip) = if *show {
-            (Icon::ViewOff, "Hide password")
-        } else {
-            (Icon::View, "Show password")
-        };
-        if widgets::icon_button(ui, icon, tip).clicked() {
-            *show = !*show;
-        }
     });
     ui.end_row();
 }
@@ -378,7 +394,25 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
                         ""
                     };
                     field(ui, "User", &mut c.username, user_hint, false);
-                    password_field(ui, "Password", &mut c.password, "", &mut form.show_password);
+                    let pw_hint = if c.prompt_password {
+                        "Will be asked on connect"
+                    } else {
+                        ""
+                    };
+                    password_field_enabled(
+                        ui,
+                        "Password",
+                        &mut c.password,
+                        pw_hint,
+                        &mut form.show_password,
+                        !c.prompt_password,
+                    );
+                    ui.label("");
+                    ui.checkbox(
+                        &mut c.prompt_password,
+                        "Ask for password when connecting (do not save)",
+                    );
+                    ui.end_row();
                     let db_hint = if c.kind == DbKind::Mongo {
                         "Default (e.g. admin)"
                     } else {
@@ -829,6 +863,153 @@ pub fn mongo_prompt_dialog(ctx: &egui::Context, dialog: &mut MongoPromptDialog) 
             if ui
                 .add_enabled_ui(can_submit, |ui| {
                     widgets::primary_button(ui, Some(Icon::Check), &dialog.submit_label)
+                })
+                .inner
+                .clicked()
+                || (enter && can_submit)
+            {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
+
+#[derive(Debug, Clone)]
+pub struct PasswordPromptDialog {
+    pub key: crate::state::SessionKey,
+    pub conn_name: String,
+    pub kind: DbKind,
+    pub host: String,
+    pub username: String,
+    pub need_db_password: bool,
+    pub need_ssh_password: bool,
+    pub db_password: String,
+    pub ssh_password: String,
+    pub show_db_password: bool,
+    pub show_ssh_password: bool,
+    pub save_password: bool,
+    pub error_message: Option<String>,
+    pub ssh_host: String,
+    pub ssh_username: String,
+}
+
+/// Modal prompt asking for database and/or SSH password when not saved or when authentication fails.
+pub fn password_prompt_dialog(
+    ctx: &egui::Context,
+    dialog: &mut PasswordPromptDialog,
+) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique("password-prompt-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(420.0);
+        ui.label(RichText::new("Authentication Required").font(semibold(TextSize::LG)));
+        ui.add_space(Space::XS);
+
+        let target_desc = if dialog.username.trim().is_empty() {
+            format!("{} ({} @ {})", dialog.conn_name, dialog.kind.short_label(), dialog.host)
+        } else {
+            format!(
+                "{} ({}: {}@{})",
+                dialog.conn_name,
+                dialog.kind.short_label(),
+                dialog.username,
+                dialog.host
+            )
+        };
+        ui.label(RichText::new(target_desc).size(TextSize::SM).color(p.text_dim));
+
+        if let Some(err) = &dialog.error_message {
+            ui.add_space(Space::SM);
+            egui::Frame::new()
+                .fill(p.deleted.gamma_multiply(0.1))
+                .stroke(egui::Stroke::new(1.0, p.deleted.gamma_multiply(0.35)))
+                .corner_radius(crate::theme::Radius::MD)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(err).size(TextSize::SM).color(p.deleted));
+                });
+        }
+
+        ui.add_space(Space::MD);
+        egui::Grid::new("password-prompt-fields")
+            .num_columns(2)
+            .spacing([Space::MD, Space::SM])
+            .show(ui, |ui| {
+                if dialog.need_db_password {
+                    ui.label(RichText::new("Password").color(p.text_dim));
+                    ui.horizontal(|ui| {
+                        let btn_w = 24.0;
+                        let gap = ui.spacing().item_spacing.x;
+                        let resp = widgets::clearable_text_edit(
+                            ui,
+                            &mut dialog.db_password,
+                            Some(280.0 - btn_w - gap),
+                            |te| te.hint_text("Database password").password(!dialog.show_db_password),
+                        );
+                        if dialog.db_password.is_empty() {
+                            resp.request_focus();
+                        }
+                        let (icon, tip) = if dialog.show_db_password {
+                            (Icon::ViewOff, "Hide password")
+                        } else {
+                            (Icon::View, "Show password")
+                        };
+                        if widgets::icon_button(ui, icon, tip).clicked() {
+                            dialog.show_db_password = !dialog.show_db_password;
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                if dialog.need_ssh_password {
+                    ui.label(RichText::new("SSH Password").color(p.text_dim));
+                    ui.horizontal(|ui| {
+                        let btn_w = 24.0;
+                        let gap = ui.spacing().item_spacing.x;
+                        let hint = format!("{}@{}", dialog.ssh_username, dialog.ssh_host);
+                        let resp = widgets::clearable_text_edit(
+                            ui,
+                            &mut dialog.ssh_password,
+                            Some(280.0 - btn_w - gap),
+                            |te| te.hint_text(hint).password(!dialog.show_ssh_password),
+                        );
+                        if !dialog.need_db_password && dialog.ssh_password.is_empty() {
+                            resp.request_focus();
+                        }
+                        let (icon, tip) = if dialog.show_ssh_password {
+                            (Icon::ViewOff, "Hide password")
+                        } else {
+                            (Icon::View, "Show password")
+                        };
+                        if widgets::icon_button(ui, icon, tip).clicked() {
+                            dialog.show_ssh_password = !dialog.show_ssh_password;
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                ui.label("");
+                ui.checkbox(&mut dialog.save_password, "Save password");
+                ui.end_row();
+            });
+
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(Space::MD);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_submit = (!dialog.need_db_password || !dialog.db_password.is_empty())
+                && (!dialog.need_ssh_password || !dialog.ssh_password.is_empty());
+            if ui
+                .add_enabled_ui(can_submit, |ui| {
+                    widgets::primary_button(ui, Some(Icon::Check), "Connect")
                 })
                 .inner
                 .clicked()
