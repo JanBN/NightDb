@@ -1819,6 +1819,7 @@ fn render_leaf_filter(
                 .max_rect(inner)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
                 ui.add(
                     egui::TextEdit::singleline(text)
                         .id(edit_id)
