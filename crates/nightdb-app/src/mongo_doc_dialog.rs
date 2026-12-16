@@ -247,103 +247,16 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoDocDialog) -> Option<MongoDocAct
                             ui.separator();
 
                             // Search controls (right-to-left order: Clear, Next, Prev, Counter, Input)
-                            if !dlg.search.is_empty() {
-                                if widgets::icon_button(ui, widgets::Icon::Close, "Clear search (Esc)")
-                                    .clicked()
-                                {
-                                    dlg.search.clear();
-                                    dlg.search_match_idx = 0;
-                                }
-                                if ui
-                                    .add_enabled_ui(match_count > 0, |ui| {
-                                        widgets::icon_button_bordered(
-                                            ui,
-                                            widgets::Icon::ChevronDown,
-                                            "Next match (Enter)",
-                                            20.0,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    dlg.search_match_idx = (dlg.search_match_idx + 1) % match_count;
-                                    dlg.scroll_to_match = true;
-                                }
-                                if ui
-                                    .add_enabled_ui(match_count > 0, |ui| {
-                                        widgets::icon_button_bordered(
-                                            ui,
-                                            widgets::Icon::ChevronUp,
-                                            "Previous match (Shift+Enter)",
-                                            20.0,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    dlg.search_match_idx = if dlg.search_match_idx == 0 {
-                                        match_count - 1
-                                    } else {
-                                        dlg.search_match_idx - 1
-                                    };
-                                    dlg.scroll_to_match = true;
-                                }
-                                let count_text = if match_count == 0 {
-                                    "0/0".to_string()
-                                } else {
-                                    format!("{}/{}", dlg.search_match_idx + 1, match_count)
-                                };
-                                let count_color = if match_count == 0 {
-                                    p.conflict
-                                } else {
-                                    p.text_dim
-                                };
-                                ui.label(
-                                    RichText::new(count_text)
-                                        .monospace()
-                                        .size(TextSize::XS)
-                                        .color(count_color),
-                                );
-                            }
-
-                            let search_id = egui::Id::unique("mongo_doc_search_input");
-                            let search_resp = widgets::clearable_text_edit(
+                            show_search_controls(
                                 ui,
+                                &p,
+                                egui::Id::unique("mongo_doc_search_input"),
                                 &mut dlg.search,
-                                Some(140.0),
-                                |te| te.id(search_id).hint_text("Search… (Ctrl+F)"),
+                                &mut dlg.search_match_idx,
+                                match_count,
+                                &mut dlg.scroll_to_match,
+                                &mut dlg.focus_search,
                             );
-                            if dlg.focus_search {
-                                search_resp.request_focus();
-                                dlg.focus_search = false;
-                            }
-                            if search_resp.changed() {
-                                dlg.search_match_idx = 0;
-                                dlg.scroll_to_match = !dlg.search.trim().is_empty();
-                            }
-                            if search_resp.has_focus() {
-                                if ui.input(|i| i.key_pressed(Key::Enter)) && match_count > 0 {
-                                    let shift = ui.input(|i| i.modifiers.shift);
-                                    if shift {
-                                        dlg.search_match_idx = if dlg.search_match_idx == 0 {
-                                            match_count - 1
-                                        } else {
-                                            dlg.search_match_idx - 1
-                                        };
-                                    } else {
-                                        dlg.search_match_idx =
-                                            (dlg.search_match_idx + 1) % match_count;
-                                    }
-                                    dlg.scroll_to_match = true;
-                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                    if !dlg.search.is_empty() {
-                                        dlg.search.clear();
-                                        dlg.search_match_idx = 0;
-                                    } else {
-                                        search_resp.surrender_focus();
-                                    }
-                                }
-                            }
                         });
                     });
 
@@ -459,18 +372,177 @@ fn render_banner(ui: &mut Ui, _p: &Palette, accent: Color32, msg: String) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn show_search_controls(
+    ui: &mut Ui,
+    p: &Palette,
+    search_id: egui::Id,
+    search: &mut String,
+    match_idx: &mut usize,
+    match_count: usize,
+    scroll_to_match: &mut bool,
+    focus_search: &mut bool,
+) {
+    if !search.is_empty() {
+        if widgets::icon_button(ui, widgets::Icon::Close, "Clear search (Esc)").clicked() {
+            search.clear();
+            *match_idx = 0;
+        }
+        if ui
+            .add_enabled_ui(match_count > 0, |ui| {
+                widgets::icon_button_bordered(
+                    ui,
+                    widgets::Icon::ChevronDown,
+                    "Next match (Enter)",
+                    20.0,
+                )
+            })
+            .inner
+            .clicked()
+        {
+            *match_idx = (*match_idx + 1) % match_count;
+            *scroll_to_match = true;
+        }
+        if ui
+            .add_enabled_ui(match_count > 0, |ui| {
+                widgets::icon_button_bordered(
+                    ui,
+                    widgets::Icon::ChevronUp,
+                    "Previous match (Shift+Enter)",
+                    20.0,
+                )
+            })
+            .inner
+            .clicked()
+        {
+            *match_idx = if *match_idx == 0 {
+                match_count - 1
+            } else {
+                *match_idx - 1
+            };
+            *scroll_to_match = true;
+        }
+        let count_text = if match_count == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", *match_idx + 1, match_count)
+        };
+        let count_color = if match_count == 0 {
+            p.conflict
+        } else {
+            p.text_dim
+        };
+        ui.label(
+            RichText::new(count_text)
+                .monospace()
+                .size(TextSize::XS)
+                .color(count_color),
+        );
+    }
+
+    let search_resp = widgets::clearable_text_edit(ui, search, Some(140.0), |te| {
+        te.id(search_id).hint_text("Search… (Ctrl+F)")
+    });
+    if *focus_search {
+        search_resp.request_focus();
+        *focus_search = false;
+    }
+    if search_resp.changed() {
+        *match_idx = 0;
+        *scroll_to_match = !search.trim().is_empty();
+    }
+    if search_resp.has_focus() {
+        if ui.input(|i| i.key_pressed(Key::Enter)) && match_count > 0 {
+            let shift = ui.input(|i| i.modifiers.shift);
+            if shift {
+                *match_idx = if *match_idx == 0 {
+                    match_count - 1
+                } else {
+                    *match_idx - 1
+                };
+            } else {
+                *match_idx = (*match_idx + 1) % match_count;
+            }
+            *scroll_to_match = true;
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if !search.is_empty() {
+                search.clear();
+                *match_idx = 0;
+            } else {
+                search_resp.surrender_focus();
+            }
+        }
+    }
+}
+
 fn show_json_editor(
     ui: &mut Ui,
     dlg: &mut MongoDocDialog,
     p: &Palette,
     matches: &[(usize, usize)],
 ) {
+    let changed = show_json_viewport(
+        ui,
+        "mongo_doc_json_scroll",
+        &mut dlg.json_text,
+        dlg.read_only,
+        p,
+        dlg.line_numbers,
+        dlg.word_wrap,
+        matches,
+        dlg.search_match_idx,
+        &mut dlg.scroll_to_match,
+    );
+    if changed {
+        match parse_mongo_doc_literal(&dlg.json_text) {
+            Ok(doc) => {
+                dlg.type_warnings = check_mongo_doc_type_safety(&dlg.original, &doc);
+                dlg.parsed_doc = Some(doc);
+                dlg.parse_error = None;
+            }
+            Err(err) => {
+                dlg.parse_error = Some(err);
+                dlg.parsed_doc = None;
+            }
+        }
+    }
+}
+
+/// Renders syntax-highlighted JSON/Mongo shell text inside a framed scrollable viewport
+/// with optional line numbers, word wrap, and search match highlighting.
+/// Returns `true` if `text` was modified (only when `read_only` is `false`).
+#[allow(clippy::too_many_arguments)]
+pub fn show_json_viewport(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    read_only: bool,
+    p: &Palette,
+    line_numbers: bool,
+    word_wrap: bool,
+    matches: &[(usize, usize)],
+    active_idx: usize,
+    scroll_to_match: &mut bool,
+) -> bool {
+    if read_only {
+        show_readonly_json_viewport(
+            ui,
+            scroll_id,
+            text,
+            p,
+            line_numbers,
+            word_wrap,
+            matches,
+            active_idx,
+            scroll_to_match,
+        );
+        return false;
+    }
+
     let p_copy = *p;
-    let active_idx = dlg.search_match_idx;
-    let word_wrap = dlg.word_wrap;
-    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
         let mut job = code_format::highlight_code(
-            text.as_str(),
+            buf.as_str(),
             ContentKind::Json,
             p_copy,
             TextSize::SM,
@@ -487,21 +559,22 @@ fn show_json_editor(
         ui.fonts_mut(|f| f.layout_job(job))
     };
 
-    let scroll_to = if dlg.scroll_to_match && !matches.is_empty() {
-        dlg.scroll_to_match = false;
+    let scroll_to = if *scroll_to_match && !matches.is_empty() {
+        *scroll_to_match = false;
         matches.get(active_idx).copied()
     } else {
-        dlg.scroll_to_match = false;
+        *scroll_to_match = false;
         None
     };
 
-    let line_count = dlg.json_text.split('\n').count().max(1);
-    let gutter_w = if dlg.line_numbers {
+    let line_count = text.split('\n').count().max(1);
+    let gutter_w = if line_numbers {
         line_count.to_string().len().max(2) as f32 * 8.0 + 18.0
     } else {
         0.0
     };
 
+    let mut changed = false;
     egui::Frame::new()
         .fill(p.bg)
         .corner_radius(CornerRadius::same(Radius::MD as u8))
@@ -510,25 +583,15 @@ fn show_json_editor(
         .show(ui, |ui| {
             let inner_h = ui.available_height().max(80.0);
             egui::ScrollArea::both()
-                .id_salt("mongo_doc_json_scroll")
+                .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        if dlg.line_numbers {
+                        if line_numbers {
                             ui.add_space(gutter_w);
                         }
-                        let output = if dlg.read_only {
-                            let mut ro_text = dlg.json_text.clone();
-                            egui::TextEdit::multiline(&mut ro_text)
-                                .code_editor()
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::symmetric(4, 4))
-                                .desired_width(f32::INFINITY)
-                                .min_size(vec2(0.0, inner_h))
-                                .layouter(&mut layouter)
-                                .show(ui)
-                        } else {
-                            let out = egui::TextEdit::multiline(&mut dlg.json_text)
+                        let output = {
+                            let out = egui::TextEdit::multiline(text)
                                 .code_editor()
                                 .frame(egui::Frame::NONE)
                                 .margin(egui::Margin::symmetric(4, 4))
@@ -537,23 +600,12 @@ fn show_json_editor(
                                 .layouter(&mut layouter)
                                 .show(ui);
                             if out.response.changed() {
-                                match parse_mongo_doc_literal(&dlg.json_text) {
-                                    Ok(doc) => {
-                                        dlg.type_warnings =
-                                            check_mongo_doc_type_safety(&dlg.original, &doc);
-                                        dlg.parsed_doc = Some(doc);
-                                        dlg.parse_error = None;
-                                    }
-                                    Err(err) => {
-                                        dlg.parse_error = Some(err);
-                                        dlg.parsed_doc = None;
-                                    }
-                                }
+                                changed = true;
                             }
                             out
                         };
 
-                        if dlg.line_numbers {
+                        if line_numbers {
                             let left = output.text_clip_rect.left() - gutter_w;
                             let mut line = 1usize;
                             let mut new_line = true;
@@ -576,9 +628,9 @@ fn show_json_editor(
                         }
 
                         if let Some((m_start, _)) = scroll_to
-                            && m_start <= dlg.json_text.len()
+                            && m_start <= text.len()
                         {
-                            let char_idx = dlg.json_text[..m_start].chars().count();
+                            let char_idx = text[..m_start].chars().count();
                             let cursor = egui::text::CCursor::new(char_idx);
                             let local_rect = output.galley.pos_from_cursor(cursor);
                             let target_rect = local_rect.translate(output.galley_pos.to_vec2());
@@ -586,6 +638,239 @@ fn show_json_editor(
                         }
                     });
                 });
+        });
+    changed
+}
+
+#[derive(Clone)]
+struct VisualJsonLine {
+    logical_line: Option<usize>,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone)]
+struct CachedVisualJsonLines {
+    key: (usize, u64, usize),
+    rows: std::sync::Arc<Vec<VisualJsonLine>>,
+    logical_lines: usize,
+}
+
+fn hash_str_fast(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.len().hash(&mut h);
+    let b = s.as_bytes();
+    if b.len() <= 256 {
+        b.hash(&mut h);
+    } else {
+        b[..128].hash(&mut h);
+        b[b.len() - 128..].hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_visual_json_lines(text: &str, wrap_cols: usize) -> (Vec<VisualJsonLine>, usize) {
+    let mut rows = Vec::new();
+    let mut line_num = 1usize;
+    let mut offset = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line_len = raw_line.len();
+        let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let clean_len = line_str.len();
+
+        if wrap_cols == usize::MAX || clean_len == 0 {
+            rows.push(VisualJsonLine {
+                logical_line: Some(line_num),
+                start: offset,
+                end: offset + clean_len,
+            });
+        } else {
+            let mut cur = 0usize;
+            let mut first = true;
+            while cur < clean_len {
+                let mut end = cur;
+                let mut chars = 0usize;
+                for (ci, ch) in line_str[cur..].char_indices() {
+                    if chars >= wrap_cols {
+                        break;
+                    }
+                    end = cur + ci + ch.len_utf8();
+                    chars += 1;
+                }
+                if end == cur {
+                    end = clean_len;
+                }
+                rows.push(VisualJsonLine {
+                    logical_line: first.then_some(line_num),
+                    start: offset + cur,
+                    end: offset + end,
+                });
+                first = false;
+                cur = end;
+            }
+        }
+
+        line_num += 1;
+        offset += line_len + 1;
+    }
+
+    if rows.is_empty() {
+        rows.push(VisualJsonLine {
+            logical_line: Some(1),
+            start: 0,
+            end: 0,
+        });
+    }
+    (rows, line_num.saturating_sub(1).max(1))
+}
+
+/// Virtualized read-only JSON/Mongo viewer: only syntax-highlights and lays out the
+/// visible viewport rows, so even 500+ document arrays render and switch instantaneously.
+#[allow(clippy::too_many_arguments)]
+fn show_readonly_json_viewport(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+    p: &Palette,
+    line_numbers: bool,
+    word_wrap: bool,
+    matches: &[(usize, usize)],
+    active_idx: usize,
+    scroll_to_match: &mut bool,
+) {
+    let mono_font = FontId::monospace(TextSize::SM);
+    let line_h = (TextSize::SM * 1.48).ceil();
+    let char_w = ui
+        .fonts_mut(|f| f.glyph_width(&mono_font, '0'))
+        .max(6.0);
+
+    egui::Frame::new()
+        .fill(p.bg)
+        .corner_radius(CornerRadius::same(Radius::MD as u8))
+        .inner_margin(egui::Margin::same(8))
+        .stroke(Stroke::new(1.0, p.border))
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let avail_h = ui.available_height().max(80.0);
+
+            let est_gutter = if line_numbers { 56.0 } else { 0.0 };
+            let wrap_cols = if word_wrap {
+                ((avail_w - est_gutter - 24.0) / char_w).floor().max(24.0) as usize
+            } else {
+                usize::MAX
+            };
+
+            let cache_id = ui.make_persistent_id(&scroll_id).with("ro_json_vlines");
+            let text_hash = hash_str_fast(text);
+            let cache_key = (text.len(), text_hash, wrap_cols);
+
+            let cached: CachedVisualJsonLines =
+                if let Some(prev) = ui.data_mut(|d| d.get_temp::<CachedVisualJsonLines>(cache_id))
+                    && prev.key == cache_key
+                {
+                    prev
+                } else {
+                    let (rows, logical_lines) = build_visual_json_lines(text, wrap_cols);
+                    let built = CachedVisualJsonLines {
+                        key: cache_key,
+                        rows: std::sync::Arc::new(rows),
+                        logical_lines,
+                    };
+                    ui.data_mut(|d| d.insert_temp(cache_id, built.clone()));
+                    built
+                };
+
+            let gutter_w = if line_numbers {
+                cached.logical_lines.to_string().len().max(2) as f32 * char_w + 16.0
+            } else {
+                0.0
+            };
+
+            let mut scroll_area = if word_wrap {
+                egui::ScrollArea::vertical()
+            } else {
+                egui::ScrollArea::both()
+            }
+            .id_salt(scroll_id)
+            .auto_shrink([false, false]);
+
+            if *scroll_to_match && !matches.is_empty() {
+                *scroll_to_match = false;
+                if let Some(&(m_start, _)) = matches.get(active_idx) {
+                    let target_row = cached
+                        .rows
+                        .partition_point(|r| r.end <= m_start)
+                        .min(cached.rows.len().saturating_sub(1));
+                    let offset = (target_row as f32 * line_h - avail_h * 0.4).max(0.0);
+                    scroll_area = scroll_area.vertical_scroll_offset(offset);
+                }
+            } else {
+                *scroll_to_match = false;
+            }
+
+            scroll_area.show_rows(ui, line_h, cached.rows.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row_idx in range {
+                    let vl = &cached.rows[row_idx];
+                    let line_str = &text[vl.start..vl.end];
+
+                    let mut job = code_format::highlight_code(
+                        line_str,
+                        ContentKind::Json,
+                        *p,
+                        TextSize::SM,
+                        p.text,
+                    );
+                    if !matches.is_empty() {
+                        let first_m = matches.partition_point(|m| m.1 <= vl.start);
+                        let mut local_matches = Vec::new();
+                        let mut local_active = usize::MAX;
+                        for (offset_i, &(ms, me)) in matches[first_m..].iter().enumerate() {
+                            if ms >= vl.end {
+                                break;
+                            }
+                            let ls = ms.saturating_sub(vl.start);
+                            let le = me.min(vl.end).saturating_sub(vl.start);
+                            if le > ls {
+                                if first_m + offset_i == active_idx {
+                                    local_active = local_matches.len();
+                                }
+                                local_matches.push((ls, le));
+                            }
+                        }
+                        if !local_matches.is_empty() {
+                            highlight_search_in_layout_job(
+                                &mut job,
+                                &local_matches,
+                                local_active,
+                                p,
+                            );
+                        }
+                    }
+                    job.wrap.max_width = f32::INFINITY;
+
+                    ui.horizontal(|ui| {
+                        if line_numbers {
+                            let (g_rect, _) =
+                                ui.allocate_exact_size(vec2(gutter_w, line_h), egui::Sense::hover());
+                            if let Some(ln) = vl.logical_line
+                                && ui.is_rect_visible(g_rect)
+                            {
+                                ui.painter().text(
+                                    pos2(g_rect.right() - 10.0, g_rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    ln.to_string(),
+                                    mono_font.clone(),
+                                    p.text_dim.gamma_multiply(0.65),
+                                );
+                            }
+                        }
+                        ui.add(egui::Label::new(job).selectable(true).extend());
+                    });
+                }
+            });
         });
 }
 
@@ -595,6 +880,7 @@ enum PathSeg {
     Index(usize),
 }
 
+#[derive(Clone)]
 struct DocTreeRow {
     path_id: String,
     segments: Vec<PathSeg>,
@@ -614,21 +900,144 @@ struct DocTreeRow {
 fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette, search_query: &str) {
     let can_edit = !dlg.read_only && dlg.parsed_doc.is_some();
     let doc_ref = dlg.parsed_doc.as_ref().unwrap_or(&dlg.original);
-
-    let mut rows = Vec::new();
-    let mut match_counter = 0usize;
-    flatten_doc_node(
+    if let Some((segments, new_str)) = show_doc_tree_viewer_inner(
+        ui,
+        "mongo_doc_tree_scroll",
         doc_ref,
-        "$",
-        Vec::new(),
-        0,
-        "Document".to_string(),
-        &dlg.expanded,
+        &mut dlg.expanded,
         search_query,
-        &mut match_counter,
+        dlg.search_match_idx,
+        &mut dlg.scroll_to_match,
         p,
-        &mut rows,
+        can_edit,
+        Some(&mut dlg.editing_field),
+    ) && let Some(doc) = dlg.parsed_doc.as_mut()
+    {
+        update_at_path(doc, &segments, &new_str);
+        dlg.json_text = doc.to_shell_json(0);
+        dlg.type_warnings = check_mongo_doc_type_safety(&dlg.original, doc);
+        dlg.parse_error = None;
+    }
+}
+
+/// Renders a read-only `Key | Value | Type` tree view for any `MongoValue` (document or array).
+#[allow(clippy::too_many_arguments)]
+pub fn show_doc_tree_viewer(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash + std::fmt::Debug,
+    doc: &MongoValue,
+    expanded: &mut HashSet<String>,
+    search_query: &str,
+    search_match_idx: usize,
+    scroll_to_match: &mut bool,
+    p: &Palette,
+) {
+    show_doc_tree_viewer_inner(
+        ui,
+        scroll_id,
+        doc,
+        expanded,
+        search_query,
+        search_match_idx,
+        scroll_to_match,
+        p,
+        false,
+        None,
     );
+}
+
+#[derive(Clone)]
+struct CachedTreeRows {
+    key: (usize, u64, String, u32),
+    rows: std::sync::Arc<Vec<DocTreeRow>>,
+}
+
+fn hash_expanded(expanded: &HashSet<String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut acc = expanded.len() as u64;
+    for s in expanded {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        acc ^= h.finish().rotate_left(7);
+    }
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_doc_tree_viewer_inner(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash + std::fmt::Debug,
+    doc_ref: &MongoValue,
+    expanded: &mut HashSet<String>,
+    search_query: &str,
+    search_match_idx: usize,
+    scroll_to_match: &mut bool,
+    p: &Palette,
+    can_edit: bool,
+    mut editing_field: Option<&mut Option<(String, String)>>,
+) -> Option<(Vec<PathSeg>, String)> {
+    let rows: std::sync::Arc<Vec<DocTreeRow>> = if !can_edit {
+        let tree_cache_id = ui.make_persistent_id(&scroll_id).with("ro_tree_rows");
+        let doc_ptr = doc_ref as *const MongoValue as usize;
+        let exp_hash = hash_expanded(expanded);
+        let theme_sig = (p.bg.r() as u32) << 16 | (p.accent.g() as u32) << 8 | (p.text.b() as u32);
+        let key = (doc_ptr, exp_hash, search_query.to_string(), theme_sig);
+        if let Some(prev) = ui.data_mut(|d| d.get_temp::<CachedTreeRows>(tree_cache_id))
+            && prev.key == key
+        {
+            prev.rows
+        } else {
+            let root_label = match doc_ref {
+                MongoValue::Array(items) => format!("Array ({})", items.len()),
+                _ => "Document".to_string(),
+            };
+            let mut built = Vec::new();
+            let mut match_counter = 0usize;
+            flatten_doc_node(
+                doc_ref,
+                "$",
+                Vec::new(),
+                0,
+                root_label,
+                expanded,
+                search_query,
+                &mut match_counter,
+                p,
+                &mut built,
+            );
+            let arc = std::sync::Arc::new(built);
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    tree_cache_id,
+                    CachedTreeRows {
+                        key,
+                        rows: arc.clone(),
+                    },
+                )
+            });
+            arc
+        }
+    } else {
+        let root_label = match doc_ref {
+            MongoValue::Array(items) => format!("Array ({})", items.len()),
+            _ => "Document".to_string(),
+        };
+        let mut built = Vec::new();
+        let mut match_counter = 0usize;
+        flatten_doc_node(
+            doc_ref,
+            "$",
+            Vec::new(),
+            0,
+            root_label,
+            expanded,
+            search_query,
+            &mut match_counter,
+            p,
+            &mut built,
+        );
+        std::sync::Arc::new(built)
+    };
 
     let total_w = ui.available_width().max(420.0);
     let key_w = (total_w * 0.34).clamp(130.0, 280.0);
@@ -677,34 +1086,34 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette, search_q
     let mut start_edit: Option<(String, String)> = None;
 
     let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("mongo_doc_tree_scroll")
+        .id_salt(scroll_id)
         .auto_shrink([false, false]);
-    if dlg.scroll_to_match && !search_query.is_empty() {
-        dlg.scroll_to_match = false;
+    if *scroll_to_match && !search_query.is_empty() {
+        *scroll_to_match = false;
         if let Some(target_idx) = rows
             .iter()
-            .position(|r| r.match_ordinal == Some(dlg.search_match_idx))
+            .position(|r| r.match_ordinal == Some(search_match_idx))
         {
             let avail_h = ui.available_height();
             let offset = (target_idx as f32 * row_h - avail_h * 0.4).max(0.0);
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
     } else {
-        dlg.scroll_to_match = false;
+        *scroll_to_match = false;
     }
 
     scroll_area.show_rows(ui, row_h, rows.len(), |ui, range| {
             let mono = FontId::monospace(TextSize::SM);
             for idx in range {
                 let row = &rows[idx];
-                let is_editing = dlg
-                    .editing_field
-                    .as_ref()
+                let is_editing = editing_field
+                    .as_deref()
+                    .and_then(|o| o.as_ref())
                     .is_some_and(|(p_id, _)| p_id == &row.path_id);
 
                 let (rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
                 if ui.is_rect_visible(rect) {
-                    let bg = if row.match_ordinal == Some(dlg.search_match_idx) {
+                    let bg = if row.match_ordinal == Some(search_match_idx) {
                         Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 68)
                     } else if row.is_match {
                         Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 28)
@@ -752,7 +1161,7 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette, search_q
                         egui::pos2(rect.left() + key_w + val_w - 4.0, rect.bottom() - 2.0),
                     );
                     if is_editing {
-                        if let Some((_, ref mut edit_buf)) = dlg.editing_field {
+                        if let Some(Some((_, edit_buf))) = editing_field.as_deref_mut() {
                             let edit_id = ui.make_persistent_id(("mongo_doc_tree_edit", &row.path_id));
                             let te_resp = ui.put(
                                 val_rect,
@@ -811,23 +1220,25 @@ fn show_tree_editor(ui: &mut Ui, dlg: &mut MongoDocDialog, p: &Palette, search_q
         });
 
     if let Some(path) = toggle_path {
-        if !dlg.expanded.remove(&path) {
-            dlg.expanded.insert(path);
+        if !expanded.remove(&path) {
+            expanded.insert(path);
         }
     }
     if cancel_edit {
-        dlg.editing_field = None;
-    } else if let Some((segments, new_str)) = commit_edit {
-        dlg.editing_field = None;
-        if let Some(doc) = dlg.parsed_doc.as_mut() {
-            update_at_path(doc, &segments, &new_str);
-            dlg.json_text = doc.to_shell_json(0);
-            dlg.type_warnings = check_mongo_doc_type_safety(&dlg.original, doc);
-            dlg.parse_error = None;
+        if let Some(ef) = editing_field {
+            *ef = None;
         }
+    } else if let Some(pair) = commit_edit {
+        if let Some(ef) = editing_field {
+            *ef = None;
+        }
+        return Some(pair);
     } else if let Some(pair) = start_edit {
-        dlg.editing_field = Some(pair);
+        if let Some(ef) = editing_field {
+            *ef = Some(pair);
+        }
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1079,7 +1490,7 @@ fn bson_value_color(val: &MongoValue, p: &Palette) -> Color32 {
     }
 }
 
-fn find_case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+pub fn find_case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     if needle.is_empty() || haystack.is_empty() {
         return Vec::new();
     }
@@ -1152,7 +1563,7 @@ fn subtree_matches(val: &MongoValue, query: &str) -> bool {
     }
 }
 
-fn count_tree_matches(val: &MongoValue, query: &str) -> usize {
+pub fn count_tree_matches(val: &MongoValue, query: &str) -> usize {
     fn walk(val: &MongoValue, key_label: &str, query: &str, count: &mut usize) {
         let value_text = val.inline_summary(96);
         if contains_case_insensitive(key_label, query)

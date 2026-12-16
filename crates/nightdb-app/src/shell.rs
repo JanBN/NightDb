@@ -2869,6 +2869,9 @@ impl NightDbApp {
             }
             QueryAction::Cancel => {
                 if let Some(q) = self.query_mut(id) {
+                    if let Some(session) = q.mongo_debug.session.take() {
+                        session.send(nightdb_core::mongo_debug::DebugCommand::Abort);
+                    }
                     let driver = q.target.driver.clone();
                     let tx = q.tx_session.clone();
                     self.cancel(driver);
@@ -3024,6 +3027,181 @@ impl NightDbApp {
                 self.settings.mongo_view_mode = mode.as_pref().to_string();
                 self.settings.mongo_page_size = ps;
                 self.settings.save();
+            }
+            QueryAction::Debug(sql) => {
+                if !sql.trim().is_empty() {
+                    self.debug_mongo_query(id, sql);
+                }
+            }
+            QueryAction::DebugContinue => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(ref session) = q.mongo_debug.session
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::Continue);
+                }
+            }
+            QueryAction::DebugStepOver => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(ref session) = q.mongo_debug.session
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::StepOver);
+                }
+            }
+            QueryAction::DebugStepInto => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(ref session) = q.mongo_debug.session
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::StepInto);
+                }
+            }
+            QueryAction::DebugStepOut => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(ref session) = q.mongo_debug.session
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::StepOut);
+                }
+            }
+            QueryAction::DebugPause => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(ref session) = q.mongo_debug.session
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::Pause);
+                }
+            }
+            QueryAction::DebugStop => {
+                if let Some(q) = self.query_mut(id)
+                    && let Some(session) = q.mongo_debug.session.take()
+                {
+                    session.send(nightdb_core::mongo_debug::DebugCommand::Abort);
+                    q.mongo_debug.paused = None;
+                }
+            }
+            QueryAction::DebugToggleBreakpoint(line) => {
+                if let Some(q) = self.query_mut(id) {
+                    if !q.mongo_debug.breakpoints.remove(&line) {
+                        q.mongo_debug.breakpoints.insert(line);
+                    }
+                    if let Some(ref session) = q.mongo_debug.session {
+                        let lines: Vec<u32> = q.mongo_debug.breakpoints.iter().copied().collect();
+                        session.send(nightdb_core::mongo_debug::DebugCommand::SetBreakpoints {
+                            lines,
+                        });
+                    }
+                }
+            }
+            QueryAction::DebugSelectFrame(idx) => {
+                if let Some(q) = self.query_mut(id) {
+                    if let Some(ref mut paused) = q.mongo_debug.paused
+                        && idx < paused.frames.len()
+                    {
+                        paused.selected_frame = idx;
+                    }
+                    if let Some(ref session) = q.mongo_debug.session {
+                        session.send(nightdb_core::mongo_debug::DebugCommand::SelectFrame {
+                            frame_index: idx,
+                        });
+                    }
+                }
+            }
+            QueryAction::DebugEval(expression) => {
+                if let Some(q) = self.query_mut(id) {
+                    let req_id = q.mongo_debug.alloc_req_id();
+                    let call_frame_id = q.mongo_debug.paused.as_ref().and_then(|st| {
+                        st.frames
+                            .get(st.selected_frame)
+                            .map(|f| f.call_frame_id.clone())
+                    });
+                    if let Some(ref session) = q.mongo_debug.session {
+                        session.send(nightdb_core::mongo_debug::DebugCommand::Eval {
+                            request_id: req_id,
+                            call_frame_id,
+                            expression,
+                        });
+                    }
+                }
+            }
+            QueryAction::DebugAddWatch(expr) => {
+                if let Some(q) = self.query_mut(id) {
+                    if !q.mongo_debug.watches.contains(&expr) {
+                        q.mongo_debug.watches.push(expr);
+                        if let Some(ref session) = q.mongo_debug.session {
+                            session.send(nightdb_core::mongo_debug::DebugCommand::SetWatches {
+                                expressions: q.mongo_debug.watches.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            QueryAction::DebugRemoveWatch(idx) => {
+                if let Some(q) = self.query_mut(id)
+                    && idx < q.mongo_debug.watches.len()
+                {
+                    q.mongo_debug.watches.remove(idx);
+                    if let Some(ref session) = q.mongo_debug.session {
+                        session.send(nightdb_core::mongo_debug::DebugCommand::SetWatches {
+                            expressions: q.mongo_debug.watches.clone(),
+                        });
+                    }
+                }
+            }
+            QueryAction::DebugExpandObject(object_id) => {
+                if let Some(q) = self.query_mut(id) {
+                    let req_id = q.mongo_debug.alloc_req_id();
+                    if let Some(ref session) = q.mongo_debug.session {
+                        session.send(nightdb_core::mongo_debug::DebugCommand::GetProperties {
+                            request_id: req_id,
+                            object_id,
+                        });
+                    }
+                }
+            }
+            QueryAction::DebugCopyAsJson(var) => {
+                if let Some(object_id) = var.object_id {
+                    if let Some(q) = self.query_mut(id) {
+                        let req_id = q.mongo_debug.alloc_req_id();
+                        if let Some(ref session) = q.mongo_debug.session {
+                            session.send(
+                                nightdb_core::mongo_debug::DebugCommand::SerializeJson {
+                                    request_id: req_id,
+                                    object_id,
+                                },
+                            );
+                        } else {
+                            self.toast(true, "Debug session is not active".to_string());
+                        }
+                    }
+                } else {
+                    let json = match var.type_name.as_str() {
+                        "undefined" => "null".to_string(),
+                        "string" => {
+                            let inner = var
+                                .value
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .unwrap_or(&var.value);
+                            serde_json::to_string(inner).unwrap_or_else(|_| var.value.clone())
+                        }
+                        "number" | "boolean" => {
+                            if var.subtype.as_deref() == Some("null")
+                                || matches!(var.value.as_str(), "NaN" | "Infinity" | "-Infinity")
+                            {
+                                "null".to_string()
+                            } else {
+                                var.value.clone()
+                            }
+                        }
+                        _ => {
+                            if var.subtype.as_deref() == Some("null") {
+                                "null".to_string()
+                            } else {
+                                serde_json::to_string(&var.value)
+                                    .unwrap_or_else(|_| var.value.clone())
+                            }
+                        }
+                    };
+                    self.ctx.copy_text(json);
+                    self.toast(false, "Copied as JSON".to_string());
+                }
             }
         }
     }
@@ -3368,6 +3546,19 @@ impl NightDbApp {
                     new_doc,
                 } => {
                     self.update_mongo_document(key, collection, id_value, new_doc);
+                }
+            }
+        }
+        if let Some(dialog) = &mut self.v8_runtime_dlg
+            && let Some(action) = dialogs::v8_runtime_dialog(ctx, dialog)
+        {
+            match action {
+                dialogs::V8RuntimeAction::Download => self.start_v8_runtime_download(),
+                dialogs::V8RuntimeAction::Cancel => {
+                    if let Some(dlg) = self.v8_runtime_dlg.take() {
+                        dlg.cancel_flag
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
         }

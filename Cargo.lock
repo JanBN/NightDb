@@ -3803,6 +3803,7 @@ name = "nightdb-drivers"
 version = "0.1.20"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "boa_engine",
  "boa_gc",
  "bytes",
@@ -3815,6 +3816,7 @@ dependencies = [
  "native-tls",
  "nightdb-core",
  "postgres-native-tls",
+ "rand 0.8.8",
  "serde_json",
  "tiberius",
  "tokio",

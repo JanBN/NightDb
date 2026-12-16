@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 boa_engine = "0.22"
 boa_gc = "0.22"
 bytes = "1"
@@ -17,6 +18,7 @@ native-tls = "0.2"
 postgres-native-tls = "0.5"
 makiko.workspace = true
 nightdb-core = { path = "../nightdb-core" }
+rand.workspace = true
 serde_json.workspace = true
 tiberius.workspace = true
 tokio.workspace = true

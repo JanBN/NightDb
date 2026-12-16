@@ -418,21 +418,28 @@ pub enum MongoCommand {
     },
 }
 
-/// Parse a single MongoDB shell document literal (`{ ... }`) with no trailing tokens.
-pub fn parse_mongo_doc_literal(input: &str) -> Result<MongoValue, String> {
+/// Parse a single MongoDB shell value literal (document, array, scalar, or BSON constructor)
+/// with no trailing tokens.
+pub fn parse_mongo_value_literal(input: &str) -> Result<MongoValue, String> {
     let mut parser = MongoParser::new(input);
     let val = parser.parse_value()?;
-    if !matches!(val, MongoValue::Document(_)) {
-        return Err(format!(
-            "Expected a MongoDB document `{{ ... }}`, got {}",
-            val.type_name()
-        ));
-    }
     parser.skip_ws_and_comments(true);
     if !parser.is_eof() {
         return Err(format!(
             "Unexpected trailing input at position {}",
             parser.pos
+        ));
+    }
+    Ok(val)
+}
+
+/// Parse a single MongoDB shell document literal (`{ ... }`) with no trailing tokens.
+pub fn parse_mongo_doc_literal(input: &str) -> Result<MongoValue, String> {
+    let val = parse_mongo_value_literal(input)?;
+    if !matches!(val, MongoValue::Document(_)) {
+        return Err(format!(
+            "Expected a MongoDB document `{{ ... }}`, got {}",
+            val.type_name()
         ));
     }
     Ok(val)

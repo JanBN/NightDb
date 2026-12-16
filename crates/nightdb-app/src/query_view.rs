@@ -1,20 +1,25 @@
 //! SQL editor tab: editor on top, result grids and messages below.
+use std::hash::{Hash, Hasher};
+
 use egui::{Frame, Margin, RichText, Stroke, Ui};
 use nightdb_core::export::{ExportFormat, export, export_mongo};
 use nightdb_core::filter::{eval_cell, parse_filter, typed};
 use nightdb_core::model::{CellValue, DatabaseSchema, DbKind, IndexInfo, SortDir, SortSpec};
-use nightdb_core::mongo::MongoValue;
+use nightdb_core::mongo::{MongoValue, parse_mongo_value_literal};
 use nightdb_core::sql::statement_at;
+use rust_i18n::t;
 
+use crate::code_format::{self, ContentKind};
 use crate::config::History;
-use crate::editor::sql_editor;
+use crate::editor::{EditorDebugInfo, sql_editor, sql_editor_with_debug};
 use crate::grid::{Grid, GridEvent, GridModel, GridOptions, group};
+use crate::mongo_doc_dialog::{self, MongoDocViewMode};
 use crate::mongo_view::{
     MongoViewAction, MongoViewState, collect_table_columns, doc_matches_search, show_mongo_results,
 };
 use crate::state::{QueryTab, ResultSet};
 use crate::theme::{Palette, Space, TextSize};
-use crate::widgets::{self, Icon};
+use crate::widgets::{self, Icon, Pointer as _};
 
 pub enum QueryAction {
     Run(String),
@@ -34,6 +39,20 @@ pub enum QueryAction {
         mode: crate::mongo_doc_dialog::MongoDocViewMode,
     },
     MongoViewPrefsChanged(crate::mongo_view::MongoViewMode, usize),
+    Debug(String),
+    DebugContinue,
+    DebugStepOver,
+    DebugStepInto,
+    DebugStepOut,
+    DebugPause,
+    DebugStop,
+    DebugToggleBreakpoint(u32),
+    DebugSelectFrame(usize),
+    DebugEval(String),
+    DebugAddWatch(String),
+    DebugRemoveWatch(usize),
+    DebugExpandObject(String),
+    DebugCopyAsJson(nightdb_core::mongo_debug::DebugVar),
 }
 
 /// The statement under the cursor, the selection, or the whole script.
@@ -61,13 +80,29 @@ pub fn show(
     actions: &mut Vec<QueryAction>,
 ) {
     let p = Palette::of(ui);
+    let is_debugging = tab.mongo_debug.session.is_some();
+    let is_paused = tab.mongo_debug.paused.is_some();
+    if is_debugging {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5)) {
+            actions.push(QueryAction::DebugStop);
+        } else if is_paused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            actions.push(QueryAction::DebugContinue);
+        } else if is_paused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F10)) {
+            actions.push(QueryAction::DebugStepOver);
+        } else if is_paused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F11)) {
+            actions.push(QueryAction::DebugStepOut);
+        } else if is_paused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            actions.push(QueryAction::DebugStepInto);
+        }
+    }
+
     // Claimed before the editor sees the keys, so Enter does not insert a newline.
     let run_at_cursor = ui.input_mut(|i| {
         i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Enter)
     });
     let run_all = ui.input_mut(|i| {
         i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+            || (!is_debugging && i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
     });
     let save = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     if save {
@@ -86,6 +121,24 @@ pub fn show(
         });
     widgets::hline(ui);
 
+    if tab.target.kind == DbKind::Mongo && tab.mongo_debug.show_panel {
+        egui::Panel::right(egui::Id::unique(("mongo_dbg_panel_v2", tab.id)))
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(240.0..=460.0)
+            .frame(
+                Frame::new()
+                    .fill(p.panel_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                crate::mongo_debug_panel::show(ui, &mut tab.mongo_debug, tab.id, actions);
+            });
+    }
+
     let max = (ui.available_height() - 120.0).max(90.0);
     let editor = egui::Panel::top(egui::Id::unique(("editor", tab.id)))
         .resizable(true)
@@ -94,16 +147,81 @@ pub fn show(
         .frame(Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)))
         .show(ui, |ui| {
             let id = egui::Id::unique(("sql", tab.id));
-            let out = sql_editor(
-                ui,
-                id,
-                &mut tab.sql,
-                &mut tab.completion,
-                schema,
-                tab.target.kind,
-            );
+            let out = if tab.target.kind == DbKind::Mongo {
+                let paused_line = tab
+                    .mongo_debug
+                    .paused
+                    .as_ref()
+                    .and_then(|st| st.frames.get(st.selected_frame).map(|f| f.line).or(Some(st.line)));
+                let mut inline_vars: Vec<(String, String, String)> = Vec::new();
+                let mut hover_vars: Vec<nightdb_core::mongo_debug::DebugVar> = Vec::new();
+                if let Some(ref st) = tab.mongo_debug.paused {
+                    if let Some(frame) = st.frames.get(st.selected_frame) {
+                        for scope in &frame.scopes {
+                            for v in &scope.vars {
+                                if !inline_vars.iter().any(|(n, _, _)| n == &v.name) {
+                                    inline_vars.push((
+                                        v.name.clone(),
+                                        v.value.clone(),
+                                        v.type_name.clone(),
+                                    ));
+                                    hover_vars.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                    for w in &st.watches {
+                        if let Ok(ref v) = w.value
+                            && !inline_vars.iter().any(|(n, _, _)| n == &w.expression)
+                        {
+                            inline_vars.push((
+                                w.expression.clone(),
+                                v.value.clone(),
+                                v.type_name.clone(),
+                            ));
+                            let mut hv = v.clone();
+                            hv.name = w.expression.clone();
+                            hover_vars.push(hv);
+                        }
+                    }
+                }
+                sql_editor_with_debug(
+                    ui,
+                    id,
+                    &mut tab.sql,
+                    &mut tab.completion,
+                    schema,
+                    tab.target.kind,
+                    Some(EditorDebugInfo {
+                        tab_id: tab.id,
+                        breakpoints: &tab.mongo_debug.breakpoints,
+                        paused_line,
+                        inline_vars: &inline_vars,
+                        hover_vars: &hover_vars,
+                        expanded_objects: &tab.mongo_debug.expanded_objects,
+                    }),
+                )
+            } else {
+                sql_editor(
+                    ui,
+                    id,
+                    &mut tab.sql,
+                    &mut tab.completion,
+                    schema,
+                    tab.target.kind,
+                )
+            };
             if out.selection.is_some() {
                 tab.selection = out.selection;
+            }
+            if let Some(bp_line) = out.toggled_breakpoint {
+                actions.push(QueryAction::DebugToggleBreakpoint(bp_line));
+            }
+            if let Some(oid) = out.debug_expand_object {
+                actions.push(QueryAction::DebugExpandObject(oid));
+            }
+            if let Some(var) = out.debug_copy_json {
+                actions.push(QueryAction::DebugCopyAsJson(var));
             }
         });
     tab.editor_height = editor.response.rect.height();
@@ -124,7 +242,9 @@ fn toolbar(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = Space::XS;
         if tab.running.is_some() {
-            if widgets::filled_button(ui, Some(Icon::Stop), "Stop", p.danger_fill).clicked() {
+            if tab.mongo_debug.session.is_none()
+                && widgets::filled_button(ui, Some(Icon::Stop), "Stop", p.danger_fill).clicked()
+            {
                 actions.push(QueryAction::Cancel);
             }
         } else if widgets::primary_button(ui, Some(Icon::Play), "Run")
@@ -187,7 +307,87 @@ fn toolbar(
         }
         history_menu(ui, tab, history);
         if tab.target.kind == DbKind::Mongo {
-            ui.add_space(Space::SM);
+            ui.separator();
+            if tab.mongo_debug.session.is_none() {
+                if ui
+                    .add_enabled_ui(tab.running.is_none(), |ui| {
+                        widgets::icon_text_button(ui, Icon::Play, "Debug", false, None)
+                    })
+                    .inner
+                    .on_hover_text("Debug MongoDB JS in V8 Inspector (F9 toggles breakpoint)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::Debug(sql_to_run(tab, false)));
+                }
+            } else {
+                let is_paused = tab.mongo_debug.paused.is_some();
+                if ui
+                    .add_enabled_ui(is_paused, |ui| {
+                        widgets::icon_text_button(ui, Icon::Play, "Continue", false, None)
+                    })
+                    .inner
+                    .on_hover_text("Continue execution (F5)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::DebugContinue);
+                }
+                if ui
+                    .add_enabled_ui(is_paused, |ui| {
+                        widgets::icon_text_button(ui, Icon::ArrowDown, "Step Over", false, None)
+                    })
+                    .inner
+                    .on_hover_text("Step Over (F10)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::DebugStepOver);
+                }
+                if ui
+                    .add_enabled_ui(is_paused, |ui| {
+                        widgets::icon_text_button(ui, Icon::ChevronRight, "Step Into", false, None)
+                    })
+                    .inner
+                    .on_hover_text("Step Into (F11)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::DebugStepInto);
+                }
+                if ui
+                    .add_enabled_ui(is_paused, |ui| {
+                        widgets::icon_text_button(ui, Icon::ArrowUp, "Step Out", false, None)
+                    })
+                    .inner
+                    .on_hover_text("Step Out (Shift+F11)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::DebugStepOut);
+                }
+                if !is_paused
+                    && widgets::icon_text_button(ui, Icon::Minus, "Pause", false, None)
+                        .on_hover_text("Pause execution")
+                        .clicked()
+                {
+                    actions.push(QueryAction::DebugPause);
+                }
+                if widgets::filled_button(ui, Some(Icon::Stop), "Stop", p.danger_fill)
+                    .on_hover_text("Stop Debugging (Shift+F5)")
+                    .clicked()
+                {
+                    actions.push(QueryAction::DebugStop);
+                }
+            }
+            if widgets::icon_text_button(
+                ui,
+                Icon::Terminal,
+                "Debugger",
+                tab.mongo_debug.show_panel,
+                None,
+            )
+            .on_hover_text("Toggle JS Debugger panel (Watch, Variables, Call Stack, Console)")
+            .clicked()
+            {
+                tab.mongo_debug.show_panel = !tab.mongo_debug.show_panel;
+            }
+            ui.separator();
             if widgets::icon_text_button(ui, Icon::Filter, "Query", false, None)
                 .on_hover_text("Open MongoDB Visual Query Builder")
                 .clicked()
@@ -839,6 +1039,78 @@ fn format_console_entry(entry: &str, pretty: bool) -> String {
     entry.to_string()
 }
 
+fn try_parse_console_mongo_value(entry: &str) -> Option<MongoValue> {
+    let trimmed = entry.trim();
+    if let Ok(val) = parse_mongo_value_literal(trimmed) {
+        return Some(val);
+    }
+    if let Some(idx) = entry.find(['{', '[']) {
+        let tail = entry[idx..].trim();
+        if let Ok(val) = parse_mongo_value_literal(tail) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn ensure_console_cache(tab: &mut QueryTab, entry_idx: Option<usize>) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(idx) = entry_idx {
+        if let Some(line) = tab.console_logs.get(idx) {
+            line.hash(&mut hasher);
+        }
+    } else {
+        tab.console_logs.hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+    let key = (entry_idx, tab.console_pretty, hash);
+    if tab.console_view.cached_key == Some(key) {
+        return;
+    }
+
+    let prev_entry = tab.console_view.cached_key.map(|k| k.0);
+    if prev_entry != Some(entry_idx) {
+        tab.console_view.expanded.clear();
+        tab.console_view.expanded.insert("$".to_string());
+        tab.console_view.search_match_idx = 0;
+    }
+
+    tab.console_view.cached_text = if let Some(idx) = entry_idx {
+        tab.console_logs
+            .get(idx)
+            .map(|line| format_console_entry(line, tab.console_pretty))
+            .unwrap_or_default()
+    } else {
+        tab.console_logs
+            .iter()
+            .map(|line| format_console_entry(line, tab.console_pretty))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    tab.console_view.cached_doc = if let Some(idx) = entry_idx {
+        tab.console_logs
+            .get(idx)
+            .and_then(|line| try_parse_console_mongo_value(line))
+    } else if tab.console_logs.len() == 1 {
+        try_parse_console_mongo_value(&tab.console_logs[0])
+    } else if tab.console_logs.len() > 1 {
+        Some(MongoValue::Array(
+            tab.console_logs
+                .iter()
+                .map(|line| {
+                    try_parse_console_mongo_value(line)
+                        .unwrap_or_else(|| MongoValue::String(line.clone()))
+                })
+                .collect(),
+        ))
+    } else {
+        None
+    };
+
+    tab.console_view.cached_key = Some(key);
+}
+
 fn show_console_pane(
     ui: &mut Ui,
     tab: &mut QueryTab,
@@ -846,21 +1118,98 @@ fn show_console_pane(
     actions: &mut Vec<QueryAction>,
 ) {
     let p = Palette::of(ui);
+    ensure_console_cache(tab, entry_idx);
+
+    let search_query = tab.console_view.search.trim().to_string();
+    let json_matches = if tab.console_view.view_mode == MongoDocViewMode::Json
+        && !search_query.is_empty()
+    {
+        mongo_doc_dialog::find_case_insensitive_matches(
+            &tab.console_view.cached_text,
+            &search_query,
+        )
+    } else {
+        Vec::new()
+    };
+    let match_count = match tab.console_view.view_mode {
+        MongoDocViewMode::Json => json_matches.len(),
+        MongoDocViewMode::Tree => {
+            if search_query.is_empty() {
+                0
+            } else {
+                tab.console_view
+                    .cached_doc
+                    .as_ref()
+                    .map_or(0, |doc| mongo_doc_dialog::count_tree_matches(doc, &search_query))
+            }
+        }
+    };
+    if match_count == 0 || tab.console_view.search_match_idx >= match_count {
+        tab.console_view.search_match_idx = 0;
+    }
+
     Frame::new()
         .fill(p.panel_bg)
         .inner_margin(Margin::symmetric(12, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut tab.console_pretty, "Pretty print");
-                ui.separator();
-                if let Some(idx) = entry_idx {
-                    if ui.button("Copy").clicked() {
-                        if let Some(line) = tab.console_logs.get(idx) {
-                            actions.push(QueryAction::CopyText(format_console_entry(
-                                line,
-                                tab.console_pretty,
-                            )));
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (MongoDocViewMode::Json, "JSON"),
+                    (MongoDocViewMode::Tree, "Tree"),
+                ] {
+                    let active = tab.console_view.view_mode == mode;
+                    if ui.selectable_label(active, label).pointer().clicked() {
+                        tab.console_view.view_mode = mode;
+                        tab.console_view.search_match_idx = 0;
+                    }
+                }
+
+                if tab.console_view.view_mode == MongoDocViewMode::Json {
+                    ui.separator();
+                    if ui
+                        .selectable_label(
+                            tab.console_view.line_numbers,
+                            t!("mcp.ui.line_numbers").as_ref(),
+                        )
+                        .pointer()
+                        .clicked()
+                    {
+                        tab.console_view.line_numbers = !tab.console_view.line_numbers;
+                    }
+                    if ui
+                        .selectable_label(
+                            tab.console_view.word_wrap,
+                            t!("mcp.ui.word_wrap").as_ref(),
+                        )
+                        .pointer()
+                        .clicked()
+                    {
+                        tab.console_view.word_wrap = !tab.console_view.word_wrap;
+                    }
+                    if ui
+                        .button("Beautify")
+                        .on_hover_text("Format JSON with indentation")
+                        .clicked()
+                    {
+                        tab.console_pretty = true;
+                        if let Some(doc) = &tab.console_view.cached_doc {
+                            tab.console_view.cached_text = doc.to_shell_json(0);
+                        } else {
+                            tab.console_view.cached_text = code_format::beautify(
+                                &tab.console_view.cached_text,
+                                ContentKind::Mongo,
+                            );
                         }
+                    }
+                }
+
+                ui.separator();
+
+                if let Some(idx) = entry_idx {
+                    if ui.button("Copy JSON").clicked() {
+                        actions.push(QueryAction::CopyText(
+                            tab.console_view.cached_text.clone(),
+                        ));
                     }
                     if tab.console_logs.len() > 1 && ui.button("Copy all").clicked() {
                         let all = tab
@@ -873,6 +1222,7 @@ fn show_console_pane(
                     }
                     if ui.button("Clear").clicked() && idx < tab.console_logs.len() {
                         tab.console_logs.remove(idx);
+                        tab.console_view.cached_key = None;
                         if tab.console_logs.is_empty() {
                             tab.active_result = tab.results.len();
                         } else {
@@ -880,14 +1230,6 @@ fn show_console_pane(
                             tab.active_result = (tab.results.len() + idx).min(last_console);
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status = if tab.console_logs.len() == 1 {
-                            "1 entry".to_string()
-                        } else {
-                            format!("Entry {} of {}", idx + 1, tab.console_logs.len())
-                        };
-                        ui.label(RichText::new(status).size(TextSize::XS).color(p.text_dim));
-                    });
                 } else {
                     if ui.button("Copy all").clicked() {
                         let all = tab
@@ -900,59 +1242,79 @@ fn show_console_pane(
                     }
                     if ui.button("Clear").clicked() {
                         tab.console_logs.clear();
+                        tab.console_view.cached_key = None;
                         tab.active_result = tab.results.len();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} entries", tab.console_logs.len()))
-                                .size(TextSize::XS)
-                                .color(p.text_dim),
-                        );
-                    });
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let status = if let Some(idx) = entry_idx {
+                        if tab.console_logs.len() == 1 {
+                            "1 entry".to_string()
+                        } else {
+                            format!("Entry {} of {}", idx + 1, tab.console_logs.len())
+                        }
+                    } else {
+                        format!("{} entries", tab.console_logs.len())
+                    };
+                    ui.label(RichText::new(status).size(TextSize::XS).color(p.text_dim));
+
+                    ui.separator();
+
+                    let search_id = ui.make_persistent_id(("console_search_input", tab.id));
+                    mongo_doc_dialog::show_search_controls(
+                        ui,
+                        &p,
+                        search_id,
+                        &mut tab.console_view.search,
+                        &mut tab.console_view.search_match_idx,
+                        match_count,
+                        &mut tab.console_view.scroll_to_match,
+                        &mut tab.console_view.focus_search,
+                    );
+                });
             });
         });
     widgets::hline(ui);
 
-    egui::ScrollArea::both()
-        .id_salt(("console-scroll", tab.id, entry_idx))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            Frame::new()
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    if let Some(idx) = entry_idx {
-                        if let Some(line) = tab.console_logs.get(idx) {
-                            let formatted = format_console_entry(line, tab.console_pretty);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(formatted)
-                                        .monospace()
-                                        .size(TextSize::MD)
-                                        .color(p.text),
-                                )
-                                .selectable(true),
-                            );
-                        }
-                    } else {
-                        for (idx, line) in tab.console_logs.iter().enumerate() {
-                            let formatted = format_console_entry(line, tab.console_pretty);
-                            if idx > 0 {
-                                ui.add_space(4.0);
-                                widgets::hline(ui);
-                                ui.add_space(4.0);
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(formatted)
-                                        .monospace()
-                                        .size(TextSize::MD)
-                                        .color(p.text),
-                                )
-                                .selectable(true),
-                            );
-                        }
-                    }
-                });
+    Frame::new()
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| match tab.console_view.view_mode {
+            MongoDocViewMode::Json => {
+                mongo_doc_dialog::show_json_viewport(
+                    ui,
+                    ("console-json-scroll", tab.id, entry_idx),
+                    &mut tab.console_view.cached_text,
+                    true,
+                    &p,
+                    tab.console_view.line_numbers,
+                    tab.console_view.word_wrap,
+                    &json_matches,
+                    tab.console_view.search_match_idx,
+                    &mut tab.console_view.scroll_to_match,
+                );
+            }
+            MongoDocViewMode::Tree => {
+                if let Some(doc) = &tab.console_view.cached_doc {
+                    mongo_doc_dialog::show_doc_tree_viewer(
+                        ui,
+                        ("console-tree-scroll", tab.id, entry_idx),
+                        doc,
+                        &mut tab.console_view.expanded,
+                        &search_query,
+                        tab.console_view.search_match_idx,
+                        &mut tab.console_view.scroll_to_match,
+                        &p,
+                    );
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("Console output is not a JSON/BSON document or array.")
+                                .size(TextSize::SM)
+                                .color(p.text_dim),
+                        );
+                    });
+                }
+            }
         });
 }

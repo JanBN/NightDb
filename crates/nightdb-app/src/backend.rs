@@ -1122,6 +1122,173 @@ impl NightDbApp {
         }
     }
 
+    /// Starts an interactive V8 CDP debug session for a MongoDB JavaScript query.
+    pub fn debug_mongo_query(&mut self, id: u64, sql: String) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some((conn_id, kind, read_only, driver)) = self.query_mut(id).map(|tab| {
+            (
+                tab.target.key.conn_id.clone(),
+                tab.target.kind,
+                tab.target.read_only,
+                tab.target.driver.clone(),
+            )
+        }) else {
+            return;
+        };
+        if kind != DbKind::Mongo {
+            return;
+        }
+        if !nightdb_drivers::mongo_v8::is_v8_node_available() {
+            let exe = if cfg!(windows) { "node.exe" } else { "node" };
+            let target_path = crate::config::config_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("v8-runtime")
+                .join(exe);
+            self.v8_runtime_dlg = Some(crate::dialogs::V8RuntimeDialog::new(
+                id,
+                sql,
+                target_path,
+            ));
+            return;
+        }
+        let connection = self.config(&conn_id).map_or(String::new(), |c| c.name.clone());
+        let effective_ro = read_only || self.config(&conn_id).is_some_and(|c| c.read_only);
+        if let Err(msg) =
+            nightdb_core::write_guard::ensure_writable_script(effective_ro, &connection, kind, &sql)
+        {
+            if let Some(tab) = self.query_mut(id) {
+                tab.messages = vec![(true, msg.clone())];
+            }
+            self.log(&sql, 0, msg.clone(), true);
+            self.toast(true, msg);
+            return;
+        }
+        if driver
+            .as_any()
+            .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            .is_none()
+        {
+            self.toast(true, "MongoDB driver not available for debugging.".to_string());
+            return;
+        }
+
+        let Some(tab) = self.query_mut(id) else {
+            return;
+        };
+        // Abort any previous debug session on this tab.
+        if let Some(prev) = tab.mongo_debug.session.take() {
+            prev.send(nightdb_core::mongo_debug::DebugCommand::Abort);
+        }
+
+        tab.running = Some(Instant::now());
+        tab.generation += 1;
+        tab.messages.clear();
+        tab.console_logs.clear();
+        tab.mongo_debug.paused = None;
+        tab.mongo_debug.expanded_objects.clear();
+        tab.mongo_debug.console_history.clear();
+        tab.mongo_debug.show_panel = true;
+        let generation = tab.generation;
+        let initial_breakpoints: Vec<u32> = tab.mongo_debug.breakpoints.iter().copied().collect();
+        let initial_watches: Vec<String> = tab.mongo_debug.watches.clone();
+
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tab.mongo_debug.session = Some(nightdb_core::mongo_debug::MongoDebugSessionHandle::new(
+            cmd_tx,
+            aborted.clone(),
+        ));
+
+        self.history.push(&connection, &sql);
+
+        // Forward debug events from the V8 worker thread to the UI event loop.
+        let ui_tx = self.tx.clone();
+        let ui_ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("nightdb-debug-fwd".into())
+            .spawn(move || {
+                while let Ok(event) = evt_rx.recv() {
+                    if ui_tx
+                        .send(AppEvent::MongoDebug {
+                            tab: id,
+                            generation,
+                            event,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ui_ctx.request_repaint();
+                }
+            })
+            .ok();
+
+        self.spawn(async move {
+            let result = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(mongo_driver) => {
+                    mongo_driver
+                        .debug_js_script(
+                            &sql,
+                            MAX_QUERY_ROWS,
+                            initial_breakpoints,
+                            initial_watches,
+                            cmd_rx,
+                            evt_tx,
+                            aborted,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                None => Err("MongoDB driver not available for debugging.".to_string()),
+            };
+            AppEvent::Script {
+                tab: id,
+                generation,
+                result,
+            }
+        });
+    }
+
+    /// Downloads the official portable Node.js (V8) binary with live progress updates.
+    pub fn start_v8_runtime_download(&mut self) {
+        let Some(ref mut dlg) = self.v8_runtime_dlg else {
+            return;
+        };
+        if dlg.downloading {
+            return;
+        }
+        dlg.downloading = true;
+        dlg.error = None;
+        dlg.downloaded = 0;
+        dlg.total = None;
+        dlg.status = "Connecting to nodejs.org…".to_string();
+        dlg.cancel_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let target_path = dlg.target_path.clone();
+        let cancel_flag = dlg.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+
+        std::thread::Builder::new()
+            .name("nightdb-v8-download".into())
+            .spawn(move || {
+                let res = download_portable_node(&target_path, &cancel_flag, &tx, &ctx);
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let _ = tx.send(AppEvent::V8DownloadFinished(res));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
     pub fn finish_query_tx(&mut self, id: u64, commit: bool) {
         let Some(tab) = self.query_mut(id) else {
             return;
@@ -1298,6 +1465,87 @@ impl NightDbApp {
                     generation,
                     result,
                 } => self.script_done(tab, generation, result),
+                AppEvent::MongoDebug {
+                    tab,
+                    generation,
+                    event,
+                } => {
+                    if let Some(q) = self.query_mut(tab)
+                        && q.generation == generation
+                    {
+                        use nightdb_core::mongo_debug::DebugEvent;
+                        match event {
+                            DebugEvent::Started { engine } => {
+                                q.mongo_debug.engine_name = Some(engine);
+                            }
+                            DebugEvent::Paused(state) => {
+                                q.mongo_debug.expanded_objects.clear();
+                                q.mongo_debug.paused = Some(state);
+                            }
+                            DebugEvent::Resumed => {
+                                q.mongo_debug.paused = None;
+                            }
+                            DebugEvent::ConsoleLog(line) => {
+                                q.console_logs.push(line);
+                            }
+                            DebugEvent::EvalResult {
+                                expression,
+                                result,
+                                ..
+                            } => {
+                                q.mongo_debug.console_history.push((expression, result));
+                            }
+                            DebugEvent::PropertiesResult {
+                                object_id,
+                                result: Ok(vars),
+                                ..
+                            } => {
+                                q.mongo_debug.expanded_objects.insert(object_id, vars);
+                            }
+                            DebugEvent::PropertiesResult { .. } => {}
+                            DebugEvent::JsonSerialized { result, .. } => match result {
+                                Ok(json) => {
+                                    self.ctx.copy_text(json);
+                                    self.toast(false, "Copied as JSON".to_string());
+                                }
+                                Err(e) => {
+                                    self.toast(true, format!("Copy as JSON failed: {e}"));
+                                }
+                            },
+                            DebugEvent::WatchesUpdated(watches) => {
+                                if let Some(ref mut paused) = q.mongo_debug.paused {
+                                    paused.watches = watches;
+                                }
+                            }
+                        }
+                    }
+                }
+                AppEvent::V8DownloadProgress {
+                    downloaded,
+                    total,
+                    status,
+                } => {
+                    if let Some(ref mut dlg) = self.v8_runtime_dlg {
+                        dlg.downloaded = downloaded;
+                        dlg.total = total;
+                        dlg.status = status;
+                    }
+                }
+                AppEvent::V8DownloadFinished(res) => match res {
+                    Ok(path) => {
+                        nightdb_drivers::mongo_v8::set_managed_node_path(path);
+                        if let Some(dlg) = self.v8_runtime_dlg.take() {
+                            self.toast(false, "V8 runtime installed.".to_string());
+                            self.debug_mongo_query(dlg.pending_tab_id, dlg.pending_sql);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ref mut dlg) = self.v8_runtime_dlg {
+                            dlg.downloading = false;
+                            dlg.error = Some(e);
+                        }
+                    }
+                },
                 AppEvent::TxStarted {
                     tab,
                     generation,
@@ -1982,6 +2230,8 @@ impl NightDbApp {
         if tab.generation != generation {
             return;
         }
+        tab.mongo_debug.session = None;
+        tab.mongo_debug.paused = None;
         let elapsed = tab
             .running
             .take()
@@ -3426,4 +3676,126 @@ fn format_maintenance_results(
         }
     }
     out
+}
+
+fn download_portable_node(
+    target_path: &std::path::Path,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: &std::sync::mpsc::Sender<AppEvent>,
+    ctx: &egui::Context,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_path, cancel_flag, tx, ctx);
+        return Err(
+            "Automatic download is only supported on Windows. Please install Node.js via your package manager."
+                .to_string(),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        const NODE_URL: &str = "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip";
+
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| "Invalid V8 runtime destination path".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+
+        let zip_path = parent.join("node-download.zip.tmp");
+        let exe_tmp = parent.join("node.exe.tmp");
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_file(&exe_tmp);
+
+        let resp = ureq::get(NODE_URL)
+            .call()
+            .map_err(|e| format!("Download request failed: {e}"))?;
+
+        let total = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let mut reader = resp.into_body().into_reader();
+        let mut zip_file = std::fs::File::create(&zip_path)
+            .map_err(|e| format!("Failed to create temp archive: {e}"))?;
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded: u64 = 0;
+        let mut last_reported: u64 = 0;
+
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                drop(zip_file);
+                let _ = std::fs::remove_file(&zip_path);
+                return Err("Download cancelled".to_string());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Download read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            zip_file
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed to write archive: {e}"))?;
+            downloaded += n as u64;
+            if downloaded - last_reported >= 128 * 1024 || total == Some(downloaded) {
+                last_reported = downloaded;
+                let _ = tx.send(AppEvent::V8DownloadProgress {
+                    downloaded,
+                    total,
+                    status: "Downloading portable Node.js v22.14.0…".to_string(),
+                });
+                ctx.request_repaint();
+            }
+        }
+        drop(zip_file);
+
+        let _ = tx.send(AppEvent::V8DownloadProgress {
+            downloaded,
+            total,
+            status: "Extracting node.exe…".to_string(),
+        });
+        ctx.request_repaint();
+
+        let archive_file = std::fs::File::open(&zip_path)
+            .map_err(|e| format!("Failed to open downloaded archive: {e}"))?;
+        let mut archive = zip::ZipArchive::new(archive_file)
+            .map_err(|e| format!("Invalid zip archive: {e}"))?;
+
+        let mut found = false;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Zip read error: {e}"))?;
+            if entry.name().ends_with("/node.exe") {
+                let mut out_file = std::fs::File::create(&exe_tmp)
+                    .map_err(|e| format!("Failed to create node.exe: {e}"))?;
+                std::io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("Failed to extract node.exe: {e}"))?;
+                found = true;
+                break;
+            }
+        }
+        drop(archive);
+        let _ = std::fs::remove_file(&zip_path);
+
+        if !found {
+            let _ = std::fs::remove_file(&exe_tmp);
+            return Err("node.exe not found inside downloaded archive".to_string());
+        }
+
+        if target_path.exists() {
+            let _ = std::fs::remove_file(target_path);
+        }
+        std::fs::rename(&exe_tmp, target_path)
+            .map_err(|e| format!("Failed to finalize node.exe: {e}"))?;
+
+        Ok(target_path.to_path_buf())
+    }
 }
