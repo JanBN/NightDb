@@ -2,7 +2,9 @@
 
 const vm = require("vm");
 const net = require("net");
+const path = require("path");
 const crypto = require("crypto");
+const { createRequire } = require("module");
 const { Worker, isMainThread, parentPort, workerData } = require("worker_threads");
 
 if (!isMainThread) {
@@ -130,7 +132,27 @@ if (!isMainThread) {
         return ts + rnd;
     }
 
+    const userScriptFilename = path.join(process.cwd(), "nightdb_query.js");
+    const userRequire = createRequire(userScriptFilename);
+
     const sandbox = {
+        require: userRequire,
+        __filename: userScriptFilename,
+        __dirname: process.cwd(),
+        Buffer,
+        process,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        setImmediate,
+        clearImmediate,
+        queueMicrotask,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        ...(typeof globalThis.fetch === "function" ? { fetch: globalThis.fetch } : {}),
         ObjectId(hex) {
             return { $oid: hex !== undefined ? String(hex) : randomObjectIdHex() };
         },
@@ -280,6 +302,7 @@ if (!isMainThread) {
                 });
             }
 
+            globalThis.global = globalThis;
             globalThis.db = makeDb("");
         })();
     `;
@@ -292,27 +315,58 @@ if (!isMainThread) {
         vm.runInContext("debugger;", context, { filename: "__nightdb_entry.js" });
     }
 
-    try {
-        let val = vm.runInContext(userScript, context, {
-            filename: "nightdb_query.js",
-            lineOffset: 0,
-            columnOffset: 0,
-        });
-        if (val && typeof val === "object" && val.__nightdb_cursor) {
-            val = val.toArray();
+    function compileUserScript(source) {
+        try {
+            return new vm.Script(source, {
+                filename: "nightdb_query.js",
+                lineOffset: 0,
+                columnOffset: 0,
+            });
+        } catch (err) {
+            // Support top-level `await` by wrapping in an async IIFE when V8 rejects top-level await.
+            if (
+                err instanceof SyntaxError &&
+                /await is only valid in async/i.test(err.message)
+            ) {
+                const wrapped = `(async () => {\n${source}\n})()`;
+                return new vm.Script(wrapped, {
+                    filename: "nightdb_query.js",
+                    lineOffset: -1,
+                    columnOffset: 0,
+                });
+            }
+            throw err;
         }
-        const jsonVal = val === undefined ? null : JSON.parse(JSON.stringify(val));
-        bridgeCall({ type: "result", ok: true, value: jsonVal });
-        if (isDebug) {
-            try { require("inspector").close(); } catch (_) {}
-        }
-        process.exit(0);
-    } catch (err) {
-        const msg = err && err.stack ? String(err.stack) : String(err);
-        bridgeCall({ type: "result", ok: false, error: msg });
-        if (isDebug) {
-            try { require("inspector").close(); } catch (_) {}
-        }
-        process.exit(0);
     }
+
+    (async () => {
+        try {
+            const script = compileUserScript(userScript);
+            let val = script.runInContext(context);
+            if (
+                val &&
+                (typeof val === "object" || typeof val === "function") &&
+                typeof val.then === "function"
+            ) {
+                val = await val;
+            }
+            if (val && typeof val === "object" && val.__nightdb_cursor) {
+                val = val.toArray();
+            }
+            const serialized = val === undefined ? undefined : JSON.stringify(val);
+            const jsonVal = serialized === undefined ? null : JSON.parse(serialized);
+            bridgeCall({ type: "result", ok: true, value: jsonVal });
+            if (isDebug) {
+                try { require("inspector").close(); } catch (_) {}
+            }
+            process.exit(0);
+        } catch (err) {
+            const msg = err && err.stack ? String(err.stack) : String(err);
+            bridgeCall({ type: "result", ok: false, error: msg });
+            if (isDebug) {
+                try { require("inspector").close(); } catch (_) {}
+            }
+            process.exit(0);
+        }
+    })();
 }

@@ -1,0 +1,1309 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NightDB — 40 návrhov ikon (bez pozadia)</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #181b24;
+      --surface-hover: #202431;
+      --border: #2a2f40;
+      --text: #eef1f8;
+      --muted: #8b93a7;
+      --accent: #0ea5e9;
+    }
+    body.light {
+      --bg: #f1f4f9;
+      --surface: #ffffff;
+      --surface-hover: #f8fafc;
+      --border: #dce2ec;
+      --text: #141824;
+      --muted: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 28px 24px 64px;
+      transition: background 0.2s, color 0.2s;
+    }
+    header {
+      max-width: 1400px;
+      margin: 0 auto 22px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    h1 {
+      font-size: 1.55rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h1 span.badge {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(14, 165, 233, 0.16);
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button.btn {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    button.btn:hover { background: var(--surface-hover); border-color: var(--accent); }
+    button.btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .filters {
+      max-width: 1400px;
+      margin: 0 auto 24px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .grid {
+      max-width: 1400px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      cursor: pointer;
+      position: relative;
+      transition: transform 0.15s, border-color 0.15s, background 0.15s, box-shadow 0.15s;
+    }
+    .card:hover {
+      transform: translateY(-3px);
+      border-color: var(--accent);
+      background: var(--surface-hover);
+      box-shadow: 0 12px 28px rgba(0,0,0,0.22);
+    }
+    .card .num {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .card .cat-dot {
+      position: absolute;
+      top: 11px;
+      right: 11px;
+      font-size: 0.68rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(139, 147, 167, 0.12);
+      color: var(--muted);
+    }
+    .icon-box {
+      width: 96px;
+      height: 96px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 10px;
+    }
+    .icon-box svg { width: 100%; height: 100%; display: block; }
+    body.size-sm .icon-box { width: 24px; height: 24px; margin-top: 22px; margin-bottom: 12px; }
+    .card .name { font-size: 0.85rem; font-weight: 600; text-align: center; line-height: 1.25; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      max-width: 600px;
+      width: 100%;
+      padding: 26px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    .modal-title { font-size: 1.15rem; font-weight: 700; }
+    .close-btn { background: transparent; border: none; color: var(--muted); font-size: 1.5rem; cursor: pointer; line-height: 1; }
+    .preview-strip {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-around;
+      gap: 14px;
+      padding: 18px 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .preview-strip.dark-bg { background: #0f1117; color: #94a3b8; }
+    .preview-strip.light-bg { background: #f3f6fa; color: #475569; }
+    .preview-item { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 0.72rem; }
+    .modal-desc { font-size: 0.9rem; color: var(--muted); line-height: 1.5; margin: 14px 0 18px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NightDB — 140 návrhov ikon <span class="badge">čisté ikony bez pozadia</span></h1>
+      <p class="subtitle">Prepni na 24px pre reálny náhľad v lište Windows, alebo klikni na ikonu pre detail na svetlom aj tmavom pozadí.</p>
+    </div>
+    <div class="controls">
+      <button class="btn" id="themeBtn">☀️ Svetlé pozadie</button>
+      <button class="btn" id="sizeBtn">🔍 Veľkosť: 96px</button>
+    </div>
+  </header>
+
+  <div class="filters" id="filters">
+    <button class="btn active" data-cat="all">Všetky (140)</button>
+    <button class="btn" data-cat="3d">3D Valce (10)</button>
+    <button class="btn" data-cat="flat">Čisté / Flat (10)</button>
+    <button class="btn" data-cat="geo">Geometrické (10)</button>
+    <button class="btn" data-cat="sym">DB + Symbol (10)</button>
+    <button class="btn" data-cat="col">Farebné (20)</button>
+    <button class="btn" data-cat="shp">Tvarové (20)</button>
+    <button class="btn" data-cat="tech">Technické (20)</button>
+    <button class="btn" data-cat="art">Kreatívne (20)</button>
+    <button class="btn" data-cat="tb">Ultra-čitateľné 24px (20)</button>
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <div class="modal-backdrop" id="modalBackdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-title" id="modalTitle"></div>
+        <button class="close-btn" id="closeModal">&times;</button>
+      </div>
+      <div class="preview-strip dark-bg" id="previewDark"></div>
+      <div class="preview-strip light-bg" id="previewLight"></div>
+      <p class="modal-desc" id="modalDesc"></p>
+      <div class="modal-actions">
+        <button class="btn active" id="copyChoice">Skopírovať číslo návrhu</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function cyl3(id, cap, t1, t2, t3, stroke = null, sw = 0, extra = '') {
+      const st = stroke ? `stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"` : '';
+      return `
+        <g ${st}>
+          <path d="M 48 68 A 80 24 0 0 0 208 68 L 208 106 A 80 24 0 0 1 48 106 Z" fill="${t1}"/>
+          <path d="M 48 118 A 80 24 0 0 0 208 118 L 208 156 A 80 24 0 0 1 48 156 Z" fill="${t2}"/>
+          <path d="M 48 168 A 80 24 0 0 0 208 168 L 208 206 A 80 24 0 0 1 48 206 Z" fill="${t3}"/>
+          <ellipse cx="128" cy="54" rx="80" ry="24" fill="${cap}"/>
+        </g>${extra}`;
+    }
+
+    function solidCyl(id, bodyGrad, capFill, lineCol, lineW = 8, extra = '') {
+      return `
+        <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="${bodyGrad}"/>
+        <ellipse cx="128" cy="54" rx="82" ry="25" fill="${capFill}"/>
+        <path d="M 46 54 A 82 25 0 0 0 210 54 M 46 104 A 82 25 0 0 0 210 104 M 46 154 A 82 25 0 0 0 210 154" fill="none" stroke="${lineCol}" stroke-width="${lineW}" stroke-linecap="round"/>
+        <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="none" stroke="${lineCol}" stroke-width="${lineW}" stroke-linejoin="round"/>
+        ${extra}`;
+    }
+
+    const icons = [
+      // === 1..10: 3D VALCE ===
+      {
+        id: '01', cat: '3d', catLabel: '3D', name: 'Electric Blue 3D',
+        desc: 'Klasický 3D modrý valec s čistým ľavopravým tieňovaním a jasným vrchom.',
+        svg: `
+          <defs>
+            <linearGradient id="g01" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0284c7"/><stop offset="40%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0369a1"/></linearGradient>
+            <linearGradient id="c01" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#bae6fd"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+          </defs>
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="url(#g01)"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="url(#c01)"/>
+          <path d="M 46 54 A 82 25 0 0 0 210 54" fill="none" stroke="#e0f2fe" stroke-width="5" opacity="0.7"/>
+          <path d="M 46 104 A 82 25 0 0 0 210 104 M 46 154 A 82 25 0 0 0 210 154" fill="none" stroke="#082f49" stroke-width="8" stroke-linecap="round" opacity="0.55"/>`
+      },
+      {
+        id: '02', cat: '3d', catLabel: '3D', name: 'Cobalt Gloss',
+        desc: 'Sýty kobaltový valec s ostrým skleneným odleskom na vrchnom viečku.',
+        svg: `
+          <defs>
+            <linearGradient id="g02" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#1e40af"/><stop offset="35%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient>
+          </defs>
+          ${cyl3('02', '#93c5fd', 'url(#g02)', 'url(#g02)', 'url(#g02)')}
+          <ellipse cx="110" cy="48" rx="34" ry="8" fill="#ffffff" opacity="0.45"/>`
+      },
+      {
+        id: '03', cat: '3d', catLabel: '3D', name: 'Obsidian & Cyan Trim',
+        desc: 'Tmavý grafitový valec so žiariacimi azúrovými prstencami.',
+        svg: `
+          <defs><linearGradient id="g03" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0f172a"/><stop offset="45%" stop-color="#334155"/><stop offset="100%" stop-color="#020617"/></linearGradient></defs>
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="url(#g03)"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#1e293b" stroke="#38bdf8" stroke-width="8"/>
+          <path d="M 46 104 A 82 25 0 0 0 210 104 M 46 154 A 82 25 0 0 0 210 154" fill="none" stroke="#38bdf8" stroke-width="8" stroke-linecap="round"/>
+          <path d="M 46 202 A 82 25 0 0 0 210 202" fill="none" stroke="#0ea5e9" stroke-width="7" stroke-linecap="round"/>`
+      },
+      {
+        id: '04', cat: '3d', catLabel: '3D', name: 'Sapphire Stack',
+        desc: 'Tri samostatné 3D safírové disky s jemným priestorovým oddelením.',
+        svg: `
+          <defs><linearGradient id="g04" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0369a1"/><stop offset="40%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#075985"/></linearGradient></defs>
+          <path d="M 46 164 L 46 198 A 82 24 0 0 0 210 198 L 210 164 Z" fill="url(#g04)"/>
+          <ellipse cx="128" cy="164" rx="82" ry="24" fill="#38bdf8"/>
+          <path d="M 46 109 L 46 143 A 82 24 0 0 0 210 143 L 210 109 Z" fill="url(#g04)"/>
+          <ellipse cx="128" cy="109" rx="82" ry="24" fill="#7dd3fc"/>
+          <path d="M 46 54 L 46 88 A 82 24 0 0 0 210 88 L 210 54 Z" fill="url(#g04)"/>
+          <ellipse cx="128" cy="54" rx="82" ry="24" fill="#bae6fd"/>`
+      },
+      {
+        id: '05', cat: '3d', catLabel: '3D', name: 'Steel & Ice Blue',
+        desc: 'Brúsená oceľ so svetlomodrým jadrom — technický a profesionálny vzhľad.',
+        svg: `
+          <defs><linearGradient id="g05" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="40%" stop-color="#cbd5e1"/><stop offset="100%" stop-color="#334155"/></linearGradient></defs>
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="url(#g05)"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#e2e8f0"/>
+          <path d="M 46 104 A 82 25 0 0 0 210 104 M 46 154 A 82 25 0 0 0 210 154" fill="none" stroke="#0284c7" stroke-width="10" stroke-linecap="round"/>`
+      },
+      {
+        id: '06', cat: '3d', catLabel: '3D', name: 'Emerald 3D',
+        desc: 'Čistý smaragdový 3D valec (moderná zelená namiesto neónovej).',
+        svg: `
+          <defs><linearGradient id="g06" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#047857"/><stop offset="40%" stop-color="#10b981"/><stop offset="100%" stop-color="#065f46"/></linearGradient></defs>
+          ${cyl3('06', '#6ee7b7', 'url(#g06)', 'url(#g06)', 'url(#g06)')}`
+      },
+      {
+        id: '07', cat: '3d', catLabel: '3D', name: 'Amber Gold 3D',
+        desc: 'Teplý zlatý/jantárový valec s vysokým kontrastom na tmavej aj svetlej lište.',
+        svg: `
+          <defs><linearGradient id="g07" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#b45309"/><stop offset="40%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#92400e"/></linearGradient></defs>
+          ${cyl3('07', '#fde68a', 'url(#g07)', 'url(#g07)', 'url(#g07)')}`
+      },
+      {
+        id: '08', cat: '3d', catLabel: '3D', name: 'Indigo Violet 3D',
+        desc: 'Hlboké indigo s elektrickým fialovým vrchom.',
+        svg: `
+          <defs><linearGradient id="g08" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#4338ca"/><stop offset="40%" stop-color="#818cf8"/><stop offset="100%" stop-color="#312e81"/></linearGradient></defs>
+          ${cyl3('08', '#c7d2fe', 'url(#g08)', 'url(#g08)', 'url(#g08)')}`
+      },
+      {
+        id: '09', cat: '3d', catLabel: '3D', name: 'Coral Crimson 3D',
+        desc: 'Výrazná koralovo-červená databáza s čistým oddelením poschodí.',
+        svg: `
+          <defs><linearGradient id="g09" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#be123c"/><stop offset="40%" stop-color="#fb7185"/><stop offset="100%" stop-color="#9f1239"/></linearGradient></defs>
+          ${cyl3('09', '#fecdd3', 'url(#g09)', 'url(#g09)', 'url(#g09)')}`
+      },
+      {
+        id: '10', cat: '3d', catLabel: '3D', name: 'Platinum 3D',
+        desc: 'Elegantný strieborno-platinový valec s tmavými drážkami.',
+        svg: `
+          <defs><linearGradient id="g10" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#64748b"/><stop offset="40%" stop-color="#f1f5f9"/><stop offset="100%" stop-color="#475569"/></linearGradient></defs>
+          ${cyl3('10', '#ffffff', 'url(#g10)', 'url(#g10)', 'url(#g10)')}`
+      },
+
+      // === 11..20: CLEAN / FLAT ===
+      {
+        id: '11', cat: 'flat', catLabel: 'Flat', name: 'Clean Azure Discs',
+        desc: 'Minimalistické plné azúrové poschodia — maximálna čitateľnosť na 16px.',
+        svg: cyl3('11', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7')
+      },
+      {
+        id: '12', cat: 'flat', catLabel: 'Flat', name: 'Bold 2-Tier Chunky',
+        desc: 'Hrubší 2-poschodový valec — na malej lište je ešte výraznejší než 3-poschodový.',
+        svg: `
+          <ellipse cx="128" cy="64" rx="84" ry="26" fill="#7dd3fc"/>
+          <path d="M 44 82 A 84 26 0 0 0 212 82 L 212 132 A 84 26 0 0 1 44 132 Z" fill="#0ea5e9"/>
+          <path d="M 44 152 A 84 26 0 0 0 212 152 L 212 202 A 84 26 0 0 1 44 202 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '13', cat: 'flat', catLabel: 'Flat', name: 'Crisp Vector Stroke',
+        desc: 'Moderná vektorová línia v elektrickej modrej (štýl Lucide/Tabler).',
+        svg: `
+          <ellipse cx="128" cy="54" rx="78" ry="24" fill="#0ea5e9" fill-opacity="0.16" stroke="#0ea5e9" stroke-width="14"/>
+          <path d="M 50 54 L 50 202 A 78 24 0 0 0 206 202 L 206 54" fill="#0ea5e9" fill-opacity="0.12" stroke="#0ea5e9" stroke-width="14" stroke-linejoin="round"/>
+          <path d="M 50 104 A 78 24 0 0 0 206 104 M 50 154 A 78 24 0 0 0 206 154" fill="none" stroke="#0ea5e9" stroke-width="14"/>`
+      },
+      {
+        id: '14', cat: 'flat', catLabel: 'Flat', name: 'Classic Navy & Sky',
+        desc: 'Štýl pôvodnej predlohy — tmavomodrá linka + svetlomodrá výplň.',
+        svg: solidCyl('14', '#93c5fd', '#bae6fd', '#1e3a8a', 11)
+      },
+      {
+        id: '15', cat: 'flat', catLabel: 'Flat', name: 'Slate & Teal Duotone',
+        desc: 'Tmavá bridlica s jasným tyrkysovým vrchom.',
+        svg: cyl3('15', '#2dd4bf', '#334155', '#1e293b', '#0f172a')
+      },
+      {
+        id: '16', cat: 'flat', catLabel: 'Flat', name: 'Floating Isometric Discs',
+        desc: 'Tri vznášajúce sa modré disky — ľahký moderný tvar.',
+        svg: `
+          <ellipse cx="128" cy="186" rx="82" ry="26" fill="#0284c7"/>
+          <ellipse cx="128" cy="176" rx="82" ry="26" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="130" rx="82" ry="26" fill="#0284c7"/>
+          <ellipse cx="128" cy="120" rx="82" ry="26" fill="#38bdf8"/>
+          <ellipse cx="128" cy="74" rx="82" ry="26" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="64" rx="82" ry="26" fill="#7dd3fc"/>`
+      },
+      {
+        id: '17', cat: 'flat', catLabel: 'Flat', name: 'Nordic Blue Flat',
+        desc: 'Čisté severské odtiene modrej bez rušivých detailov.',
+        svg: cyl3('17', '#93c5fd', '#60a5fa', '#3b82f6', '#2563eb')
+      },
+      {
+        id: '18', cat: 'flat', catLabel: 'Flat', name: 'Rust Cap & Charcoal',
+        desc: 'Antracitové telo s Rust oranžovým vrchom — ladí s NightGit.',
+        svg: cyl3('18', '#fb923c', '#3f3f46', '#27272a', '#18181b')
+      },
+      {
+        id: '19', cat: 'flat', catLabel: 'Flat', name: 'Mint Teal Flat',
+        desc: 'Svieža mätovo-tyrkysová plochá ikona.',
+        svg: cyl3('19', '#99f6e4', '#2dd4bf', '#14b8a6', '#0d9488')
+      },
+      {
+        id: '20', cat: 'flat', catLabel: 'Flat', name: 'Ink Outline + Cyan',
+        desc: 'Kontrastný tmavý obrys (#0F172A) s jasnou azúrovou — viditeľná vždy.',
+        svg: solidCyl('20', '#0ea5e9', '#7dd3fc', '#0f172a', 11)
+      },
+
+      // === 21..30: GEOMETRIC / EFFECTS ===
+      {
+        id: '21', cat: 'geo', catLabel: 'Geo', name: 'Hexagon Data Prism',
+        desc: 'Šesťuholníkový 3-vrstvový dátový hranol v elektrickej modrej.',
+        svg: `
+          <polygon points="128,22 216,66 128,110 40,66" fill="#7dd3fc"/>
+          <polygon points="40,80 128,124 216,80 216,112 128,156 40,112" fill="#38bdf8"/>
+          <polygon points="40,126 128,170 216,126 216,158 128,202 40,158" fill="#0ea5e9"/>
+          <polygon points="40,172 128,216 216,172 216,204 128,244 40,204" fill="#0284c7"/>`
+      },
+      {
+        id: '22', cat: 'geo', catLabel: 'Geo', name: 'Isometric Cube Stack',
+        desc: 'Tri izometrické dátové dosky nad sebou.',
+        svg: `
+          <g stroke-linejoin="round">
+            <polygon points="128,26 214,68 128,110 42,68" fill="#7dd3fc"/>
+            <polygon points="42,68 128,110 128,136 42,94" fill="#0ea5e9"/>
+            <polygon points="214,68 128,110 128,136 214,94" fill="#0284c7"/>
+            <polygon points="42,116 128,158 128,184 42,142" fill="#38bdf8"/>
+            <polygon points="214,116 128,158 128,184 214,142" fill="#0369a1"/>
+            <polygon points="42,164 128,206 128,232 42,190" fill="#0ea5e9"/>
+            <polygon points="214,164 128,206 128,232 214,190" fill="#075985"/>
+          </g>`
+      },
+      {
+        id: '23', cat: 'geo', catLabel: 'Geo', name: 'Split-Lit Cylinder',
+        desc: 'Ostré polené svetlo (ľavá strana svetlá, pravá tmavšia) pre silnú siluetu.',
+        svg: `
+          <ellipse cx="128" cy="54" rx="80" ry="24" fill="#7dd3fc"/>
+          <path d="M 48 68 A 80 24 0 0 0 128 92 L 128 228 A 80 24 0 0 1 48 204 Z" fill="#38bdf8"/>
+          <path d="M 128 92 A 80 24 0 0 0 208 68 L 208 204 A 80 24 0 0 1 128 228 Z" fill="#0284c7"/>
+          <path d="M 48 114 A 80 24 0 0 0 208 114 M 48 160 A 80 24 0 0 0 208 160" fill="none" stroke="#082f49" stroke-width="9"/>`
+      },
+      {
+        id: '24', cat: 'geo', catLabel: 'Geo', name: 'Pill Server Stack',
+        desc: 'Tri zaoblené dátové moduly s indikátormi.',
+        svg: `
+          <rect x="34" y="34" width="188" height="54" rx="27" fill="#38bdf8"/>
+          <circle cx="70" cy="61" r="9" fill="#e0f2fe"/>
+          <rect x="34" y="101" width="188" height="54" rx="27" fill="#0ea5e9"/>
+          <circle cx="70" cy="128" r="9" fill="#bae6fd"/>
+          <rect x="34" y="168" width="188" height="54" rx="27" fill="#0284c7"/>
+          <circle cx="70" cy="195" r="9" fill="#7dd3fc"/>`
+      },
+      {
+        id: '25', cat: 'geo', catLabel: 'Geo', name: 'Neon Wireframe DB',
+        desc: 'Tmavé jadro s ostrým neónovo-azúrovým vektorovým obrysom.',
+        svg: `
+          <path d="M 48 56 A 80 24 0 0 1 208 56 L 208 200 A 80 24 0 0 1 48 200 Z" fill="#090d16"/>
+          <ellipse cx="128" cy="56" rx="80" ry="24" fill="#0f172a" stroke="#38bdf8" stroke-width="9"/>
+          <path d="M 48 56 L 48 200 A 80 24 0 0 0 208 200 L 208 56" fill="none" stroke="#38bdf8" stroke-width="9"/>
+          <path d="M 48 104 A 80 24 0 0 0 208 104 M 48 152 A 80 24 0 0 0 208 152" fill="none" stroke="#0ea5e9" stroke-width="8"/>`
+      },
+      {
+        id: '26', cat: 'geo', catLabel: 'Geo', name: 'Chrome & Blue Core',
+        desc: 'Strieborný vrch a spodok so žiariacim modrým stredom.',
+        svg: cyl3('26', '#f8fafc', '#cbd5e1', '#0ea5e9', '#94a3b8')
+      },
+      {
+        id: '27', cat: 'geo', catLabel: 'Geo', name: 'Glass Plates Stack',
+        desc: 'Tri priesvitné ľadovomodré vrstvy s jasným bielym lemom.',
+        svg: `
+          <ellipse cx="128" cy="184" rx="82" ry="26" fill="#0284c7" fill-opacity="0.85" stroke="#7dd3fc" stroke-width="4"/>
+          <ellipse cx="128" cy="128" rx="82" ry="26" fill="#0ea5e9" fill-opacity="0.85" stroke="#bae6fd" stroke-width="4"/>
+          <ellipse cx="128" cy="72" rx="82" ry="26" fill="#38bdf8" fill-opacity="0.92" stroke="#ffffff" stroke-width="4"/>`
+      },
+      {
+        id: '28', cat: 'geo', catLabel: 'Geo', name: 'Ringed Drum',
+        desc: 'Kompaktný dátový valec s dvoma výraznými svetlými prstencami.',
+        svg: `
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="#0369a1"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#38bdf8"/>
+          <path d="M 46 106 A 82 25 0 0 0 210 106 M 46 156 A 82 25 0 0 0 210 156" fill="none" stroke="#bae6fd" stroke-width="11" stroke-linecap="round"/>`
+      },
+      {
+        id: '29', cat: 'geo', catLabel: 'Geo', name: 'Soft 3D Gradient Pill',
+        desc: 'Hladký moderný valec bez tvrdých čiar, s jemnými drážkami.',
+        svg: `
+          <defs><linearGradient id="g29" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs>
+          <path d="M 48 56 A 80 24 0 0 1 208 56 L 208 200 A 80 24 0 0 1 48 200 Z" fill="url(#g29)"/>
+          <ellipse cx="128" cy="56" rx="80" ry="24" fill="#7dd3fc"/>
+          <path d="M 48 106 A 80 24 0 0 0 208 106 M 48 154 A 80 24 0 0 0 208 154" fill="none" stroke="#0c4a6e" stroke-width="7" opacity="0.5"/>`
+      },
+      {
+        id: '30', cat: 'geo', catLabel: 'Geo', name: 'Diamond-Cut Cylinder',
+        desc: 'Fazetovaný valec s ostrými geometrickými odleskami.',
+        svg: `
+          <polygon points="128,28 208,54 128,80 48,54" fill="#bae6fd"/>
+          <polygon points="48,54 90,70 90,214 48,198" fill="#38bdf8"/>
+          <polygon points="90,70 128,80 128,226 90,214" fill="#0ea5e9"/>
+          <polygon points="128,80 166,70 166,214 128,226" fill="#0284c7"/>
+          <polygon points="166,70 208,54 208,198 166,214" fill="#0369a1"/>
+          <path d="M 48 106 L 128 130 L 208 106 M 48 154 L 128 178 L 208 154" fill="none" stroke="#082f49" stroke-width="7" opacity="0.5"/>`
+      },
+
+      // === 31..40: DB + SYMBOL ===
+      {
+        id: '31', cat: 'sym', catLabel: 'Symbol', name: 'DB + Lightning (Speed)',
+        desc: 'Modrá databáza so zlatým bleskom — rýchlosť Rustu.',
+        svg: cyl3('31', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <polygon points="178,108 140,164 168,164 152,226 212,150 180,150" fill="#facc15" stroke="#0f172a" stroke-width="7" stroke-linejoin="round"/>`
+      },
+      {
+        id: '32', cat: 'sym', catLabel: 'Symbol', name: 'DB + Query Lens',
+        desc: 'Modrá databáza s lupou pre vyhľadávanie a dotazy.',
+        svg: cyl3('32', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="176" cy="176" r="32" fill="#0f172a" stroke="#f8fafc" stroke-width="10"/>
+          <circle cx="176" cy="176" r="22" fill="#38bdf8" fill-opacity="0.35"/>
+          <line x1="198" y1="198" x2="226" y2="226" stroke="#f8fafc" stroke-width="14" stroke-linecap="round"/>`
+      },
+      {
+        id: '33', cat: 'sym', catLabel: 'Symbol', name: 'DB + Engine Gear',
+        desc: 'Databázový engine s ozubeným kolesom.',
+        svg: cyl3('33', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="34" fill="#1e293b" stroke="#e2e8f0" stroke-width="10" stroke-dasharray="14 8"/>
+          <circle cx="184" cy="184" r="14" fill="#38bdf8"/>`
+      },
+      {
+        id: '34', cat: 'sym', catLabel: 'Symbol', name: 'DB + Verified Check',
+        desc: 'Modrá databáza so smaragdovou fajkou bezpečia.',
+        svg: cyl3('34', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="186" cy="186" r="36" fill="#10b981" stroke="#0f172a" stroke-width="7"/>
+          <path d="M 168 186 L 181 199 L 206 172" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '35', cat: 'sym', catLabel: 'Symbol', name: 'DB + Status LEDs',
+        desc: 'Tmavo-modrý valec so svietiacimi stavovými diódami.',
+        svg: cyl3('35', '#38bdf8', '#0284c7', '#0369a1', '#075985') + `
+          <circle cx="80" cy="92" r="8" fill="#4ade80"/>
+          <circle cx="80" cy="142" r="8" fill="#4ade80"/>
+          <circle cx="80" cy="192" r="8" fill="#facc15"/>`
+      },
+      {
+        id: '36', cat: 'sym', catLabel: 'Symbol', name: 'DB + SQL Code',
+        desc: 'Modrá databáza s bielym symbolom kódu / SQL.',
+        svg: cyl3('36', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 172 172 L 160 184 L 172 196 M 196 172 L 208 184 L 196 196" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '37', cat: 'sym', catLabel: 'Symbol', name: 'DB + Sync',
+        desc: 'Databáza so synchronizačnými šípkami.',
+        svg: cyl3('37', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="36" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 168 178 A 18 18 0 0 1 200 178 M 200 190 A 18 18 0 0 1 168 190" fill="none" stroke="#38bdf8" stroke-width="7" stroke-linecap="round"/>`
+      },
+      {
+        id: '38', cat: 'sym', catLabel: 'Symbol', name: 'DB + Primary Key',
+        desc: 'Modrá databáza so zlatým kľúčom.',
+        svg: cyl3('38', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="170" cy="176" r="20" fill="#facc15" stroke="#0f172a" stroke-width="6"/>
+          <circle cx="170" cy="176" r="7" fill="#0f172a"/>
+          <path d="M 188 184 L 222 204 L 214 218 M 204 194 L 196 208" fill="none" stroke="#facc15" stroke-width="10" stroke-linecap="round"/>`
+      },
+      {
+        id: '39', cat: 'sym', catLabel: 'Symbol', name: 'Dual DB Cluster',
+        desc: 'Dva prekrývajúce sa modré valce — multi-databázový klient.',
+        svg: `
+          <g transform="translate(-22,-14) scale(0.84)">
+            ${cyl3('39a', '#38bdf8', '#0284c7', '#0369a1', '#075985')}
+          </g>
+          <g transform="translate(54,48) scale(0.84)">
+            ${cyl3('39b', '#bae6fd', '#38bdf8', '#0ea5e9', '#0284c7', '#0f1117', 6)}
+          </g>`
+      },
+      {
+        id: '40', cat: 'sym', catLabel: 'Symbol', name: 'DB + Sparkle',
+        desc: 'Moderná modrá databáza s jasnou iskrou v rohu.',
+        svg: cyl3('40', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <path d="M 188 134 L 196 164 L 226 172 L 196 180 L 188 210 L 180 180 L 150 172 L 180 164 Z" fill="#fef08a" stroke="#0f172a" stroke-width="5" stroke-linejoin="round"/>`
+      },
+
+      // === 41..60: FAREBNÉ VARIÁCIE ===
+      ...[
+        ['41', 'Ocean Teal', '#5eead4', '#14b8a6', '#0d9488', '#0f766e'],
+        ['42', 'Deep Navy', '#60a5fa', '#2563eb', '#1d4ed8', '#1e3a8a'],
+        ['43', 'Sunset Orange', '#fed7aa', '#fb923c', '#f97316', '#c2410c'],
+        ['44', 'Ruby Red', '#fda4af', '#f43f5e', '#e11d48', '#9f1239'],
+        ['45', 'Lime Leaf', '#bef264', '#84cc16', '#65a30d', '#4d7c0f'],
+        ['46', 'Rose Gold', '#fecdd3', '#fda4af', '#fb7185', '#be123c'],
+        ['47', 'Bronze Copper', '#fdba74', '#ea580c', '#c2410c', '#7c2d12'],
+        ['48', 'Turquoise Ice', '#a5f3fc', '#22d3ee', '#06b6d4', '#0e7490'],
+        ['49', 'Royal Purple', '#d8b4fe', '#a855f7', '#9333ea', '#6b21a8'],
+        ['50', 'Midnight Sky', '#93c5fd', '#3b82f6', '#1e40af', '#172554'],
+        ['51', 'Warm Peach', '#ffedd5', '#fdba74', '#fb923c', '#ea580c'],
+        ['52', 'Forest Pine', '#86efac', '#22c55e', '#16a34a', '#166534'],
+        ['53', 'Magenta Pulse', '#f5d0fe', '#e879f9', '#d946ef', '#a21caf'],
+        ['54', 'Slate & Gold', '#fde047', '#475569', '#334155', '#1e293b'],
+        ['55', 'Carbon & Orange', '#f97316', '#27272a', '#18181b', '#09090b'],
+        ['56', 'Carbon & Emerald', '#10b981', '#27272a', '#18181b', '#09090b'],
+        ['57', 'Carbon & Violet', '#a855f7', '#27272a', '#18181b', '#09090b'],
+        ['58', 'Carbon & Crimson', '#f43f5e', '#27272a', '#18181b', '#09090b'],
+        ['59', 'Electric Lime & Ink', '#a3e635', '#1e293b', '#0f172a', '#020617'],
+        ['60', 'Arctic White & Blue', '#ffffff', '#7dd3fc', '#38bdf8', '#0284c7']
+      ].map(([id, name, cap, t1, t2, t3]) => ({
+        id, cat: 'col', catLabel: 'Farba', name,
+        desc: `Farebná variácia ${name} na čistom 3-poschodovom valci.`,
+        svg: cyl3(id, cap, t1, t2, t3)
+      })),
+
+      // === 61..80: TVAROVÉ VARIÁCIE ===
+      {
+        id: '61', cat: 'shp', catLabel: 'Tvar', name: 'Wide Squat Cylinder',
+        desc: 'Široký kompaktný valec zaberajúci celú šírku ikony.',
+        svg: `
+          <ellipse cx="128" cy="70" rx="106" ry="28" fill="#7dd3fc"/>
+          <path d="M 22 84 A 106 28 0 0 0 234 84 L 234 126 A 106 28 0 0 1 22 126 Z" fill="#38bdf8"/>
+          <path d="M 22 140 A 106 28 0 0 0 234 140 L 234 182 A 106 28 0 0 1 22 182 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '62', cat: 'shp', catLabel: 'Tvar', name: 'Tall Slim Cylinder',
+        desc: 'Štíhly vysoký serverový valec.',
+        svg: `
+          <ellipse cx="128" cy="40" rx="58" ry="18" fill="#7dd3fc"/>
+          <path d="M 70 52 A 58 18 0 0 0 186 52 L 186 98 A 58 18 0 0 1 70 98 Z" fill="#38bdf8"/>
+          <path d="M 70 110 A 58 18 0 0 0 186 110 L 186 156 A 58 18 0 0 1 70 156 Z" fill="#0ea5e9"/>
+          <path d="M 70 168 A 58 18 0 0 0 186 168 L 186 214 A 58 18 0 0 1 70 214 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '63', cat: 'shp', catLabel: 'Tvar', name: '4-Tier Tall Stack',
+        desc: 'Štyri hustejšie modré poschodia pre veľké databázy.',
+        svg: `
+          <ellipse cx="128" cy="42" rx="78" ry="20" fill="#bae6fd"/>
+          <path d="M 50 52 A 78 20 0 0 0 206 52 L 206 82 A 78 20 0 0 1 50 82 Z" fill="#7dd3fc"/>
+          <path d="M 50 92 A 78 20 0 0 0 206 92 L 206 122 A 78 20 0 0 1 50 122 Z" fill="#38bdf8"/>
+          <path d="M 50 132 A 78 20 0 0 0 206 132 L 206 162 A 78 20 0 0 1 50 162 Z" fill="#0ea5e9"/>
+          <path d="M 50 172 A 78 20 0 0 0 206 172 L 206 202 A 78 20 0 0 1 50 202 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '64', cat: 'shp', catLabel: 'Tvar', name: '5-Tier Micro Stack',
+        desc: 'Päť jemných dátových vrstiev.',
+        svg: `
+          <ellipse cx="128" cy="36" rx="74" ry="18" fill="#bae6fd"/>
+          <path d="M 54 45 A 74 18 0 0 0 202 45 L 202 70 A 74 18 0 0 1 54 70 Z" fill="#7dd3fc"/>
+          <path d="M 54 79 A 74 18 0 0 0 202 79 L 202 104 A 74 18 0 0 1 54 104 Z" fill="#38bdf8"/>
+          <path d="M 54 113 A 74 18 0 0 0 202 113 L 202 138 A 74 18 0 0 1 54 138 Z" fill="#0ea5e9"/>
+          <path d="M 54 147 A 74 18 0 0 0 202 147 L 202 172 A 74 18 0 0 1 54 172 Z" fill="#0284c7"/>
+          <path d="M 54 181 A 74 18 0 0 0 202 181 L 202 206 A 74 18 0 0 1 54 206 Z" fill="#0369a1"/>`
+      },
+      {
+        id: '65', cat: 'shp', catLabel: 'Tvar', name: 'Concentric Ring Top',
+        desc: 'Valec s vyrezaným vnútorným prstencom na vrchnom viečku.',
+        svg: cyl3('65', '#38bdf8', '#0ea5e9', '#0284c7', '#0369a1') + `
+          <ellipse cx="128" cy="54" rx="44" ry="12" fill="#0f172a"/>
+          <ellipse cx="128" cy="54" rx="22" ry="6" fill="#bae6fd"/>`
+      },
+      {
+        id: '66', cat: 'shp', catLabel: 'Tvar', name: 'Tapered Funnel DB',
+        desc: 'Zužujúci sa 3-vrstvový tvar (široký vrch, užší spodok).',
+        svg: `
+          <ellipse cx="128" cy="52" rx="92" ry="24" fill="#7dd3fc"/>
+          <path d="M 36 66 A 92 24 0 0 0 220 66 L 206 106 A 78 21 0 0 1 50 106 Z" fill="#38bdf8"/>
+          <path d="M 50 118 A 78 21 0 0 0 206 118 L 192 156 A 64 18 0 0 1 64 156 Z" fill="#0ea5e9"/>
+          <path d="M 64 168 A 64 18 0 0 0 192 168 L 180 204 A 52 15 0 0 1 76 204 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '67', cat: 'shp', catLabel: 'Tvar', name: 'Stepped Pyramid Discs',
+        desc: 'Rozširujúca sa pyramída diskov (úzky vrch, široká základňa).',
+        svg: `
+          <ellipse cx="128" cy="52" rx="52" ry="16" fill="#bae6fd"/>
+          <path d="M 76 62 A 52 16 0 0 0 180 62 L 194 102 A 66 20 0 0 1 62 102 Z" fill="#38bdf8"/>
+          <path d="M 62 114 A 66 20 0 0 0 194 114 L 208 154 A 80 23 0 0 1 48 154 Z" fill="#0ea5e9"/>
+          <path d="M 48 166 A 80 23 0 0 0 208 166 L 222 206 A 94 26 0 0 1 34 206 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '68', cat: 'shp', catLabel: 'Tvar', name: 'Staggered Offset Discs',
+        desc: 'Mierne posunuté disky pre dynamický 3D efekt.',
+        svg: `
+          <ellipse cx="116" cy="64" rx="74" ry="22" fill="#7dd3fc"/>
+          <path d="M 42 76 A 74 22 0 0 0 190 76 L 190 106 A 74 22 0 0 1 42 106 Z" fill="#38bdf8"/>
+          <ellipse cx="140" cy="126" rx="74" ry="22" fill="#38bdf8"/>
+          <path d="M 66 138 A 74 22 0 0 0 214 138 L 214 168 A 74 22 0 0 1 66 168 Z" fill="#0ea5e9"/>
+          <ellipse cx="116" cy="186" rx="74" ry="22" fill="#0ea5e9"/>
+          <path d="M 42 198 A 74 22 0 0 0 190 198 L 190 226 A 74 22 0 0 1 42 226 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '69', cat: 'shp', catLabel: 'Tvar', name: 'Cutaway Core DB',
+        desc: 'Valec s výrezom ukazujúcim svetlé vnútorné dátové jadro.',
+        svg: `
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="#0284c7"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#38bdf8"/>
+          <path d="M 128 79 L 128 227 A 82 25 0 0 0 210 202 L 210 54 A 82 25 0 0 1 128 79 Z" fill="#0f172a"/>
+          <path d="M 128 96 L 194 74 L 194 104 L 128 126 Z M 128 142 L 194 120 L 194 150 L 128 172 Z" fill="#38bdf8"/>`
+      },
+      {
+        id: '70', cat: 'shp', catLabel: 'Tvar', name: 'Hollow Ring Stack',
+        desc: 'Tri otvorené prstence bez výplne — ľahký vzdušný dizajn.',
+        svg: `
+          <g fill="none" stroke-width="14">
+            <ellipse cx="128" cy="64" rx="78" ry="24" stroke="#7dd3fc"/>
+            <ellipse cx="128" cy="128" rx="78" ry="24" stroke="#38bdf8"/>
+            <ellipse cx="128" cy="192" rx="78" ry="24" stroke="#0284c7"/>
+          </g>`
+      },
+      {
+        id: '71', cat: 'shp', catLabel: 'Tvar', name: 'Minimal 3-Arcs Only',
+        desc: 'Iba štyri čisté modré oblúky bez bočných stien.',
+        svg: `
+          <g fill="none" stroke-width="18" stroke-linecap="round">
+            <ellipse cx="128" cy="56" rx="78" ry="24" stroke="#7dd3fc"/>
+            <path d="M 50 108 A 78 24 0 0 0 206 108" stroke="#38bdf8"/>
+            <path d="M 50 156 A 78 24 0 0 0 206 156" stroke="#0ea5e9"/>
+            <path d="M 50 204 A 78 24 0 0 0 206 204" stroke="#0284c7"/>
+          </g>`
+      },
+      {
+        id: '72', cat: 'shp', catLabel: 'Tvar', name: 'Split-Half DB',
+        desc: 'Rozdelený valec so zvislou medzerou v strede.',
+        svg: `
+          <path d="M 46 54 A 82 25 0 0 1 122 29 L 122 226 A 82 25 0 0 1 46 202 Z" fill="#38bdf8"/>
+          <path d="M 134 29 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 134 226 Z" fill="#0284c7"/>
+          <path d="M 46 104 A 82 25 0 0 0 122 128 M 46 154 A 82 25 0 0 0 122 178" fill="none" stroke="#082f49" stroke-width="9"/>
+          <path d="M 134 128 A 82 25 0 0 0 210 104 M 134 178 A 82 25 0 0 0 210 154" fill="none" stroke="#bae6fd" stroke-width="9"/>`
+      },
+      {
+        id: '73', cat: 'shp', catLabel: 'Tvar', name: 'Ribbed Server Drum',
+        desc: 'Rebrovaný priemyselný valec s ostrými drážkami.',
+        svg: `
+          <ellipse cx="128" cy="52" rx="82" ry="24" fill="#bae6fd"/>
+          <path d="M 46 62 A 82 24 0 0 0 210 62 L 210 86 A 82 24 0 0 1 46 86 Z" fill="#38bdf8"/>
+          <path d="M 46 96 A 82 24 0 0 0 210 96 L 210 120 A 82 24 0 0 1 46 120 Z" fill="#0ea5e9"/>
+          <path d="M 46 130 A 82 24 0 0 0 210 130 L 210 154 A 82 24 0 0 1 46 154 Z" fill="#0284c7"/>
+          <path d="M 46 164 A 82 24 0 0 0 210 164 L 210 198 A 82 24 0 0 1 46 198 Z" fill="#0369a1"/>`
+      },
+      {
+        id: '74', cat: 'shp', catLabel: 'Tvar', name: 'Capsule Top DB',
+        desc: 'Zaoblená kupolovitá horná časť valca.',
+        svg: `
+          <path d="M 48 96 C 48 24 208 24 208 96 L 208 196 A 80 26 0 0 1 48 196 Z" fill="#0ea5e9"/>
+          <path d="M 48 100 A 80 24 0 0 0 208 100 M 48 148 A 80 24 0 0 0 208 148" fill="none" stroke="#082f49" stroke-width="10"/>
+          <ellipse cx="106" cy="60" rx="28" ry="12" fill="#bae6fd" opacity="0.65"/>`
+      },
+      {
+        id: '75', cat: 'shp', catLabel: 'Tvar', name: 'Coin-Stack Slanted',
+        desc: 'Šikmo perspektívne poskladané dátové disky.',
+        svg: `
+          <ellipse cx="128" cy="194" rx="84" ry="26" fill="#0284c7"/>
+          <ellipse cx="128" cy="182" rx="84" ry="26" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="142" rx="84" ry="26" fill="#0369a1"/>
+          <ellipse cx="128" cy="130" rx="84" ry="26" fill="#38bdf8"/>
+          <ellipse cx="128" cy="90" rx="84" ry="26" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="78" rx="84" ry="26" fill="#bae6fd"/>`
+      },
+      {
+        id: '76', cat: 'shp', catLabel: 'Tvar', name: 'Vault Arch DB',
+        desc: 'Trezorová databáza so zaobleným spodkom a plochým vrchom.',
+        svg: `
+          <rect x="48" y="34" width="160" height="44" rx="14" fill="#7dd3fc"/>
+          <rect x="48" y="88" width="160" height="44" rx="14" fill="#38bdf8"/>
+          <path d="M 48 142 H 208 V 176 A 80 44 0 0 1 48 176 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '77', cat: 'shp', catLabel: 'Tvar', name: 'Octagon Stack',
+        desc: 'Osemuholníkové poschodia pre ostrý technický vzhľad.',
+        svg: `
+          <polygon points="74,30 182,30 218,54 182,78 74,78 38,54" fill="#7dd3fc"/>
+          <polygon points="38,70 74,94 182,94 218,70 218,108 182,132 74,132 38,108" fill="#38bdf8"/>
+          <polygon points="38,122 74,146 182,146 218,122 218,160 182,184 74,184 38,160" fill="#0ea5e9"/>
+          <polygon points="38,174 74,198 182,198 218,174 218,212 182,236 74,236 38,212" fill="#0284c7"/>`
+      },
+      {
+        id: '78', cat: 'shp', catLabel: 'Tvar', name: 'Fluted Server Tower',
+        desc: 'Zvislo drážkovaný serverový valec.',
+        svg: cyl3('78', '#7dd3fc', '#0ea5e9', '#0284c7', '#0369a1') + `
+          <g stroke="#bae6fd" stroke-width="5" opacity="0.45">
+            <line x1="88" y1="84" x2="88" y2="210"/>
+            <line x1="128" y1="88" x2="128" y2="216"/>
+            <line x1="168" y1="84" x2="168" y2="210"/>
+          </g>`
+      },
+      {
+        id: '79', cat: 'shp', catLabel: 'Tvar', name: 'Double-Rim Drum',
+        desc: 'Valec s dvojitým horným lemom.',
+        svg: `
+          <ellipse cx="128" cy="48" rx="82" ry="22" fill="#bae6fd"/>
+          <path d="M 46 58 A 82 22 0 0 0 210 58 L 210 74 A 82 22 0 0 1 46 74 Z" fill="#7dd3fc"/>
+          <path d="M 46 84 A 82 22 0 0 0 210 84 L 210 138 A 82 22 0 0 1 46 138 Z" fill="#0ea5e9"/>
+          <path d="M 46 148 A 82 22 0 0 0 210 148 L 210 202 A 82 22 0 0 1 46 202 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '80', cat: 'shp', catLabel: 'Tvar', name: 'Perspective Tilt DB',
+        desc: 'Mierne naklonený dynamický 3D valec.',
+        svg: `<g transform="rotate(-10 128 128)">${cyl3('80', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7')}</g>`
+      },
+
+      // === 81..100: TECHNICKÉ & KÓD ===
+      {
+        id: '81', cat: 'tech', catLabel: 'Tech', name: 'DB + Play / Run',
+        desc: 'Databáza so zeleným tlačidlom spustenia dotazu.',
+        svg: cyl3('81', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="186" cy="186" r="38" fill="#10b981" stroke="#0f172a" stroke-width="7"/>
+          <polygon points="176,168 208,186 176,204" fill="#ffffff"/>`
+      },
+      {
+        id: '82', cat: 'tech', catLabel: 'Tech', name: 'DB + Terminal >_',
+        desc: 'Databáza s príkazovým riadkom.',
+        svg: cyl3('82', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <rect x="136" y="146" width="90" height="72" rx="16" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 154 170 L 172 182 L 154 194 M 182 196 H 208" fill="none" stroke="#4ade80" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '83', cat: 'tech', catLabel: 'Tech', name: 'DB + Table Grid',
+        desc: 'Relačná databáza s tabuľkou v rohu.',
+        svg: cyl3('83', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <rect x="142" y="146" width="84" height="76" rx="14" fill="#0f172a" stroke="#f8fafc" stroke-width="6"/>
+          <path d="M 142 172 H 226 M 184 146 V 222" stroke="#38bdf8" stroke-width="6"/>`
+      },
+      {
+        id: '84', cat: 'tech', catLabel: 'Tech', name: 'DB + Schema Tree',
+        desc: 'Databáza so stromovou štruktúrou uzlov.',
+        svg: cyl3('84', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 170 166 V 202 M 170 184 H 198" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>
+          <circle cx="170" cy="166" r="7" fill="#38bdf8"/><circle cx="198" cy="184" r="7" fill="#4ade80"/><circle cx="170" cy="202" r="7" fill="#facc15"/>`
+      },
+      {
+        id: '85', cat: 'tech', catLabel: 'Tech', name: 'DB + Branch',
+        desc: 'Databázové migrácie a vetvenie.',
+        svg: cyl3('85', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#f97316" stroke-width="6"/>
+          <path d="M 170 164 V 204 M 198 166 C 198 184 170 180 170 194" fill="none" stroke="#f97316" stroke-width="7" stroke-linecap="round"/>
+          <circle cx="170" cy="164" r="6" fill="#fff"/><circle cx="198" cy="166" r="6" fill="#f97316"/><circle cx="170" cy="204" r="6" fill="#fff"/>`
+      },
+      {
+        id: '86', cat: 'tech', catLabel: 'Tech', name: 'DB + Link Chain',
+        desc: 'Prepojené databázové pripojenia.',
+        svg: cyl3('86', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 172 196 L 196 172" stroke="#ffffff" stroke-width="8" stroke-linecap="round"/>
+          <circle cx="168" cy="200" r="9" fill="none" stroke="#38bdf8" stroke-width="6"/>
+          <circle cx="200" cy="168" r="9" fill="none" stroke="#38bdf8" stroke-width="6"/>`
+      },
+      {
+        id: '87', cat: 'tech', catLabel: 'Tech', name: 'DB + Cloud',
+        desc: 'Cloudová databáza s obláčikom.',
+        svg: cyl3('87', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <path d="M 152 214 H 214 A 18 18 0 0 0 218 180 A 26 26 0 0 0 168 172 A 20 20 0 0 0 152 214 Z" fill="#ffffff" stroke="#0f172a" stroke-width="7"/>`
+      },
+      {
+        id: '88', cat: 'tech', catLabel: 'Tech', name: 'DB + Upload',
+        desc: 'Import / nahrávanie dát do databázy.',
+        svg: cyl3('88', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0ea5e9" stroke="#0f172a" stroke-width="7"/>
+          <path d="M 184 202 V 168 M 168 182 L 184 166 L 200 182" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '89', cat: 'tech', catLabel: 'Tech', name: 'DB + Download',
+        desc: 'Export / záloha dát z databázy.',
+        svg: cyl3('89', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#10b981" stroke="#0f172a" stroke-width="7"/>
+          <path d="M 184 166 V 200 M 168 186 L 184 202 L 200 186" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '90', cat: 'tech', catLabel: 'Tech', name: 'DB + Lock',
+        desc: 'Šifrovaná / zabezpečená databáza.',
+        svg: cyl3('90', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <rect x="154" y="170" width="60" height="48" rx="10" fill="#facc15" stroke="#0f172a" stroke-width="7"/>
+          <path d="M 168 170 V 156 A 16 16 0 0 1 200 156 V 170" fill="none" stroke="#facc15" stroke-width="10"/>`
+      },
+      {
+        id: '91', cat: 'tech', catLabel: 'Tech', name: 'DB + Shield',
+        desc: 'Chránená produkčná databáza.',
+        svg: cyl3('91', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <path d="M 186 140 L 222 154 V 184 C 222 208 186 226 186 226 C 186 226 150 208 150 184 V 154 Z" fill="#10b981" stroke="#0f172a" stroke-width="7" stroke-linejoin="round"/>`
+      },
+      {
+        id: '92', cat: 'tech', catLabel: 'Tech', name: 'DB + Pulse Monitor',
+        desc: 'Monitoring výkonu a aktivity databázy.',
+        svg: cyl3('92', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#4ade80" stroke-width="6"/>
+          <path d="M 156 184 H 170 L 178 166 L 190 202 L 198 184 H 212" fill="none" stroke="#4ade80" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`
+      },
+      {
+        id: '93', cat: 'tech', catLabel: 'Tech', name: 'DB + Flame (Blazing)',
+        desc: 'Ultra rýchly Rust databázový nástroj.',
+        svg: cyl3('93', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <path d="M 188 136 C 188 136 220 166 220 194 A 32 32 0 0 1 156 194 C 156 174 170 162 170 162 C 170 162 174 176 182 176 C 188 176 188 136 188 136 Z" fill="#f97316" stroke="#0f172a" stroke-width="6"/>`
+      },
+      {
+        id: '94', cat: 'tech', catLabel: 'Tech', name: 'DB + CPU Chip',
+        desc: 'Vysokovýkonný databázový procesor.',
+        svg: cyl3('94', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <rect x="154" y="154" width="60" height="60" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="7"/>
+          <rect x="172" y="172" width="24" height="24" rx="4" fill="#38bdf8"/>`
+      },
+      {
+        id: '95', cat: 'tech', catLabel: 'Tech', name: 'DB + Network Nodes',
+        desc: 'Distribuovaná sieťová databáza.',
+        svg: cyl3('95', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <path d="M 166 196 L 184 166 L 202 196 Z" fill="none" stroke="#ffffff" stroke-width="5"/>
+          <circle cx="184" cy="166" r="6" fill="#38bdf8"/><circle cx="166" cy="196" r="6" fill="#38bdf8"/><circle cx="202" cy="196" r="6" fill="#38bdf8"/>`
+      },
+      {
+        id: '96', cat: 'tech', catLabel: 'Tech', name: 'DB + History Clock',
+        desc: 'Časová os a história zmien v databáze.',
+        svg: cyl3('96', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#f8fafc" stroke-width="6"/>
+          <path d="M 184 162 V 186 L 200 196" fill="none" stroke="#38bdf8" stroke-width="8" stroke-linecap="round"/>`
+      },
+      {
+        id: '97', cat: 'tech', catLabel: 'Tech', name: 'DB + Filter',
+        desc: 'Filtrovanie a dotazovanie záznamov.',
+        svg: cyl3('97', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <polygon points="160,166 208,166 190,186 190,206 178,200 178,186" fill="#38bdf8"/>`
+      },
+      {
+        id: '98', cat: 'tech', catLabel: 'Tech', name: 'DB + Plus',
+        desc: 'Vytváranie novej databázy alebo záznamu.',
+        svg: cyl3('98', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#10b981" stroke="#0f172a" stroke-width="7"/>
+          <path d="M 184 164 V 204 M 164 184 H 204" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>`
+      },
+      {
+        id: '99', cat: 'tech', catLabel: 'Tech', name: 'DB + Rocket',
+        desc: 'Rýchle nasadenie a práca s dátami.',
+        svg: cyl3('99', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#f97316" stroke-width="6"/>
+          <path d="M 184 158 C 198 172 198 194 184 206 C 170 194 170 172 184 158 Z" fill="#f97316"/>`
+      },
+      {
+        id: '100', cat: 'tech', catLabel: 'Tech', name: 'DB + Layers Cache',
+        desc: 'Vrstvená cache a pamäťový engine.',
+        svg: cyl3('100', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <circle cx="184" cy="184" r="38" fill="#0f172a" stroke="#38bdf8" stroke-width="6"/>
+          <polygon points="184,160 208,174 184,188 160,174" fill="#38bdf8"/>
+          <path d="M 160 188 L 184 202 L 208 188" fill="none" stroke="#bae6fd" stroke-width="6" stroke-linecap="round"/>`
+      },
+
+      // === 101..120: KREATÍVNE & PRÉMIOVÉ ===
+      {
+        id: '101', cat: 'art', catLabel: 'Kreatív', name: 'Crystal Ice DB',
+        desc: 'Kryštálový ľadovomodrý valec s ostrými odleskami.',
+        svg: `
+          <polygon points="128,24 206,54 128,84 50,54" fill="#e0f2fe"/>
+          <polygon points="50,54 128,84 128,228 50,198" fill="#38bdf8"/>
+          <polygon points="128,84 206,54 206,198 128,228" fill="#0284c7"/>
+          <path d="M 50 104 L 128 134 L 206 104 M 50 152 L 128 182 L 206 152" fill="none" stroke="#e0f2fe" stroke-width="5"/>`
+      },
+      {
+        id: '102', cat: 'art', catLabel: 'Kreatív', name: 'Liquid Wave Band',
+        desc: 'Modrý valec s vlnovitou svetelnou stuhou.',
+        svg: `
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="#0369a1"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#7dd3fc"/>
+          <path d="M 46 112 Q 86 88 128 112 T 210 112 L 210 144 Q 170 120 128 144 T 46 144 Z" fill="#38bdf8"/>`
+      },
+      {
+        id: '103', cat: 'art', catLabel: 'Kreatív', name: 'Titanium & Cyan Ring',
+        desc: 'Matný titánový valec s jedným výrazným azúrovým prstencom.',
+        svg: `
+          <defs><linearGradient id="g103" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#334155"/><stop offset="50%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#1e293b"/></linearGradient></defs>
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="url(#g103)"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#cbd5e1"/>
+          <path d="M 46 118 A 82 25 0 0 0 210 118 L 210 142 A 82 25 0 0 1 46 142 Z" fill="#38bdf8"/>`
+      },
+      {
+        id: '104', cat: 'art', catLabel: 'Kreatív', name: 'Frosted Glass Cylinder',
+        desc: 'Mliečne matné sklo s modrým jadrom.',
+        svg: `
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#ffffff" fill-opacity="0.85" stroke="#38bdf8" stroke-width="5"/>
+          <path d="M 46 54 L 46 202 A 82 25 0 0 0 210 202 L 210 54" fill="#38bdf8" fill-opacity="0.35" stroke="#bae6fd" stroke-width="5"/>
+          <ellipse cx="128" cy="128" rx="54" ry="16" fill="#0ea5e9"/>`
+      },
+      {
+        id: '105', cat: 'art', catLabel: 'Kreatív', name: 'Copper & Cobalt',
+        desc: 'Kobaltový valec s medenými prstencami (odkaz na Rust).',
+        svg: cyl3('105', '#fb923c', '#1d4ed8', '#1e40af', '#1e3a8a') + `
+          <path d="M 48 112 A 80 24 0 0 0 208 112 M 48 162 A 80 24 0 0 0 208 162" fill="none" stroke="#fb923c" stroke-width="8"/>`
+      },
+      {
+        id: '106', cat: 'art', catLabel: 'Kreatív', name: 'Orbiting Ring DB',
+        desc: 'Modrá databáza s prstencom na obežnej dráhe.',
+        svg: cyl3('106', '#7dd3fc', '#38bdf8', '#0ea5e9', '#0284c7') + `
+          <ellipse cx="128" cy="134" rx="112" ry="34" transform="rotate(-22 128 134)" fill="none" stroke="#facc15" stroke-width="9"/>`
+      },
+      {
+        id: '107', cat: 'art', catLabel: 'Kreatív', name: 'Spectrum Tricolor DB',
+        desc: 'Tri výrazné farebné vrstvy: tyrkysová, azúrová a fialová.',
+        svg: cyl3('107', '#5eead4', '#2dd4bf', '#38bdf8', '#818cf8')
+      },
+      {
+        id: '108', cat: 'art', catLabel: 'Kreatív', name: 'Obsidian & Gold',
+        desc: 'Luxusná čierna databáza so zlatými pruhmi.',
+        svg: cyl3('108', '#fde047', '#1e293b', '#0f172a', '#020617') + `
+          <path d="M 48 112 A 80 24 0 0 0 208 112 M 48 162 A 80 24 0 0 0 208 162" fill="none" stroke="#eab308" stroke-width="8"/>`
+      },
+      {
+        id: '109', cat: 'art', catLabel: 'Kreatív', name: 'Matte Ceramic Blue',
+        desc: 'Matný keramický vzhľad v jemných tónoch modrej.',
+        svg: cyl3('109', '#f8fafc', '#cbd5e1', '#60a5fa', '#2563eb')
+      },
+      {
+        id: '110', cat: 'art', catLabel: 'Kreatív', name: 'Pixel Block DB',
+        desc: 'Štylizovaná bloková retro databáza.',
+        svg: `
+          <rect x="44" y="34" width="168" height="48" fill="#7dd3fc"/>
+          <rect x="44" y="96" width="168" height="54" fill="#38bdf8"/>
+          <rect x="44" y="164" width="168" height="58" fill="#0284c7"/>
+          <rect x="64" y="114" width="22" height="18" fill="#e0f2fe"/>
+          <rect x="64" y="184" width="22" height="18" fill="#bae6fd"/>`
+      },
+      {
+        id: '111', cat: 'art', catLabel: 'Kreatív', name: 'Glowing Core',
+        desc: 'Tmavý valec so žiarivým neónovým jadrom v strede.',
+        svg: `
+          <path d="M 48 56 A 80 24 0 0 1 208 56 L 208 200 A 80 24 0 0 1 48 200 Z" fill="#0f172a"/>
+          <ellipse cx="128" cy="56" rx="80" ry="24" fill="#1e293b"/>
+          <ellipse cx="128" cy="128" rx="64" ry="18" fill="#38bdf8"/>
+          <ellipse cx="128" cy="128" rx="40" ry="10" fill="#e0f2fe"/>`
+      },
+      {
+        id: '112', cat: 'art', catLabel: 'Kreatív', name: 'Ribbon Spiral DB',
+        desc: 'Špirálovitá dátová stuha.',
+        svg: `
+          <ellipse cx="128" cy="54" rx="78" ry="22" fill="#7dd3fc"/>
+          <path d="M 50 76 Q 128 112 206 76 L 206 106 Q 128 142 50 106 Z" fill="#38bdf8"/>
+          <path d="M 50 124 Q 128 160 206 124 L 206 154 Q 128 190 50 154 Z" fill="#0ea5e9"/>
+          <path d="M 50 172 Q 128 208 206 172 L 206 202 Q 128 238 50 202 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '113', cat: 'art', catLabel: 'Kreatív', name: 'Top-Down Concentric',
+        desc: 'Pohľad zhora na sústredné dátové disky.',
+        svg: `
+          <circle cx="128" cy="128" r="98" fill="#0284c7"/>
+          <circle cx="128" cy="128" r="72" fill="#0ea5e9"/>
+          <circle cx="128" cy="128" r="46" fill="#38bdf8"/>
+          <circle cx="128" cy="128" r="20" fill="#bae6fd"/>`
+      },
+      {
+        id: '114', cat: 'art', catLabel: 'Kreatív', name: 'Dual-Tone Diagonal',
+        desc: 'Šikmo rozdelená modrá a azúrová plocha valca.',
+        svg: `
+          <defs><clipPath id="c114"><path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z"/></clipPath></defs>
+          <g clip-path="url(#c114)">
+            <rect x="0" y="0" width="256" height="256" fill="#0284c7"/>
+            <polygon points="0,0 220,0 40,256 0,256" fill="#38bdf8"/>
+          </g>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#bae6fd"/>
+          <path d="M 46 106 A 82 25 0 0 0 210 106 M 46 156 A 82 25 0 0 0 210 156" fill="none" stroke="#082f49" stroke-width="8"/>`
+      },
+      {
+        id: '115', cat: 'art', catLabel: 'Kreatív', name: 'Hex-Nut Stack',
+        desc: 'Tri kovové šesťhranné matice ako symbol robustnej DB.',
+        svg: `
+          <polygon points="128,24 210,60 128,96 46,60" fill="#7dd3fc"/>
+          <polygon points="46,74 128,110 210,74 210,114 128,150 46,114" fill="#38bdf8"/>
+          <polygon points="46,128 128,164 210,128 210,168 128,204 46,168" fill="#0ea5e9"/>
+          <polygon points="46,182 128,218 210,182 210,218 128,246 46,218" fill="#0284c7"/>`
+      },
+      {
+        id: '116', cat: 'art', catLabel: 'Kreatív', name: 'Origami Fold DB',
+        desc: 'Papierový/origami skladaný modrý valec.',
+        svg: `
+          <polygon points="128,26 212,62 128,98 44,62" fill="#bae6fd"/>
+          <polygon points="44,62 128,98 128,232 44,196" fill="#0ea5e9"/>
+          <polygon points="128,98 212,62 212,196 128,232" fill="#0369a1"/>
+          <polygon points="44,126 128,162 212,126 212,140 128,176 44,140" fill="#7dd3fc"/>`
+      },
+      {
+        id: '117', cat: 'art', catLabel: 'Kreatív', name: 'Dot-Matrix DB',
+        desc: 'Bodkovaná mriežka na čelnej stene databázy.',
+        svg: cyl3('117', '#7dd3fc', '#0ea5e9', '#0284c7', '#0369a1') + `
+          <g fill="#e0f2fe">
+            <circle cx="96" cy="92" r="5"/><circle cx="128" cy="96" r="5"/><circle cx="160" cy="92" r="5"/>
+            <circle cx="96" cy="142" r="5"/><circle cx="128" cy="146" r="5"/><circle cx="160" cy="142" r="5"/>
+            <circle cx="96" cy="192" r="5"/><circle cx="128" cy="196" r="5"/><circle cx="160" cy="192" r="5"/>
+          </g>`
+      },
+      {
+        id: '118', cat: 'art', catLabel: 'Kreatív', name: 'Blue & White Clean',
+        desc: 'Svetlomodrá s čistým bielym viečkom.',
+        svg: cyl3('118', '#ffffff', '#7dd3fc', '#38bdf8', '#0ea5e9')
+      },
+      {
+        id: '119', cat: 'art', catLabel: 'Kreatív', name: 'Deep Teal & Gold',
+        desc: 'Tmavá petrolejová so zlatým vrchom.',
+        svg: cyl3('119', '#facc15', '#0f766e', '#115e59', '#134e4a')
+      },
+      {
+        id: '120', cat: 'art', catLabel: 'Kreatív', name: 'Azure Neon Glow',
+        desc: 'Sýty azúrový základ s bielymi žiariacimi pruhmi.',
+        svg: `
+          <path d="M 46 54 A 82 25 0 0 1 210 54 L 210 202 A 82 25 0 0 1 46 202 Z" fill="#0284c7"/>
+          <ellipse cx="128" cy="54" rx="82" ry="25" fill="#38bdf8"/>
+          <path d="M 46 106 A 82 25 0 0 0 210 106 M 46 156 A 82 25 0 0 0 210 156" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>`
+      },
+
+      // === 121..140: ULTRA-ČITATEĽNÉ 24px (LIŠTA) ===
+      {
+        id: '121', cat: 'tb', catLabel: '24px', name: 'Thick-Gap Blue 2-Tier',
+        desc: 'Extra hrubé medzery a 2 poschodia — maximálna ostrosť na 16–24 px.',
+        svg: `
+          <ellipse cx="128" cy="58" rx="90" ry="28" fill="#7dd3fc"/>
+          <path d="M 38 80 A 90 28 0 0 0 218 80 L 218 134 A 90 28 0 0 1 38 134 Z" fill="#0ea5e9"/>
+          <path d="M 38 158 A 90 28 0 0 0 218 158 L 218 212 A 90 28 0 0 1 38 212 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '122', cat: 'tb', catLabel: '24px', name: 'Thick-Gap Cyan 3-Tier',
+        desc: 'Široký 3-poschodový valec s výraznými medzerami pre lištu.',
+        svg: `
+          <ellipse cx="128" cy="44" rx="88" ry="24" fill="#bae6fd"/>
+          <path d="M 40 60 A 88 24 0 0 0 216 60 L 216 98 A 88 24 0 0 1 40 98 Z" fill="#38bdf8"/>
+          <path d="M 40 116 A 88 24 0 0 0 216 116 L 216 154 A 88 24 0 0 1 40 154 Z" fill="#0ea5e9"/>
+          <path d="M 40 172 A 88 24 0 0 0 216 172 L 216 210 A 88 24 0 0 1 40 210 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '123', cat: 'tb', catLabel: '24px', name: 'Bold Navy-Rim Sky',
+        desc: 'Hrubý tmavomodrý obrys + jasná modrá výplň — ostrá na bielom aj čiernom.',
+        svg: solidCyl('123', '#38bdf8', '#bae6fd', '#0f172a', 14)
+      },
+      {
+        id: '124', cat: 'tb', catLabel: '24px', name: 'Bold Ink-Rim Emerald',
+        desc: 'Hrubý tmavý obrys + smaragdová výplň pre vysoký kontrast.',
+        svg: solidCyl('124', '#10b981', '#6ee7b7', '#0f172a', 14)
+      },
+      {
+        id: '125', cat: 'tb', catLabel: '24px', name: 'Bold Ink-Rim Amber',
+        desc: 'Hrubý tmavý obrys + jantárová zlatá výplň.',
+        svg: solidCyl('125', '#f59e0b', '#fde68a', '#0f172a', 14)
+      },
+      {
+        id: '126', cat: 'tb', catLabel: '24px', name: 'Bold White-Rim Cobalt',
+        desc: 'Hrubý biely obrys + kobaltová výplň (ideálna na tmavú lištu).',
+        svg: solidCyl('126', '#2563eb', '#60a5fa', '#ffffff', 14)
+      },
+      {
+        id: '127', cat: 'tb', catLabel: '24px', name: '2-Disc High Contrast Cyan',
+        desc: 'Iba dva veľké disky pre čistotu na 16 px.',
+        svg: `
+          <ellipse cx="128" cy="70" rx="88" ry="28" fill="#7dd3fc" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 40 70 L 40 132 A 88 28 0 0 0 216 132 L 216 70" fill="#38bdf8" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 40 132 L 40 194 A 88 28 0 0 0 216 194 L 216 132" fill="#0284c7" stroke="#0f172a" stroke-width="10"/>`
+      },
+      {
+        id: '128', cat: 'tb', catLabel: '24px', name: '2-Disc High Contrast Orange',
+        desc: 'Dva veľké disky v Rust oranžovej s tmavým lemom.',
+        svg: `
+          <ellipse cx="128" cy="70" rx="88" ry="28" fill="#fdba74" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 40 70 L 40 132 A 88 28 0 0 0 216 132 L 216 70" fill="#f97316" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 40 132 L 40 194 A 88 28 0 0 0 216 194 L 216 132" fill="#c2410c" stroke="#0f172a" stroke-width="10"/>`
+      },
+      {
+        id: '129', cat: 'tb', catLabel: '24px', name: 'Thick Outline Hex-DB',
+        desc: 'Hrubo obtiahnutý šesťuholníkový valec.',
+        svg: `
+          <polygon points="128,24 216,64 128,104 40,64" fill="#7dd3fc" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>
+          <polygon points="40,64 128,104 128,162 40,122" fill="#38bdf8" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>
+          <polygon points="216,64 128,104 128,162 216,122" fill="#0284c7" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>
+          <polygon points="40,122 128,162 128,220 40,180" fill="#0ea5e9" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>
+          <polygon points="216,122 128,162 128,220 216,180" fill="#0369a1" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>`
+      },
+      {
+        id: '130', cat: 'tb', catLabel: '24px', name: 'Solid + White Seams',
+        desc: 'Plný modrý valec s hrubými bielymi štrbinami.',
+        svg: `
+          <path d="M 42 54 A 86 26 0 0 1 214 54 L 214 202 A 86 26 0 0 1 42 202 Z" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="54" rx="86" ry="26" fill="#38bdf8"/>
+          <path d="M 42 54 A 86 26 0 0 0 214 54 M 42 106 A 86 26 0 0 0 214 106 M 42 158 A 86 26 0 0 0 214 158" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round"/>`
+      },
+      {
+        id: '131', cat: 'tb', catLabel: '24px', name: 'Solid + Dark Seams',
+        desc: 'Plný jasnomodrý valec s hrubými tmavými štrbinami.',
+        svg: `
+          <path d="M 42 54 A 86 26 0 0 1 214 54 L 214 202 A 86 26 0 0 1 42 202 Z" fill="#0ea5e9"/>
+          <ellipse cx="128" cy="54" rx="86" ry="26" fill="#7dd3fc"/>
+          <path d="M 42 54 A 86 26 0 0 0 214 54 M 42 106 A 86 26 0 0 0 214 106 M 42 158 A 86 26 0 0 0 214 158" fill="none" stroke="#0f172a" stroke-width="13" stroke-linecap="round"/>`
+      },
+      {
+        id: '132', cat: 'tb', catLabel: '24px', name: 'Chunky 3-Pill Blue',
+        desc: 'Tri hrubé vodorovné kapsule — nezničiteľná čitateľnosť na 16 px.',
+        svg: `
+          <rect x="30" y="30" width="196" height="52" rx="26" fill="#7dd3fc"/>
+          <rect x="30" y="102" width="196" height="52" rx="26" fill="#38bdf8"/>
+          <rect x="30" y="174" width="196" height="52" rx="26" fill="#0284c7"/>`
+      },
+      {
+        id: '133', cat: 'tb', catLabel: '24px', name: 'Chunky 3-Pill Teal',
+        desc: 'Tri hrubé tyrkysové kapsule.',
+        svg: `
+          <rect x="30" y="30" width="196" height="52" rx="26" fill="#5eead4"/>
+          <rect x="30" y="102" width="196" height="52" rx="26" fill="#14b8a6"/>
+          <rect x="30" y="174" width="196" height="52" rx="26" fill="#0f766e"/>`
+      },
+      {
+        id: '134', cat: 'tb', catLabel: '24px', name: 'Chunky 2-Pill Violet',
+        desc: 'Dve extra hrubé fialové vrstvy.',
+        svg: `
+          <rect x="30" y="42" width="196" height="72" rx="36" fill="#c084fc"/>
+          <rect x="30" y="142" width="196" height="72" rx="36" fill="#7e22ce"/>`
+      },
+      {
+        id: '135', cat: 'tb', catLabel: '24px', name: 'Top-Heavy Cyan 3D',
+        desc: 'Výrazné veľké horné viečko pre okamžité rozpoznanie valca.',
+        svg: `
+          <ellipse cx="128" cy="64" rx="92" ry="32" fill="#bae6fd"/>
+          <path d="M 36 82 A 92 32 0 0 0 220 82 L 220 132 A 92 32 0 0 1 36 132 Z" fill="#38bdf8"/>
+          <path d="M 36 150 A 92 32 0 0 0 220 150 L 220 200 A 92 32 0 0 1 36 200 Z" fill="#0284c7"/>`
+      },
+      {
+        id: '136', cat: 'tb', catLabel: '24px', name: 'Top-Heavy Emerald 3D',
+        desc: 'Výrazné horné viečko v smaragdovej zelenej.',
+        svg: `
+          <ellipse cx="128" cy="64" rx="92" ry="32" fill="#a7f3d0"/>
+          <path d="M 36 82 A 92 32 0 0 0 220 82 L 220 132 A 92 32 0 0 1 36 132 Z" fill="#34d399"/>
+          <path d="M 36 150 A 92 32 0 0 0 220 150 L 220 200 A 92 32 0 0 1 36 200 Z" fill="#059669"/>`
+      },
+      {
+        id: '137', cat: 'tb', catLabel: '24px', name: 'Top-Heavy Gold 3D',
+        desc: 'Výrazné horné viečko v zlatej.',
+        svg: `
+          <ellipse cx="128" cy="64" rx="92" ry="32" fill="#fef08a"/>
+          <path d="M 36 82 A 92 32 0 0 0 220 82 L 220 132 A 92 32 0 0 1 36 132 Z" fill="#fbbf24"/>
+          <path d="M 36 150 A 92 32 0 0 0 220 150 L 220 200 A 92 32 0 0 1 36 200 Z" fill="#d97706"/>`
+      },
+      {
+        id: '138', cat: 'tb', catLabel: '24px', name: 'Inverted Cutout DB',
+        desc: 'Tmavý valec s hrubými svietiacimi azúrovými drážkami.',
+        svg: `
+          <path d="M 42 54 A 86 26 0 0 1 214 54 L 214 202 A 86 26 0 0 1 42 202 Z" fill="#0f172a"/>
+          <ellipse cx="128" cy="54" rx="86" ry="26" fill="#38bdf8"/>
+          <path d="M 42 108 A 86 26 0 0 0 214 108 M 42 160 A 86 26 0 0 0 214 160" fill="none" stroke="#38bdf8" stroke-width="14" stroke-linecap="round"/>`
+      },
+      {
+        id: '139', cat: 'tb', catLabel: '24px', name: 'Bold 3-Stripe Barrel',
+        desc: 'Hrubé trojfarebné pruhy na valci.',
+        svg: `
+          <ellipse cx="128" cy="48" rx="86" ry="24" fill="#ffffff" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 42 48 L 42 100 A 86 24 0 0 0 214 100 L 214 48" fill="#38bdf8" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 42 100 L 42 152 A 86 24 0 0 0 214 152 L 214 100" fill="#0ea5e9" stroke="#0f172a" stroke-width="10"/>
+          <path d="M 42 152 L 42 204 A 86 24 0 0 0 214 204 L 214 152" fill="#0284c7" stroke="#0f172a" stroke-width="10"/>`
+      },
+      {
+        id: '140', cat: 'tb', catLabel: '24px', name: 'Sharp Shield-DB',
+        desc: 'Štítový tvar databázy — výrazný aj v najmenšom rozlíšení.',
+        svg: `
+          <path d="M 42 42 Q 128 20 214 42 V 142 C 214 196 128 232 128 232 C 128 232 42 196 42 142 Z" fill="#0ea5e9" stroke="#0f172a" stroke-width="12" stroke-linejoin="round"/>
+          <path d="M 54 78 Q 128 104 202 78 M 54 128 Q 128 154 202 128" fill="none" stroke="#bae6fd" stroke-width="12" stroke-linecap="round"/>`
+      }
+    ];
+
+    const grid = document.getElementById('grid');
+    let activeCat = 'all';
+
+    function render() {
+      grid.innerHTML = '';
+      icons.filter(i => activeCat === 'all' || i.cat === activeCat).forEach(ic => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <span class="num">#${ic.id}</span>
+          <span class="cat-dot">${ic.catLabel}</span>
+          <div class="icon-box"><svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">${ic.svg}</svg></div>
+          <div class="name">${ic.name}</div>`;
+        card.addEventListener('click', () => openModal(ic));
+        grid.appendChild(card);
+      });
+    }
+
+    const modalBackdrop = document.getElementById('modalBackdrop');
+    const modalTitle = document.getElementById('modalTitle');
+    const previewDark = document.getElementById('previewDark');
+    const previewLight = document.getElementById('previewLight');
+    const modalDesc = document.getElementById('modalDesc');
+    const copyBtn = document.getElementById('copyChoice');
+    let currentId = '';
+
+    function makeStrip(el, ic) {
+      el.innerHTML = [16, 24, 32, 48, 96].map(sz => `
+        <div class="preview-item">
+          <svg viewBox="0 0 256 256" width="${sz}" height="${sz}" xmlns="http://www.w3.org/2000/svg">${ic.svg}</svg>
+          <span>${sz}px</span>
+        </div>`).join('');
+    }
+
+    function openModal(ic) {
+      currentId = '#' + ic.id;
+      modalTitle.textContent = `#${ic.id} — ${ic.name}`;
+      modalDesc.textContent = ic.desc;
+      makeStrip(previewDark, ic);
+      makeStrip(previewLight, ic);
+      copyBtn.textContent = `Skopírovať ${currentId}`;
+      modalBackdrop.classList.add('open');
+    }
+
+    document.getElementById('closeModal').onclick = () => modalBackdrop.classList.remove('open');
+    modalBackdrop.onclick = e => { if (e.target === modalBackdrop) modalBackdrop.classList.remove('open'); };
+    copyBtn.onclick = async () => {
+      try { await navigator.clipboard.writeText(currentId); } catch {}
+      copyBtn.textContent = `Skopírované: ${currentId}`;
+    };
+
+    document.getElementById('themeBtn').onclick = function () {
+      document.body.classList.toggle('light');
+      this.textContent = document.body.classList.contains('light') ? '🌙 Tmavé pozadie' : '☀️ Svetlé pozadie';
+    };
+    document.getElementById('sizeBtn').onclick = function () {
+      document.body.classList.toggle('size-sm');
+      this.textContent = document.body.classList.contains('size-sm') ? '🔍 Veľkosť: 24px (Lišta)' : '🔍 Veľkosť: 96px';
+    };
+    document.getElementById('filters').onclick = e => {
+      if (!e.target.dataset.cat) return;
+      activeCat = e.target.dataset.cat;
+      document.querySelectorAll('#filters .btn').forEach(b => b.classList.toggle('active', b.dataset.cat === activeCat));
+      render();
+    };
+
+    render();
+  </script>
+</body>
+</html>

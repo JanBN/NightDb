@@ -1516,4 +1516,89 @@ mod tests {
         let out = worker.join().unwrap().unwrap();
         assert_eq!(out.docs.len(), 1);
     }
+
+    #[test]
+    fn runs_v8_script_with_node_require_fs_and_top_level_await() {
+        if !is_v8_node_available() {
+            return;
+        }
+        let temp_file = std::env::temp_dir().join(format!(
+            "nightdb_v8_fs_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&temp_file, r#"{"hello":"world","n":42}"#).unwrap();
+        let escaped_path = temp_file.to_string_lossy().replace('\\', "\\\\");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Synchronous require("fs") + Buffer
+        let sync_script = format!(
+            r#"
+            const fs = require("fs");
+            const raw = fs.readFileSync("{escaped_path}", "utf8");
+            const parsed = JSON.parse(raw);
+            ({{ ...parsed, hasBuffer: Buffer.isBuffer(Buffer.from("ok")) }});
+            "#
+        );
+        let doc_field = |val: &MongoValue, key: &str| -> Option<MongoValue> {
+            match val {
+                MongoValue::Document(entries) => {
+                    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+                }
+                _ => None,
+            }
+        };
+
+        let sync_out =
+            run_v8_mongo_script(None, "test", rt.handle(), &sync_script, 100).unwrap();
+        assert_eq!(sync_out.docs.len(), 1);
+        assert_eq!(
+            doc_field(&sync_out.docs[0], "hello"),
+            Some(MongoValue::String("world".into()))
+        );
+        assert_eq!(doc_field(&sync_out.docs[0], "n"), Some(MongoValue::Int32(42)));
+        assert_eq!(
+            doc_field(&sync_out.docs[0], "hasBuffer"),
+            Some(MongoValue::Boolean(true))
+        );
+
+        // 2. Top-level await + fs.promises + setTimeout Promise
+        let await_script = format!(
+            r#"
+            const fs = require("fs/promises");
+            const raw = await fs.readFile("{escaped_path}", "utf8");
+            await new Promise((r) => setTimeout(r, 10));
+            return JSON.parse(raw);
+            "#
+        );
+        let await_out =
+            run_v8_mongo_script(None, "test", rt.handle(), &await_script, 100).unwrap();
+        assert_eq!(await_out.docs.len(), 1);
+        assert_eq!(
+            doc_field(&await_out.docs[0], "hello"),
+            Some(MongoValue::String("world".into()))
+        );
+        assert_eq!(doc_field(&await_out.docs[0], "n"), Some(MongoValue::Int32(42)));
+
+        // 3. Async function returning a Promise
+        let promise_script = r#"
+            async function run() {
+                return { ok: true, sum: 2 + 3 };
+            }
+            run();
+        "#;
+        let promise_out =
+            run_v8_mongo_script(None, "test", rt.handle(), promise_script, 100).unwrap();
+        assert_eq!(promise_out.docs.len(), 1);
+        assert_eq!(
+            doc_field(&promise_out.docs[0], "ok"),
+            Some(MongoValue::Boolean(true))
+        );
+        assert_eq!(
+            doc_field(&promise_out.docs[0], "sum"),
+            Some(MongoValue::Int32(5))
+        );
+
+        let _ = std::fs::remove_file(&temp_file);
+    }
 }
