@@ -32,15 +32,19 @@ const WORKER_JS: &str = include_str!("mongo_node_worker.js");
 const USER_SCRIPT_URL: &str = "nightdb_query.js";
 
 static MANAGED_NODE_PATH: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+static CACHED_NODE_PATH: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Registers a managed portable `node` binary path (e.g. downloaded into app data).
 pub fn set_managed_node_path(path: PathBuf) {
     if let Ok(mut guard) = MANAGED_NODE_PATH.write() {
+        *guard = Some(path.clone());
+    }
+    if let Ok(mut guard) = CACHED_NODE_PATH.write() {
         *guard = Some(path);
     }
 }
 
-/// Locates the `node` executable (`NIGHTDB_NODE_PATH`, managed app-data binary, `PATH`, or standard Windows install).
+/// Locates the `node` executable (`NIGHTDB_NODE_PATH`, managed app-data binary, `PATH`, or standard install).
 pub fn find_node_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("NIGHTDB_NODE_PATH") {
         let pb = PathBuf::from(p);
@@ -54,37 +58,51 @@ pub fn find_node_binary() -> Option<PathBuf> {
     {
         return Some(pb.clone());
     }
+    if let Ok(guard) = CACHED_NODE_PATH.read()
+        && let Some(ref pb) = *guard
+        && pb.is_file()
+    {
+        return Some(pb.clone());
+    }
+
+    let exe_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let mut found = std::env::var_os("PATH").and_then(|path_var| {
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(exe_name))
+            .find(|candidate| candidate.is_file())
+    });
+
     #[cfg(windows)]
-    {
-        if let Ok(out) = Command::new("where.exe").arg("node.exe").output() {
-            if out.status.success() {
-                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                    let pb = PathBuf::from(first.trim());
-                    if pb.is_file() {
-                        return Some(pb);
-                    }
-                }
+    if found.is_none() {
+        for candidate in [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+        ] {
+            let pb = PathBuf::from(candidate);
+            if pb.is_file() {
+                found = Some(pb);
+                break;
             }
         }
-        let default_win = PathBuf::from(r"C:\Program Files\nodejs\node.exe");
-        if default_win.is_file() {
-            return Some(default_win);
-        }
     }
+
     #[cfg(not(windows))]
-    {
-        if let Ok(out) = Command::new("which").arg("node").output() {
-            if out.status.success() {
-                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                    let pb = PathBuf::from(first.trim());
-                    if pb.is_file() {
-                        return Some(pb);
-                    }
-                }
+    if found.is_none() {
+        for candidate in ["/usr/local/bin/node", "/opt/homebrew/bin/node", "/usr/bin/node"] {
+            let pb = PathBuf::from(candidate);
+            if pb.is_file() {
+                found = Some(pb);
+                break;
             }
         }
     }
-    None
+
+    if let Some(ref pb) = found
+        && let Ok(mut guard) = CACHED_NODE_PATH.write()
+    {
+        *guard = Some(pb.clone());
+    }
+    found
 }
 
 /// Returns `true` when a Node.js V8 binary is available on this system.
