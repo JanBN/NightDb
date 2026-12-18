@@ -1027,6 +1027,7 @@ impl NightDbApp {
         };
         tab.running = Some(Instant::now());
         tab.generation += 1;
+        tab.mongo_view.counting_all = false;
         tab.messages.clear();
         tab.console_logs.clear();
         let generation = tab.generation;
@@ -1184,6 +1185,7 @@ impl NightDbApp {
 
         tab.running = Some(Instant::now());
         tab.generation += 1;
+        tab.mongo_view.counting_all = false;
         tab.messages.clear();
         tab.console_logs.clear();
         tab.mongo_debug.paused = None;
@@ -1460,6 +1462,15 @@ impl NightDbApp {
                         t.total = Some(total);
                     }
                 }
+                AppEvent::MongoCountAll {
+                    tab,
+                    generation,
+                    result_index,
+                    collection,
+                    result,
+                } => {
+                    self.mongo_count_all_done(tab, generation, result_index, collection, result);
+                }
                 AppEvent::Script {
                     tab,
                     generation,
@@ -1648,24 +1659,39 @@ impl NightDbApp {
                     }
                 }
                 AppEvent::Notice(error, text) => self.toast(error, text),
-                AppEvent::MongoCopied { target, report } => match report {
-                    Ok(msg) => {
-                        self.toast(false, msg);
-                        if !target.database.is_empty() {
-                            let server_key = SessionKey {
-                                conn_id: target.conn_id.clone(),
-                                database: String::new(),
-                            };
-                            if self.sessions.contains_key(&server_key) {
-                                self.connect(server_key);
+                AppEvent::MongoCopyProgress(progress) => {
+                    self.mongo_copy_progress.progress = progress;
+                }
+                AppEvent::MongoCopied { target, report } => {
+                    self.mongo_copy_progress.finished = true;
+                    self.mongo_copy_progress.result = Some(report.clone());
+                    let desc = if self.mongo_copy_progress.src_db.is_empty() {
+                        format!("MongoDB copy -> {}", target.database)
+                    } else {
+                        format!(
+                            "MongoDB copy {} -> {}",
+                            self.mongo_copy_progress.src_db, target.database
+                        )
+                    };
+                    match &report {
+                        Ok(msg) => {
+                            self.log(&desc, 0, msg.clone(), false);
+                            if !target.database.is_empty() {
+                                let server_key = SessionKey {
+                                    conn_id: target.conn_id.clone(),
+                                    database: String::new(),
+                                };
+                                if self.sessions.contains_key(&server_key) {
+                                    self.connect(server_key);
+                                }
                             }
+                            self.connect(target);
                         }
-                        self.connect(target);
+                        Err(e) => {
+                            self.log(&desc, 0, e.clone(), true);
+                        }
                     }
-                    Err(e) => {
-                        self.toast(true, format!("MongoDB copy failed: {e}"));
-                    }
-                },
+                }
                 AppEvent::MongoDocUpdated(result) => match result {
                     Ok(msg) => {
                         self.toast(false, msg);
@@ -2177,6 +2203,96 @@ impl NightDbApp {
         }
     }
 
+    pub fn count_mongo_all(
+        &mut self,
+        tab_id: u64,
+        result_index: Option<usize>,
+        collection: String,
+    ) {
+        let target_info = if result_index.is_some() {
+            self.query_mut(tab_id)
+                .map(|q| (q.target.driver.clone(), q.generation))
+        } else {
+            self.table_mut(tab_id)
+                .map(|t| (t.target.driver.clone(), t.generation))
+        };
+        let Some((driver, generation)) = target_info else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let query = nightdb_core::model::TableQuery {
+                table: collection.clone(),
+                ..Default::default()
+            };
+            let result = driver
+                .count_table(&query)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::MongoCountAll {
+                tab: tab_id,
+                generation,
+                result_index,
+                collection,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn mongo_count_all_done(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        result_index: Option<usize>,
+        _collection: String,
+        result: Result<u64, String>,
+    ) {
+        if let Some(idx) = result_index {
+            let Some(q) = self.query_mut(tab_id) else {
+                return;
+            };
+            if q.generation != generation {
+                return;
+            }
+            q.mongo_view.counting_all = false;
+            match result {
+                Ok(total) => {
+                    if let Some(rs) = q.results.get_mut(idx)
+                        && let Some(mongo) = rs.result.mongo.as_mut()
+                    {
+                        mongo.total_count = Some(total);
+                    }
+                }
+                Err(e) => {
+                    self.toast(true, format!("Count All failed: {e}"));
+                }
+            }
+        } else {
+            let Some(t) = self.table_mut(tab_id) else {
+                return;
+            };
+            if t.generation != generation {
+                return;
+            }
+            t.mongo_view.counting_all = false;
+            match result {
+                Ok(total) => {
+                    t.total = Some(total);
+                    if let Some(res) = t.mongo_result.as_mut()
+                        && let Some(mongo) = res.mongo.as_mut()
+                    {
+                        mongo.total_count = Some(total);
+                    }
+                }
+                Err(e) => {
+                    self.toast(true, format!("Count All failed: {e}"));
+                }
+            }
+        }
+    }
+
     fn script_done(&mut self, id: u64, generation: u64, result: Result<Vec<QueryResult>, String>) {
         if let Some(tab) = self.query_designer_mut(id) {
             if tab.generation != generation {
@@ -2192,7 +2308,11 @@ impl NightDbApp {
             match result {
                 Ok(results) => {
                     for (i, r) in results.into_iter().enumerate() {
-                        let sql = r.executed_sql.clone().unwrap_or_default();
+                        let sql = r
+                            .executed_sql
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| sql_fallback.clone());
                         let status = match r.affected_rows {
                             Some(n) => format!("{n} rows affected"),
                             None => format!("{} rows", r.rows.len()),
@@ -2244,7 +2364,11 @@ impl NightDbApp {
         match result {
             Ok(results) => {
                 for (i, mut r) in results.into_iter().enumerate() {
-                    let sql = r.executed_sql.clone().unwrap_or_default();
+                    let sql = r
+                        .executed_sql
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| tab.sql.clone());
                     let logs = std::mem::take(&mut r.console_logs);
                     if !logs.is_empty() {
                         tab.console_logs.extend(logs);
@@ -2293,6 +2417,10 @@ impl NightDbApp {
     }
 
     pub fn copy_mongo_collections(&mut self, dlg: &crate::mongo_copy_dialog::MongoCopyDialog) {
+        if self.mongo_copy_progress.active && !self.mongo_copy_progress.finished {
+            self.toast(true, "A MongoDB copy is already in progress".to_string());
+            return;
+        }
         if !self.ensure_conn_writable(&dlg.dst_conn_id, "copy collections") {
             return;
         }
@@ -2351,6 +2479,22 @@ impl NightDbApp {
             _ => nightdb_drivers::mongo::MongoCopyConflictMode::OverwriteSameId,
         };
 
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.mongo_copy_progress = crate::mongo_copy_dialog::MongoCopyProgressState {
+            active: true,
+            is_database_copy: dlg.is_database_copy,
+            src_db: src_db.clone(),
+            dst_db: dst_db.clone(),
+            progress: nightdb_drivers::mongo::MongoCopyProgress {
+                phase: "Preparing copy…".to_string(),
+                collection_total: items.len(),
+                ..Default::default()
+            },
+            finished: false,
+            result: None,
+            cancel_flag: cancel_flag.clone(),
+        };
+
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
@@ -2364,13 +2508,18 @@ impl NightDbApp {
             ) {
                 (Some(src), Some(dst)) => {
                     let coll_res = if !items.is_empty() {
-                        nightdb_drivers::mongo::copy_collections_with_mode(
+                        nightdb_drivers::mongo::copy_collections_with_progress(
                             src,
                             &src_db,
                             dst,
                             &dst_db,
                             &items,
                             conflict_mode,
+                            Some(&cancel_flag),
+                            |progress| {
+                                let _ = tx.send(AppEvent::MongoCopyProgress(progress));
+                                ctx.request_repaint();
+                            },
                         )
                         .await
                     } else {
@@ -2378,33 +2527,50 @@ impl NightDbApp {
                     };
                     match coll_res {
                         Ok(r) => {
-                            let view_res = if !views.is_empty() {
-                                nightdb_drivers::mongo::copy_views(
-                                    src,
-                                    &src_db,
-                                    dst,
-                                    &dst_db,
-                                    &views,
-                                    replace_existing,
-                                )
-                                .await
+                            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                Err("Copy cancelled by user".to_string())
                             } else {
-                                Ok(0)
-                            };
-                            view_res.map(|vc| {
-                                if vc > 0 {
-                                    format!(
-                                        "Copied {} document(s), {} index(es), {} collection(s), {} view(s)",
-                                        r.copied_docs, r.copied_indexes, r.collections_processed, vc
+                                let view_res = if !views.is_empty() {
+                                    let _ = tx.send(AppEvent::MongoCopyProgress(
+                                        nightdb_drivers::mongo::MongoCopyProgress {
+                                            phase: "Copying views".to_string(),
+                                            collection: format!("{} view(s)", views.len()),
+                                            collection_index: items.len(),
+                                            collection_total: items.len(),
+                                            docs_copied: 0,
+                                            docs_total: None,
+                                            total_docs_copied: r.copied_docs,
+                                            total_indexes_copied: r.copied_indexes,
+                                        },
+                                    ));
+                                    ctx.request_repaint();
+                                    nightdb_drivers::mongo::copy_views(
+                                        src,
+                                        &src_db,
+                                        dst,
+                                        &dst_db,
+                                        &views,
+                                        replace_existing,
                                     )
+                                    .await
                                 } else {
-                                    format!(
-                                        "Copied {} document(s), {} index(es) across {} collection(s)",
-                                        r.copied_docs, r.copied_indexes, r.collections_processed
-                                    )
-                                }
-                            })
-                            .map_err(|e| e.to_string())
+                                    Ok(0)
+                                };
+                                view_res.map(|vc| {
+                                    if vc > 0 {
+                                        format!(
+                                            "Copied {} document(s), {} index(es), {} collection(s), {} view(s)",
+                                            r.copied_docs, r.copied_indexes, r.collections_processed, vc
+                                        )
+                                    } else {
+                                        format!(
+                                            "Copied {} document(s), {} index(es) across {} collection(s)",
+                                            r.copied_docs, r.copied_indexes, r.collections_processed
+                                        )
+                                    }
+                                })
+                                .map_err(|e| e.to_string())
+                            }
                         }
                         Err(e) => Err(e.to_string()),
                     }

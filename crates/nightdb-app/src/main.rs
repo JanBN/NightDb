@@ -145,6 +145,7 @@ pub struct NightDbApp {
     pub brand_icon: Option<egui::TextureHandle>,
     pub mongo_vqb: mongo_query_builder::MongoQueryBuilderDialog,
     pub mongo_copy_dlg: mongo_copy_dialog::MongoCopyDialog,
+    pub mongo_copy_progress: mongo_copy_dialog::MongoCopyProgressState,
     pub db_export_dlg: db_dump_dialog::DbExportDialog,
     pub db_import_dlg: db_dump_dialog::DbImportDialog,
     pub db_dump_progress: db_dump_dialog::DbDumpProgressState,
@@ -257,6 +258,7 @@ impl NightDbApp {
             brand_icon: load_brand_texture(ctx),
             mongo_vqb: Default::default(),
             mongo_copy_dlg: Default::default(),
+            mongo_copy_progress: Default::default(),
             db_export_dlg: Default::default(),
             db_import_dlg: Default::default(),
             db_dump_progress: Default::default(),
@@ -328,6 +330,7 @@ impl NightDbApp {
             || self.settings_modal.open
             || self.mongo_vqb.open
             || self.mongo_copy_dlg.open
+            || self.mongo_copy_progress.active
             || self.mongo_doc_dlg.open
             || self.db_export_dlg.open
             || self.db_import_dlg.open

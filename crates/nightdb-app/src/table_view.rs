@@ -30,6 +30,7 @@ pub enum TableAction {
     Export { format: ExportFormat, tab_id: u64 },
     OpenMongoQueryBuilder,
     RunMongoExplain,
+    CountMongoAll { collection: String },
     CopyText(String),
     EditMongoDoc {
         collection: String,
@@ -658,6 +659,9 @@ fn data(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
                 }
                 MongoViewAction::Refresh => {
                     actions.push(TableAction::Reload { tab_id: tab.id });
+                }
+                MongoViewAction::CountAll(collection) => {
+                    actions.push(TableAction::CountMongoAll { collection });
                 }
                 MongoViewAction::EditDocument(doc) => {
                     let coll = mongo_res

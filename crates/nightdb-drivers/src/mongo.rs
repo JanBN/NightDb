@@ -24,7 +24,7 @@ use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, IndexInfo, QueryResult,
     SortDir, TableInfo, TableQuery,
 };
-use nightdb_core::mongo::{MongoCommand, MongoCopyOptions, MongoResult, MongoValue, parse_mongo_script};
+use nightdb_core::mongo::{MongoCommand, MongoCopyOptions, MongoResult, MongoValue};
 
 // ============================================================================
 // 1. MongoDriver & URI Builder
@@ -814,14 +814,18 @@ impl DbDriver for MongoDriver {
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
         self.cancelled.store(false, Ordering::Relaxed);
-        match parse_mongo_script(sql) {
+        match nightdb_core::mongo::parse_mongo_script_with_sources(sql) {
             Ok(commands) => {
                 let mut results = Vec::with_capacity(commands.len());
-                for cmd in commands {
+                for (cmd, src_stmt) in commands {
                     if self.cancelled.load(Ordering::Relaxed) {
                         return Err(DbError::Query("Query cancelled".into()));
                     }
-                    results.push(self.execute_command(cmd, max_rows).await?);
+                    let mut res = self.execute_command(cmd, max_rows).await?;
+                    if res.executed_sql.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        res.executed_sql = Some(src_stmt);
+                    }
+                    results.push(res);
                 }
                 Ok(results)
             }
@@ -1455,16 +1459,19 @@ impl MongoDriver {
         .await
         .map_err(|e| DbError::Query(format!("JS runtime task panicked: {e}")))??;
 
+        let executed_sql = Some(script.trim().to_string());
         if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
             return Ok(vec![QueryResult {
                 elapsed_ms: start.elapsed().as_millis(),
                 affected_rows: output.affected_rows,
+                executed_sql,
                 console_logs: output.logs,
                 ..Default::default()
             }]);
         }
         let mut res = docs_result(None, output.docs, start, false, None);
         res.affected_rows = output.affected_rows;
+        res.executed_sql = executed_sql;
         res.console_logs = output.logs;
         Ok(vec![res])
     }
@@ -1503,16 +1510,19 @@ impl MongoDriver {
         .await
         .map_err(|e| DbError::Query(format!("V8 debug task panicked: {e}")))??;
 
+        let executed_sql = Some(script.trim().to_string());
         if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
             return Ok(vec![QueryResult {
                 elapsed_ms: start.elapsed().as_millis(),
                 affected_rows: output.affected_rows,
+                executed_sql,
                 console_logs: output.logs,
                 ..Default::default()
             }]);
         }
         let mut res = docs_result(None, output.docs, start, false, None);
         res.affected_rows = output.affected_rows;
+        res.executed_sql = executed_sql;
         res.console_logs = output.logs;
         Ok(vec![res])
     }
@@ -2431,6 +2441,18 @@ pub async fn copy_collections(
     .await
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MongoCopyProgress {
+    pub phase: String,
+    pub collection: String,
+    pub collection_index: usize,
+    pub collection_total: usize,
+    pub docs_copied: u64,
+    pub docs_total: Option<u64>,
+    pub total_docs_copied: u64,
+    pub total_indexes_copied: u64,
+}
+
 pub async fn copy_collections_with_mode(
     src: &MongoDriver,
     src_db: &str,
@@ -2439,13 +2461,39 @@ pub async fn copy_collections_with_mode(
     opts: &[MongoCopyOptions],
     conflict_mode: MongoCopyConflictMode,
 ) -> DbResult<MongoCopyReport> {
+    copy_collections_with_progress(src, src_db, dst, dst_db, opts, conflict_mode, None, |_| {})
+        .await
+}
+
+pub async fn copy_collections_with_progress<F>(
+    src: &MongoDriver,
+    src_db: &str,
+    dst: &MongoDriver,
+    dst_db: &str,
+    opts: &[MongoCopyOptions],
+    conflict_mode: MongoCopyConflictMode,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> DbResult<MongoCopyReport>
+where
+    F: FnMut(MongoCopyProgress),
+{
+    let is_cancelled = || {
+        cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    };
+
     let src_client = src.get_client().await?;
     let dst_client = dst.get_client().await?;
     let src_database = src_client.database(src_db);
 
     let mut report = MongoCopyReport::default();
+    let total_colls = opts.len();
 
-    for opt in opts {
+    for (idx, opt) in opts.iter().enumerate() {
+        if is_cancelled() {
+            return Err(DbError::Query("Copy cancelled by user".into()));
+        }
+
         let target_db_name = opt
             .target_db
             .as_deref()
@@ -2457,13 +2505,6 @@ pub async fn copy_collections_with_mode(
         let src_coll = src_database.collection::<Document>(&opt.source_collection);
         let dst_coll = dst_database.collection::<Document>(&opt.target_collection);
 
-        if opt.drop_target {
-            dst_coll
-                .drop(None)
-                .await
-                .map_err(|e| DbError::Query(format!("Failed to drop target collection: {e}")))?;
-        }
-
         let filter_doc = match opt.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let json: serde_json::Value = serde_json::from_str(raw)
@@ -2471,6 +2512,40 @@ pub async fn copy_collections_with_mode(
                 mongo_value_to_doc(&MongoValue::from_json_value(&json))?
             }
             None => Document::new(),
+        };
+
+        let docs_total = if filter_doc.is_empty() {
+            src_coll.estimated_document_count(None).await.ok()
+        } else {
+            src_coll.count_documents(filter_doc.clone(), None).await.ok()
+        };
+
+        on_progress(MongoCopyProgress {
+            phase: "Copying collection".to_string(),
+            collection: opt.source_collection.clone(),
+            collection_index: idx + 1,
+            collection_total: total_colls,
+            docs_copied: 0,
+            docs_total,
+            total_docs_copied: report.copied_docs,
+            total_indexes_copied: report.copied_indexes,
+        });
+
+        if opt.drop_target {
+            dst_coll
+                .drop(None)
+                .await
+                .map_err(|e| DbError::Query(format!("Failed to drop target collection: {e}")))?;
+        }
+
+        let target_is_empty = opt.drop_target
+            || dst_coll.estimated_document_count(None).await.ok() == Some(0);
+        let effective_mode = if target_is_empty
+            && matches!(conflict_mode, MongoCopyConflictMode::OverwriteSameId)
+        {
+            MongoCopyConflictMode::ErrorOnDuplicate
+        } else {
+            conflict_mode
         };
 
         let mut find_opts = FindOptions::default();
@@ -2492,23 +2567,65 @@ pub async fn copy_collections_with_mode(
             .await
             .map_err(|e| DbError::Query(format!("Copy source find failed: {e}")))?;
 
+        let mut coll_docs_copied = 0_u64;
         let mut batch = Vec::with_capacity(batch_size);
         while let Some(doc) = cursor
             .try_next()
             .await
             .map_err(|e| DbError::Query(format!("Copy cursor error: {e}")))?
         {
+            if is_cancelled() {
+                return Err(DbError::Query("Copy cancelled by user".into()));
+            }
             batch.push(doc);
             if batch.len() >= batch_size {
-                report.copied_docs +=
-                    write_copy_batch(&dst_coll, &mut batch, conflict_mode).await?;
+                let written =
+                    write_copy_batch(&dst_database, &dst_coll, &mut batch, effective_mode).await?;
+                coll_docs_copied += written;
+                report.copied_docs += written;
+                on_progress(MongoCopyProgress {
+                    phase: "Copying collection".to_string(),
+                    collection: opt.source_collection.clone(),
+                    collection_index: idx + 1,
+                    collection_total: total_colls,
+                    docs_copied: coll_docs_copied,
+                    docs_total,
+                    total_docs_copied: report.copied_docs,
+                    total_indexes_copied: report.copied_indexes,
+                });
             }
         }
         if !batch.is_empty() {
-            report.copied_docs += write_copy_batch(&dst_coll, &mut batch, conflict_mode).await?;
+            if is_cancelled() {
+                return Err(DbError::Query("Copy cancelled by user".into()));
+            }
+            let written =
+                write_copy_batch(&dst_database, &dst_coll, &mut batch, effective_mode).await?;
+            coll_docs_copied += written;
+            report.copied_docs += written;
+            on_progress(MongoCopyProgress {
+                phase: "Copying collection".to_string(),
+                collection: opt.source_collection.clone(),
+                collection_index: idx + 1,
+                collection_total: total_colls,
+                docs_copied: coll_docs_copied,
+                docs_total,
+                total_docs_copied: report.copied_docs,
+                total_indexes_copied: report.copied_indexes,
+            });
         }
 
         if opt.copy_indexes {
+            on_progress(MongoCopyProgress {
+                phase: "Restoring indexes".to_string(),
+                collection: opt.source_collection.clone(),
+                collection_index: idx + 1,
+                collection_total: total_colls,
+                docs_copied: coll_docs_copied,
+                docs_total,
+                total_docs_copied: report.copied_docs,
+                total_indexes_copied: report.copied_indexes,
+            });
             report.copied_indexes += restore_indexes(&src_coll, &dst_coll).await?;
         }
 
@@ -2519,6 +2636,7 @@ pub async fn copy_collections_with_mode(
 }
 
 async fn write_copy_batch(
+    dst_database: &mongodb::Database,
     dst_coll: &mongodb::Collection<Document>,
     batch: &mut Vec<Document>,
     mode: MongoCopyConflictMode,
@@ -2558,20 +2676,42 @@ async fn write_copy_batch(
         }
         MongoCopyConflictMode::OverwriteSameId => {
             let mut count = 0_u64;
-            let opts = ReplaceOptions::builder().upsert(true).build();
+            let mut with_id = Vec::new();
+            let mut without_id = Vec::new();
             for doc in docs {
                 if let Some(id) = doc.get("_id").cloned() {
-                    dst_coll
-                        .replace_one(doc! { "_id": id }, doc, opts.clone())
-                        .await
-                        .map_err(|e| DbError::Query(format!("Copy replace_one failed: {e}")))?;
+                    with_id.push(doc! { "q": { "_id": id }, "u": doc, "upsert": true });
                 } else {
-                    dst_coll
-                        .insert_one(doc, None)
-                        .await
-                        .map_err(|e| DbError::Query(format!("Copy insert_one failed: {e}")))?;
+                    without_id.push(doc);
                 }
-                count += 1;
+            }
+            if !without_id.is_empty() {
+                let res = dst_coll
+                    .insert_many(without_id, None)
+                    .await
+                    .map_err(|e| DbError::Query(format!("Copy insert_many failed: {e}")))?;
+                count += res.inserted_ids.len() as u64;
+            }
+            for chunk in with_id.chunks(200) {
+                let cmd = doc! {
+                    "update": dst_coll.name(),
+                    "updates": chunk.to_vec(),
+                    "ordered": false,
+                };
+                let res = dst_database
+                    .run_command(cmd, None)
+                    .await
+                    .map_err(|e| DbError::Query(format!("Copy bulk update failed: {e}")))?;
+                if let Ok(errs) = res.get_array("writeErrors")
+                    && let Some(first) = errs.first()
+                {
+                    let msg = first
+                        .as_document()
+                        .and_then(|d| d.get_str("errmsg").ok())
+                        .unwrap_or("unknown write error");
+                    return Err(DbError::Query(format!("Copy bulk update failed: {msg}")));
+                }
+                count += chunk.len() as u64;
             }
             Ok(count)
         }

@@ -31,6 +31,10 @@ pub enum QueryAction {
     ShowInspector,
     OpenMongoQueryBuilder,
     RunMongoExplain(String),
+    CountMongoAll {
+        result_index: usize,
+        collection: String,
+    },
     CopyText(String),
     EditMongoDoc {
         collection: String,
@@ -759,6 +763,12 @@ fn results(
                             if tab.running.is_none() {
                                 actions.push(QueryAction::Run(sql_to_run(tab, false)));
                             }
+                        }
+                        MongoViewAction::CountAll(collection) => {
+                            actions.push(QueryAction::CountMongoAll {
+                                result_index: index,
+                                collection,
+                            });
                         }
                         MongoViewAction::EditDocument(doc) => {
                             let coll = tab.results[index]

@@ -1,6 +1,10 @@
 //! Modal dialog for copying one or more MongoDB collections.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use egui::RichText;
 use nightdb_core::mongo::{MongoCopyOptions, generate_copy_script};
+use nightdb_drivers::mongo::MongoCopyProgress;
 
 use crate::fonts::semibold;
 use crate::theme::{Palette, Space, TextSize};
@@ -50,6 +54,34 @@ impl Default for MongoCopyDialog {
 pub enum MongoCopyAction {
     Execute(MongoCopyDialog),
     Preview(String),
+}
+
+/// Live progress and completion state for an active MongoDB copy operation.
+#[derive(Debug, Clone)]
+pub struct MongoCopyProgressState {
+    pub active: bool,
+    pub is_database_copy: bool,
+    pub src_db: String,
+    pub dst_db: String,
+    pub progress: MongoCopyProgress,
+    pub finished: bool,
+    pub result: Option<Result<String, String>>,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl Default for MongoCopyProgressState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            is_database_copy: false,
+            src_db: String::new(),
+            dst_db: String::new(),
+            progress: MongoCopyProgress::default(),
+            finished: false,
+            result: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 fn option_label(replace_existing: bool) -> &'static str {
@@ -257,4 +289,159 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
     }
 
     action
+}
+
+/// Render the MongoDB copy progress & completion modal dialog.
+pub fn show_progress(ctx: &egui::Context, state: &mut MongoCopyProgressState) {
+    if !state.active {
+        return;
+    }
+
+    let mut close_clicked = false;
+    let modal = egui::Modal::new(egui::Id::unique("mongo-copy-progress-dialog")).show(ctx, |ui| {
+        let p = Palette::of(ui);
+        ui.set_width(450.0);
+
+        let title = if state.finished {
+            match &state.result {
+                Some(Ok(_)) => "MongoDB Copy Complete",
+                Some(Err(err)) if err.to_ascii_lowercase().contains("cancelled") => {
+                    "MongoDB Copy Cancelled"
+                }
+                _ => "MongoDB Copy Failed",
+            }
+        } else if state.is_database_copy {
+            "Copying MongoDB Database…"
+        } else {
+            "Copying MongoDB Collection…"
+        };
+        ui.label(RichText::new(title).font(semibold(TextSize::LG)));
+
+        let route = if state.src_db.is_empty() {
+            state.dst_db.clone()
+        } else {
+            format!("{} -> {}", state.src_db, state.dst_db)
+        };
+        if !route.is_empty() {
+            ui.label(RichText::new(route).size(TextSize::SM).color(p.text_dim));
+        }
+        ui.add_space(Space::MD);
+
+        if state.finished {
+            match &state.result {
+                Some(Ok(summary)) => {
+                    ui.add(egui::ProgressBar::new(1.0).text("100.0%"));
+                    ui.add_space(Space::SM);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Done:")
+                                .font(semibold(TextSize::MD))
+                                .color(p.added),
+                        );
+                        ui.label(RichText::new(summary).color(p.text));
+                    });
+                }
+                Some(Err(err)) => {
+                    ui.label(
+                        RichText::new(err)
+                            .color(p.deleted)
+                            .font(semibold(TextSize::MD)),
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("Done.").color(p.added));
+                }
+            }
+
+            ui.add_space(Space::MD);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::primary_button(ui, Some(Icon::Check), "Done").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        } else {
+            let pr = &state.progress;
+            let phase_text = if pr.collection.is_empty() {
+                if pr.phase.is_empty() {
+                    "Preparing copy…".to_string()
+                } else {
+                    pr.phase.clone()
+                }
+            } else if pr.collection_total > 1 {
+                format!(
+                    "{}: {} ({}/{})",
+                    pr.phase, pr.collection, pr.collection_index, pr.collection_total
+                )
+            } else {
+                format!("{}: {}", pr.phase, pr.collection)
+            };
+            ui.label(RichText::new(phase_text).font(semibold(TextSize::MD)));
+            ui.add_space(Space::SM);
+
+            let frac = if let Some(total) = pr.docs_total
+                && total > 0
+            {
+                let coll_frac = (pr.docs_copied as f32 / total as f32).clamp(0.0, 1.0);
+                if pr.collection_total > 1 {
+                    let done_colls = pr.collection_index.saturating_sub(1) as f32;
+                    ((done_colls + coll_frac) / pr.collection_total as f32).clamp(0.0, 1.0)
+                } else {
+                    coll_frac
+                }
+            } else if pr.collection_total > 0 {
+                (pr.collection_index.saturating_sub(1) as f32 / pr.collection_total as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .text(format!("{:.1}%", frac * 100.0))
+                    .animate(true),
+            );
+            ui.add_space(Space::SM);
+
+            let stats = if let Some(total) = pr.docs_total {
+                if pr.collection_total > 1 {
+                    format!(
+                        "Collection docs: {} / {}   •   Total copied: {}   •   Indexes: {}",
+                        pr.docs_copied, total, pr.total_docs_copied, pr.total_indexes_copied
+                    )
+                } else {
+                    format!(
+                        "Documents copied: {} / {}   •   Indexes: {}",
+                        pr.docs_copied, total, pr.total_indexes_copied
+                    )
+                }
+            } else {
+                format!(
+                    "Documents copied: {}   •   Indexes: {}",
+                    pr.total_docs_copied, pr.total_indexes_copied
+                )
+            };
+            ui.label(RichText::new(stats).size(TextSize::SM).color(p.text_dim));
+            ui.add_space(Space::MD);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancelling = state.cancel_flag.load(Ordering::Relaxed);
+                    if ui
+                        .add_enabled(
+                            !cancelling,
+                            egui::Button::new(if cancelling { "Cancelling…" } else { "Cancel" }),
+                        )
+                        .clicked()
+                    {
+                        state.cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                });
+            });
+        }
+    });
+
+    if state.finished && (close_clicked || modal.should_close()) {
+        state.active = false;
+    }
 }

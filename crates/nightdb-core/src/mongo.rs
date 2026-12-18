@@ -552,6 +552,13 @@ fn check_val_type_changes(
 /// Returns `Err("REQUIRES_JS_RUNTIME")` when arbitrary JavaScript constructs
 /// (`var`, `let`, `const`, `function`, `for`, `while`, `if`, `=>`) are used.
 pub fn parse_mongo_script(script: &str) -> Result<Vec<MongoCommand>, String> {
+    parse_mongo_script_with_sources(script)
+        .map(|items| items.into_iter().map(|(cmd, _)| cmd).collect())
+}
+
+/// Parse a Mongo shell script into fast-path commands along with each
+/// command's trimmed source slice.
+pub fn parse_mongo_script_with_sources(script: &str) -> Result<Vec<(MongoCommand, String)>, String> {
     if contains_js_constructs(script) {
         return Err("REQUIRES_JS_RUNTIME".to_string());
     }
@@ -563,8 +570,13 @@ pub fn parse_mongo_script(script: &str) -> Result<Vec<MongoCommand>, String> {
         if parser.is_eof() {
             break;
         }
+        let start = parser.pos;
         match parser.parse_statement() {
-            Ok(cmd) => commands.push(cmd),
+            Ok(cmd) => {
+                let end = parser.pos.min(script.len());
+                let src = script[start..end].trim().to_string();
+                commands.push((cmd, src));
+            }
             Err(e) => {
                 if e.starts_with("Unsupported `show` target")
                     || e.starts_with("Expected database name after `use`")

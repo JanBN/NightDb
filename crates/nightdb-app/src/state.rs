@@ -83,6 +83,13 @@ pub enum AppEvent {
         generation: u64,
         total: u64,
     },
+    MongoCountAll {
+        tab: u64,
+        generation: u64,
+        result_index: Option<usize>,
+        collection: String,
+        result: Result<u64, String>,
+    },
     Script {
         tab: u64,
         generation: u64,
@@ -124,6 +131,8 @@ pub enum AppEvent {
     },
     /// Outcome of a background task, shown as a toast (`true` = error).
     Notice(bool, String),
+    /// Progress update while copying MongoDB collections.
+    MongoCopyProgress(nightdb_drivers::mongo::MongoCopyProgress),
     /// Result of copying one or more MongoDB collections.
     MongoCopied {
         target: SessionKey,

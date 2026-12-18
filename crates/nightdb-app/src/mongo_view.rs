@@ -76,6 +76,8 @@ pub struct MongoViewState {
     pub json_search: String,
     /// Active match index for JSON view search.
     pub json_search_match_idx: usize,
+    /// True while a background `Count All` query is running.
+    pub counting_all: bool,
 }
 
 impl Default for MongoViewState {
@@ -103,6 +105,7 @@ impl Default for MongoViewState {
             json_word_wrap: false,
             json_search: String::new(),
             json_search_match_idx: 0,
+            counting_all: false,
         }
     }
 }
@@ -113,6 +116,7 @@ pub enum MongoViewAction {
     RunExplain,
     CopyText(String),
     Refresh,
+    CountAll(String),
     EditDocument(MongoValue),
     ViewPrefsChanged(MongoViewMode, usize),
 }
@@ -267,16 +271,26 @@ pub fn show_mongo_results(
                 );
 
                 let doc_count = mongo.total_count.unwrap_or(all_docs.len() as u64);
+                let doc_count_str = crate::grid::group(doc_count);
                 let count_label = if filtered_indices.is_some() && total_docs != all_docs.len() {
-                    format!("{total_docs} / {doc_count} Docs")
+                    format!(
+                        "{} / {doc_count_str} Docs",
+                        crate::grid::group(total_docs as u64)
+                    )
                 } else {
-                    format!("{doc_count} Docs")
+                    format!("{doc_count_str} Docs")
                 };
-                ui.label(
+                let count_resp = ui.label(
                     RichText::new(count_label)
                         .size(TextSize::SM)
                         .color(p.text),
                 );
+                if let Some(total) = mongo.total_count {
+                    count_resp.on_hover_text(format!(
+                        "Total documents in collection: {}",
+                        crate::grid::group(total)
+                    ));
+                }
 
                 ui.separator();
 
@@ -417,6 +431,31 @@ pub fn show_mongo_results(
 
                 if ui.button("Refresh").clicked() {
                     actions.push(MongoViewAction::Refresh);
+                }
+
+                if !mongo.is_explain
+                    && let Some(coll) = mongo.collection.as_deref().filter(|c| !c.is_empty())
+                {
+                    if ui
+                        .add_enabled(!state.counting_all, egui::Button::new("Count All"))
+                        .on_hover_text("Count all documents in this collection")
+                        .clicked()
+                    {
+                        state.counting_all = true;
+                        actions.push(MongoViewAction::CountAll(coll.to_string()));
+                    }
+                    if state.counting_all {
+                        ui.add(egui::Spinner::new().size(14.0));
+                    } else if let Some(total) = mongo.total_count {
+                        let total_str = crate::grid::group(total);
+                        ui.label(
+                            RichText::new(format!("{total_str} Docs"))
+                                .size(TextSize::SM)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .on_hover_text(format!("Total documents in collection: {total_str}"));
+                    }
                 }
             });
         });

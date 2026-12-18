@@ -2715,6 +2715,9 @@ impl NightDbApp {
                     }
                 }
             }
+            TableAction::CountMongoAll { collection } => {
+                self.count_mongo_all(master, None, collection);
+            }
             TableAction::CopyText(text) => {
                 self.ctx.copy_text(text);
                 self.toast(false, "Copied to clipboard".to_string());
@@ -3007,6 +3010,12 @@ impl NightDbApp {
                     };
                     self.run_query(id, explain_sql);
                 }
+            }
+            QueryAction::CountMongoAll {
+                result_index,
+                collection,
+            } => {
+                self.count_mongo_all(id, Some(result_index), collection);
             }
             QueryAction::CopyText(text) => {
                 self.ctx.copy_text(text);
@@ -3533,6 +3542,7 @@ impl NightDbApp {
                 }
             }
         }
+        crate::mongo_copy_dialog::show_progress(ctx, &mut self.mongo_copy_progress);
         if let Some(action) = crate::mongo_doc_dialog::show(ctx, &mut self.mongo_doc_dlg) {
             match action {
                 crate::mongo_doc_dialog::MongoDocAction::CopyJson(text) => {
