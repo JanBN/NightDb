@@ -1082,7 +1082,7 @@ pub fn new_query_picker_dialog(
         );
         ui.add_space(Space::SM);
 
-        let filter_resp = widgets::clearable_text_edit(
+        let filter_resp = widgets::filter_text_edit(
             ui,
             &mut picker.filter,
             Some(f32::INFINITY),

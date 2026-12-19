@@ -362,7 +362,7 @@ pub fn show_mongo_results(
                 ui.separator();
 
                 // Search filter
-                widgets::clearable_text_edit(ui, &mut state.search, Some(110.0), |te| {
+                widgets::filter_text_edit(ui, &mut state.search, Some(110.0), |te| {
                     te.hint_text("Filter…")
                 });
 
@@ -1320,7 +1320,7 @@ fn show_table_mode(
 
         ui.horizontal(|ui| {
             let col_w = ui.available_width() - 4.0;
-            widgets::clearable_text_edit(ui, &mut state.columns_search, Some(col_w), |te| {
+            widgets::filter_text_edit(ui, &mut state.columns_search, Some(col_w), |te| {
                 te.hint_text("Filter columns…")
             });
         });
@@ -1871,7 +1871,7 @@ fn render_leaf_filter(
     let stroke = if invalid {
         Stroke::new(1.5, p.deleted)
     } else if active {
-        Stroke::new(1.0, FILTER_ACTIVE)
+        Stroke::new(1.5, FILTER_ACTIVE)
     } else if focused {
         Stroke::new(1.0, p.accent)
     } else {
@@ -2049,11 +2049,9 @@ fn show_json_mode(
         }
 
         ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut state.json_search)
-                .hint_text(t!("mcp.ui.search_hint").as_ref())
-                .desired_width(150.0),
-        );
+        widgets::filter_text_edit(ui, &mut state.json_search, Some(150.0), |te| {
+            te.hint_text(t!("mcp.ui.search_hint").as_ref())
+        });
         if !state.json_search.trim().is_empty() {
             let lower_t = all_json.to_ascii_lowercase();
             let lower_q = state.json_search.trim().to_ascii_lowercase();

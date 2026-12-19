@@ -442,7 +442,7 @@ fn history_menu(ui: &mut Ui, tab: &mut QueryTab, history: &mut History) {
             ui.set_width(520.0);
             let id = egui::Id::unique(("history-search", tab.id));
             let mut search: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-            widgets::clearable_text_edit(ui, &mut search, Some(f32::INFINITY), |te| {
+            widgets::filter_text_edit(ui, &mut search, Some(f32::INFINITY), |te| {
                 te.hint_text("Search history…")
             });
             ui.data_mut(|d| d.insert_temp(id, search.clone()));

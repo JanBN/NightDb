@@ -822,10 +822,11 @@ pub fn render_mcp_tab(
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.spacing_mut().item_spacing.y = 6.0;
-                                    ui.add(
-                                        TextEdit::singleline(&mut mcp.log_filter_text)
-                                            .hint_text(t!("mcp.ui.filter_hint").as_ref())
-                                            .desired_width(220.0),
+                                    widgets::filter_text_edit(
+                                        ui,
+                                        &mut mcp.log_filter_text,
+                                        Some(220.0),
+                                        |te| te.hint_text(t!("mcp.ui.filter_hint").as_ref()),
                                     );
                                     for (flt, lbl) in [
                                         (McpLogFilter::All, t!("mcp.ui.filter_all")),
@@ -2082,10 +2083,11 @@ fn render_inspect_modal(
                         }
 
                         ui.separator();
-                        ui.add(
-                            TextEdit::singleline(&mut modal.search_query)
-                                .hint_text(t!("mcp.ui.search_hint").as_ref())
-                                .desired_width(150.0),
+                        widgets::filter_text_edit(
+                            ui,
+                            &mut modal.search_query,
+                            Some(150.0),
+                            |te| te.hint_text(t!("mcp.ui.search_hint").as_ref()),
                         );
 
                         let active_raw = match modal.pane {
@@ -2365,10 +2367,11 @@ fn render_inspect_modal(
                             if ui.selectable_label(modal.word_wrap, t!("mcp.ui.word_wrap").as_ref()).pointer().clicked() {
                                 modal.word_wrap = !modal.word_wrap;
                             }
-                            ui.add(
-                                TextEdit::singleline(&mut modal.search_query)
-                                    .hint_text(t!("mcp.ui.search_hint").as_ref())
-                                    .desired_width(150.0),
+                            widgets::filter_text_edit(
+                                ui,
+                                &mut modal.search_query,
+                                Some(150.0),
+                                |te| te.hint_text(t!("mcp.ui.search_hint").as_ref()),
                             );
                         }
                         if req.edited_query != req.query_text

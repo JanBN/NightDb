@@ -385,7 +385,7 @@ pub fn show(
                                 .font(FontId::monospace(TextSize::MD))
                                 .color(p.accent),
                         );
-                        widgets::clearable_text_edit(
+                        widgets::filter_text_edit(
                             ui,
                             &mut state.query,
                             Some(f32::INFINITY),

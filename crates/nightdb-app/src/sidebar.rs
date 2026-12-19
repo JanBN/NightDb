@@ -15,7 +15,7 @@ use crate::catalog::CatalogCache;
 use crate::fonts::semibold;
 use crate::settings::{ConnectionGroupBy, ConnectionSortBy, ConnectionViewSettings};
 use crate::state::{Session, SessionKey, SessionStatus};
-use crate::theme::{Palette, Radius, Space, TabColor, TextSize};
+use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TabColor, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 
 const ROW_H: f32 = 24.0;
@@ -611,8 +611,11 @@ fn search_field(
 ) {
     let p = Palette::of(ui);
     let focused = ui.memory(|m| m.has_focus(id));
+    let active = !text.trim().is_empty();
     let (rect, frame) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-    let stroke = if focused {
+    let stroke = if active {
+        Stroke::new(1.5, FILTER_ACTIVE)
+    } else if focused {
         Stroke::new(1.5, p.accent)
     } else {
         Stroke::new(1.0, p.border)
@@ -620,7 +623,13 @@ fn search_field(
     ui.painter()
         .rect(rect, Radius::MD, p.bg, stroke, StrokeKind::Inside);
     let icon = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
-    let tint = if focused { p.accent } else { p.text_dim };
+    let tint = if active {
+        FILTER_ACTIVE
+    } else if focused {
+        p.accent
+    } else {
+        p.text_dim
+    };
     widgets::paint_icon(ui.painter(), icon, Icon::Search, tint);
 
     let input = Rect::from_min_max(

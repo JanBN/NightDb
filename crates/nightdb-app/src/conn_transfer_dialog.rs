@@ -1005,7 +1005,7 @@ pub fn show_import_modal(
 
             // Search + quick select bar
             ui.horizontal(|ui| {
-                widgets::clearable_text_edit(ui, &mut state.search, Some(220.0), |te| {
+                widgets::filter_text_edit(ui, &mut state.search, Some(220.0), |te| {
                     te.hint_text("Filter connections…")
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

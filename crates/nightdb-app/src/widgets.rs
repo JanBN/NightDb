@@ -1214,3 +1214,22 @@ pub fn clearable_text_edit(
     resp.rect = frame_rect;
     resp
 }
+
+/// Single-line filter/search input with inline clear (`×`) button and a strong orange border when active.
+pub fn filter_text_edit(
+    ui: &mut Ui,
+    text: &mut String,
+    desired_width: Option<f32>,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
+    let resp = clearable_text_edit(ui, text, desired_width, configure);
+    if !text.trim().is_empty() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            Radius::MD,
+            Stroke::new(1.5, crate::theme::FILTER_ACTIVE),
+            StrokeKind::Inside,
+        );
+    }
+    resp
+}

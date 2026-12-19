@@ -180,7 +180,7 @@ pub fn show(
 
                     let input = ui
                         .horizontal(|ui| {
-                            let te = widgets::clearable_text_edit(
+                            let te = widgets::filter_text_edit(
                                 ui,
                                 &mut state.query,
                                 Some((ui.available_width() - 30.0).max(120.0)),

@@ -196,7 +196,7 @@ pub fn show(
     let modal = egui::Modal::new(egui::Id::unique("quick-open")).show(ctx, |ui| {
         let p = Palette::of(ui);
         ui.set_width(560.0);
-        let input = widgets::clearable_text_edit(ui, &mut state.query, Some(f32::INFINITY), |te| {
+        let input = widgets::filter_text_edit(ui, &mut state.query, Some(f32::INFINITY), |te| {
             te.hint_text("Type a table, view, routine or column name…")
         });
         input.request_focus();

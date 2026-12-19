@@ -440,7 +440,7 @@ pub fn show_search_controls(
         );
     }
 
-    let search_resp = widgets::clearable_text_edit(ui, search, Some(140.0), |te| {
+    let search_resp = widgets::filter_text_edit(ui, search, Some(140.0), |te| {
         te.id(search_id).hint_text("Search… (Ctrl+F)")
     });
     if *focus_search {

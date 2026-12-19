@@ -168,7 +168,7 @@ pub fn show(
 
 fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
     let p = Palette::of(ui);
-    widgets::clearable_text_edit(ui, &mut state.search, Some(f32::INFINITY), |te| {
+    widgets::filter_text_edit(ui, &mut state.search, Some(f32::INFINITY), |te| {
         te.hint_text("Search columns…")
     });
     ui.horizontal(|ui| {
@@ -385,7 +385,7 @@ fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableActio
                         .size(TextSize::XS)
                         .color(p.text_dim),
                 );
-                let search = widgets::clearable_text_edit(
+                let search = widgets::filter_text_edit(
                     ui,
                     &mut tab.search,
                     Some(f32::INFINITY),
@@ -443,7 +443,7 @@ fn filters_section(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableActio
                         ui.painter().rect_stroke(
                             input.rect,
                             Radius::MD,
-                            egui::Stroke::new(1.0, FILTER_ACTIVE),
+                            egui::Stroke::new(1.5, FILTER_ACTIVE),
                             egui::StrokeKind::Inside,
                         );
                     }

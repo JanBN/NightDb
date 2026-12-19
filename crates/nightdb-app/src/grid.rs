@@ -2569,7 +2569,7 @@ impl Grid<'_> {
         let stroke = if invalid {
             Stroke::new(1.5, p.deleted)
         } else if active {
-            Stroke::new(1.0, FILTER_ACTIVE)
+            Stroke::new(1.5, FILTER_ACTIVE)
         } else if focused {
             Stroke::new(1.0, p.accent)
         } else {

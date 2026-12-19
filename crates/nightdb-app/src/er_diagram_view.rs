@@ -557,7 +557,7 @@ fn toolbar(
         }
         ui.separator();
 
-        widgets::clearable_text_edit(ui, &mut tab.diagram.filter_text, Some(160.0), |te| {
+        widgets::filter_text_edit(ui, &mut tab.diagram.filter_text, Some(160.0), |te| {
             te.hint_text("Filter tables or columns…")
         });
 

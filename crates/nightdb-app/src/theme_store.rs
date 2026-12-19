@@ -820,7 +820,7 @@ impl NightDbApp {
                     trigger_search = true;
                 }
                 let edit_w = ui.available_width().max(60.0);
-                let resp = widgets::clearable_text_edit(
+                let resp = widgets::filter_text_edit(
                     ui,
                     &mut self.theme_browser.search_query,
                     Some(edit_w),

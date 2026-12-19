@@ -808,7 +808,7 @@ fn diagram_canvas(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSche
             vec2(overlay_w, 26.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(overlay_rect), |ui| {
-            widgets::clearable_text_edit(
+            widgets::filter_text_edit(
                 ui,
                 &mut tab.column_filter,
                 Some(overlay_w),
@@ -1278,7 +1278,7 @@ fn add_table_window(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSc
         .resizable(true)
         .default_size(vec2(300.0, 360.0))
         .show(ui.ctx(), |ui| {
-            widgets::clearable_text_edit(
+            widgets::filter_text_edit(
                 ui,
                 &mut tab.add_table_search,
                 Some(f32::INFINITY),
