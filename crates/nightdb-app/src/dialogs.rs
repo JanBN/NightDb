@@ -3,6 +3,7 @@ use egui::{RichText, Ui};
 use nightdb_core::model::{ConnectionConfig, DbKind, SshAuthMethod, new_connection_id};
 
 use crate::editor::code_view;
+use crate::Review;
 use crate::fonts::semibold;
 use crate::theme::{Palette, Space, TabColor, TextSize};
 use crate::widgets::{self, Icon};
@@ -596,15 +597,18 @@ pub fn connection_form(ctx: &egui::Context, form: &mut ConnectionForm) -> FormRe
 }
 
 /// Review of the statements that will be committed. `Some(true)` commits.
-pub fn review(
-    ctx: &egui::Context,
-    sql: &str,
-    kind: DbKind,
-    count: usize,
-    committing: bool,
-    error: Option<&str>,
-) -> Option<bool> {
+pub fn review(ctx: &egui::Context, review: &mut Review) -> Option<bool> {
     let mut answer = None;
+    let mut changed = false;
+    let (kind, count, committing) = (review.kind, review.staged.len(), review.committing);
+    let Review {
+        sql,
+        error,
+        references,
+        cascade,
+        ..
+    } = &mut *review;
+    let error = error.as_deref();
     let modal = egui::Modal::new(egui::Id::unique("review-changes")).show(ctx, |ui| {
         let p = Palette::of(ui);
         ui.set_width(640.0);
@@ -628,6 +632,40 @@ pub fn review(
                     .auto_shrink([false, true])
                     .show(ui, |ui| code_view(ui, sql, kind));
             });
+        if !references.is_empty() {
+            ui.add_space(Space::SM);
+            ui.add_enabled_ui(!committing, |ui| {
+                changed |= ui
+                    .checkbox(cascade, "Delete references CASCADE")
+                    .changed();
+                if !*cascade {
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    for (label, on) in [("Check all", true), ("Uncheck all", false)] {
+                        if ui.button(label).clicked() {
+                            references.iter_mut().for_each(|r| r.2 = on);
+                            changed = true;
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("cascade-references")
+                    .max_height(140.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (schema, table, on) in references.iter_mut() {
+                            let label = match schema.as_deref() {
+                                Some(s) if !["", "dbo", "main", "public"].contains(&s) => {
+                                    format!("{s}.{table}")
+                                }
+                                _ => table.clone(),
+                            };
+                            changed |= ui.checkbox(on, label).changed();
+                        }
+                    });
+            });
+        }
         if let Some(error) = error {
             ui.add_space(Space::SM);
             egui::Frame::new()
@@ -673,6 +711,9 @@ pub fn review(
             });
         });
     });
+    if changed {
+        review.rebuild();
+    }
     if modal.should_close() && answer.is_none() {
         answer = Some(false);
     }
@@ -804,6 +845,7 @@ pub enum MongoPromptTarget {
     CreateDatabase { conn_id: String },
     CreateCollection { key: crate::state::SessionKey },
     RenameCollection { key: crate::state::SessionKey, old_name: String },
+    BackupCollection { key: crate::state::SessionKey, name: String },
     RenameDatabase { key: crate::state::SessionKey },
 }
 

@@ -1543,7 +1543,7 @@ impl Grid<'_> {
             ui.ctx().copy_text(column.name.clone());
             ui.close();
         }
-        if ui.button("View value                              F4").clicked() {
+        if ui.button("View value                              F3").clicked() {
             events.push(GridEvent::OpenInspector);
             ui.close();
         }

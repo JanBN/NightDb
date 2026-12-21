@@ -11,6 +11,7 @@ use egui::{
 };
 use nightdb_core::mcp::{McpApprovalPolicy, McpLogEntry, McpLogStatus};
 use nightdb_core::model::ConnectionConfig;
+use nightdb_core::write_guard::{ScriptAccess, classify_script};
 use rust_i18n::t;
 
 use crate::code_format::{self, ContentKind};
@@ -610,6 +611,7 @@ pub fn render_mcp_tab(
                                                     });
 
                                                     render_reason_banner(ui, p, req.reason.as_deref(), true);
+                                                    let is_write = render_access_verdict(ui, p, req);
 
                                                     if let Some(warn) = &req.warning {
                                                         Frame::new()
@@ -742,11 +744,11 @@ pub fn render_mcp_tab(
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 8.0;
                                                         let approve_btn = egui::Button::new(
-                                                            RichText::new(t!("mcp.ui.approve_and_run").as_ref())
+                                                            RichText::new(t!(if is_write { "mcp.verdict.approve_write" } else { "mcp.ui.approve_and_run" }).as_ref())
                                                                 .font(semibold(TextSize::SM))
                                                                 .color(Color32::WHITE),
                                                         )
-                                                        .fill(p.added)
+                                                        .fill(if is_write { p.deleted } else { p.added })
                                                         .corner_radius(Radius::MD)
                                                         .min_size(vec2(138.0, 28.0));
                                                         if ui.add(approve_btn).pointer().clicked() {
@@ -2321,6 +2323,8 @@ fn render_inspect_modal(
 
                     ui.add_space(8.0);
                     render_reason_banner(ui, p, req.reason.as_deref(), true);
+                    let is_write = render_access_verdict(ui, p, req);
+                    ui.add_space(4.0);
                     if let Some(warn) = &req.warning {
                         Frame::new()
                             .fill(p.deleted.gamma_multiply(0.12))
@@ -2448,11 +2452,11 @@ fn render_inspect_modal(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let approve_btn = egui::Button::new(
-                            RichText::new(t!("mcp.ui.approve_and_run").as_ref())
+                            RichText::new(t!(if is_write { "mcp.verdict.approve_write" } else { "mcp.ui.approve_and_run" }).as_ref())
                                 .font(semibold(TextSize::SM))
                                 .color(Color32::WHITE),
                         )
-                        .fill(p.added)
+                        .fill(if is_write { p.deleted } else { p.added })
                         .corner_radius(Radius::MD)
                         .min_size(vec2(148.0, 30.0));
                         if ui.add(approve_btn).pointer().clicked() {
@@ -2484,6 +2488,40 @@ fn render_inspect_modal(
     if keep_open {
         mcp.inspect_modal = Some(modal);
     }
+}
+
+/// Tells the approver whether the (possibly edited) script writes. Returns `true` for a write.
+fn render_access_verdict(ui: &mut Ui, p: Palette, req: &PendingMcpRequest) -> bool {
+    let Some(kind) = req.kind.filter(|_| req.request_type == "execute_query") else {
+        return false;
+    };
+    let (text, color, size, is_write) = match classify_script(kind, &req.edited_query) {
+        ScriptAccess::ReadOnly => (t!("mcp.verdict.read_only"), p.added, TextSize::SM, false),
+        ScriptAccess::Write(op) => (t!("mcp.verdict.write", op = op), p.deleted, TextSize::XL, true),
+        ScriptAccess::Unknown(what) => (
+            t!("mcp.verdict.unknown", what = what),
+            p.modified,
+            TextSize::SM,
+            false,
+        ),
+    };
+    let (fill, text_color) = if is_write {
+        (color, Color32::WHITE)
+    } else {
+        (color.gamma_multiply(0.12), color)
+    };
+    Frame::new()
+        .fill(fill)
+        .corner_radius(Radius::SM)
+        .inner_margin(Margin::symmetric(12, 8))
+        .stroke(Stroke::new(1.5, color))
+        .show(ui, |ui| {
+            if is_write {
+                ui.set_min_width(ui.available_width());
+            }
+            ui.label(RichText::new(text.as_ref()).font(semibold(size)).color(text_color));
+        });
+    is_write
 }
 
 fn render_reason_banner(ui: &mut Ui, p: Palette, reason: Option<&str>, show_missing: bool) {

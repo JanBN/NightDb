@@ -13,7 +13,7 @@ mcp:
     auto_read_tag: "RECOMMENDED FOR AI"
     auto_all_tag: "FULL AUTONOMY"
     require_all_desc: "Every SQL/Mongo query and server list request requires manual approval."
-    auto_read_desc: "Single SELECT and Mongo read operations (find, count) run immediately. Writes (INSERT, UPDATE, DELETE, drop) require approval."
+    auto_read_desc: "Read-only SQL and Mongo scripts run immediately, including several statements. Writes and anything uncertain require approval."
     auto_all_desc: "All queries, writes, and server discovery run immediately without any confirmation."
     require_all_db_rule: "DB: Confirm"
     auto_read_db_rule: "Read: Auto · Write: Confirm"
@@ -21,10 +21,14 @@ mcp:
     discovery_confirm: "Discovery: Confirm"
     discovery_auto: "Discovery: Auto"
 
+  verdict:
+    read_only: "Read only — no write found in any statement. Safe to approve."
+    write: "WRITE! You are approving a data change: %{op}"
+    unknown: "I see no write, but cannot guarantee it (%{what}). Check before approving."
+    approve_write: "Approve WRITE & Run"
+
   validation:
     empty_query: "Query is empty"
-    multi_statement: "Query contains multiple statements separated by semicolons (;)"
-    mongo_trailing_code: "Additional code or statement found after semicolon (;)"
     modifying_op: "Query contains modifying operation '%{op}'"
 
   warning:

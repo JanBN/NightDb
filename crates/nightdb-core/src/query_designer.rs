@@ -1187,6 +1187,7 @@ mod tests {
         let mut d = QueryDesignerState::default();
         let mut orders = sample_table("orders", &["id", "customer_id", "total"]);
         orders.foreign_keys.push(ForeignKeyInfo {
+            name: String::new(),
             from_column: "customer_id".into(),
             to_schema: None,
             to_table: "customers".into(),

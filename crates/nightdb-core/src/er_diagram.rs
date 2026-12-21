@@ -351,6 +351,7 @@ mod tests {
             foreign_keys: fks
                 .into_iter()
                 .map(|(from_col, to_tbl, to_col)| ForeignKeyInfo {
+                    name: String::new(),
                     from_column: from_col.to_string(),
                     to_schema: None,
                     to_table: to_tbl.to_string(),

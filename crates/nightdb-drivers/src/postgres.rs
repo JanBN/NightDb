@@ -408,7 +408,7 @@ impl DbDriver for PostgresDriver {
 
         let sql = format!(
             "SELECT n.nspname::text, t.relname::text, a.attname::text, fn.nspname::text, \
-                    ft.relname::text, fa.attname::text \
+                    ft.relname::text, fa.attname::text, c.conname::text \
              FROM pg_constraint c \
              JOIN pg_class t ON t.oid = c.conrelid \
              JOIN pg_namespace n ON n.oid = t.relnamespace \
@@ -422,6 +422,7 @@ impl DbDriver for PostgresDriver {
         for r in client.query(&sql, &[]).await.map_err(pg_error)? {
             if let Some(table) = tables.get_mut(&(r.get(0), r.get(1))) {
                 table.foreign_keys.push(ForeignKeyInfo {
+                    name: r.get(6),
                     from_column: r.get(2),
                     to_schema: Some(r.get(3)),
                     to_table: r.get(4),
@@ -638,7 +639,7 @@ impl DbDriver for PostgresDriver {
                 .execute(&sql, &refs(&values))
                 .await
                 .map_err(pg_error)?;
-            if !matches!(change, RowChange::Insert { .. }) && affected != 1 {
+            if change.expects_one_row() && affected != 1 {
                 return Err(DbError::Query(format!(
                     "Expected to change exactly one row, but {affected} matched. Nothing was saved; refresh and try again."
                 )));

@@ -460,6 +460,7 @@ fn read_table(
                     .unwrap_or_default();
             }
             ForeignKeyInfo {
+                name: text(&r[0]),
                 from_column: text(&r[3]),
                 to_schema: Some("main".into()),
                 to_table,
@@ -627,7 +628,7 @@ fn apply(
         }
         stmt.collect(conn, usize::MAX)?;
         let affected = conn.changes();
-        if !matches!(change, RowChange::Insert { .. }) && affected != 1 {
+        if change.expects_one_row() && affected != 1 {
             return Err(DbError::Query(format!(
                 "Expected to change exactly one row, but {affected} matched. Nothing was saved; refresh and try again."
             )));
@@ -855,11 +856,19 @@ impl DbDriver for SqliteDriver {
         let table = table.to_string();
         let changes = changes.to_vec();
         self.with_conn(move |conn| {
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            // SQLite ignores foreign keys unless asked; restore the session's choice afterwards.
+            let enforced = conn
+                .rows("PRAGMA foreign_keys")?
+                .first()
+                .is_some_and(|r| int(&r[0]) != 0);
+            conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN IMMEDIATE;")?;
             let result = apply(conn, schema.as_deref(), &table, &changes)
                 .and_then(|n| conn.execute_batch("COMMIT;").map(|()| n));
             if result.is_err() {
                 let _ = conn.execute_batch("ROLLBACK;");
+            }
+            if !enforced {
+                let _ = conn.execute_batch("PRAGMA foreign_keys = OFF;");
             }
             result
         })
@@ -896,6 +905,40 @@ impl DbDriver for SqliteDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nightdb_core::changes::{cascade_paths, with_cascade};
+
+    #[tokio::test]
+    async fn delete_respects_foreign_keys_and_cascades_on_request() {
+        let path = temp_db("cascade");
+        run_setup(
+            &path,
+            "CREATE TABLE a (id INTEGER PRIMARY KEY);
+             CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER REFERENCES b(id));
+             INSERT INTO a VALUES (1), (2);
+             INSERT INTO b VALUES (10, 1), (20, 2);
+             INSERT INTO c VALUES (100, 10), (200, 20);",
+        )
+        .unwrap();
+        let drv = SqliteDriver::new(&path);
+        let tables = drv.list_schema().await.unwrap().tables;
+        let delete = [RowChange::Delete {
+            key: vec![("id".into(), CellValue::Int(1))],
+        }];
+
+        assert!(drv.apply_changes(Some("main"), "a", &delete).await.is_err());
+
+        let paths = cascade_paths(DbKind::Sqlite, &tables, Some("main"), "a");
+        let changes = with_cascade(&delete, &paths);
+        assert_eq!(drv.apply_changes(Some("main"), "a", &changes).await.unwrap(), 3);
+        let left = drv
+            .execute_script("SELECT id FROM a UNION ALL SELECT id FROM b UNION ALL SELECT id FROM c", 10)
+            .await
+            .unwrap();
+        let ids: Vec<_> = left[0].rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(ids, [2, 20, 200].map(CellValue::Int));
+        let _ = std::fs::remove_file(&path);
+    }
     use nightdb_core::model::{SortDir, SortSpec};
 
     fn temp_db(tag: &str) -> String {

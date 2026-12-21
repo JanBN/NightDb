@@ -99,8 +99,11 @@ pub enum SidebarAction {
     CreateTable(SessionKey),
     RenameTable(SessionKey, TableInfo),
     DuplicateTable(SessionKey, TableInfo),
+    BackupTable(SessionKey, TableInfo),
+    BackupMongoCollection(SessionKey, String),
     TruncateTable(SessionKey, TableInfo),
     DropTable(SessionKey, TableInfo),
+    DropTables(SessionKey, Vec<TableInfo>),
     DropRoutine(SessionKey, RoutineInfo),
     CreateIndex(SessionKey, TableInfo),
     GenerateSampleData(SessionKey, TableInfo),
@@ -180,6 +183,8 @@ pub struct SidebarState {
     last_conn_search: String,
     scroll_to_selected: bool,
     pub selected_tables: HashSet<(SessionKey, String)>,
+    /// Where a Shift+click range of tables starts.
+    pub last_table_anchor: Option<(SessionKey, String)>,
     pub selected_databases: HashSet<SessionKey>,
     pub last_database_anchor: Option<SessionKey>,
     pub sidebar_focused: bool,
@@ -247,6 +252,7 @@ impl Default for SidebarState {
             last_conn_search: String::new(),
             scroll_to_selected: false,
             selected_tables: HashSet::new(),
+            last_table_anchor: None,
             selected_databases: HashSet::new(),
             last_database_anchor: None,
             sidebar_focused: false,
@@ -275,6 +281,14 @@ impl SidebarState {
 
     pub fn set_expanded_keys(&mut self, keys: Vec<SessionKey>) {
         self.expanded = keys.into_iter().collect();
+    }
+
+    pub fn scope(&self) -> SearchScope {
+        self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: SearchScope) {
+        self.scope = scope;
     }
 
     pub fn split_ratio(&self) -> f32 {
@@ -1922,7 +1936,11 @@ pub fn handle_keyboard(
                 }
             }
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
+        // The window backend reports Ctrl+C / Ctrl+V as `Copy` / `Paste` events,
+        // never as key presses.
+        let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        if copy {
+            let queued = actions.len();
             if !state.selected_tables.is_empty()
                 && let Some((first_key, _)) = state
                     .selected_tables
@@ -1956,6 +1974,10 @@ pub fn handle_keyboard(
                 .filter(|k| !k.database.is_empty() && is_mongo_conn(&k.conn_id))
             {
                 actions.push(SidebarAction::CopyDatabase(key.clone()));
+            }
+            // Keep the grid behind the tree from overwriting the clipboard.
+            if actions.len() > queued {
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy)));
             }
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
@@ -2038,7 +2060,10 @@ pub fn handle_keyboard(
                 actions.push(SidebarAction::OpenTable(key.clone(), table.clone()));
             }
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)) {
+        let is_paste = |e: &egui::Event| {
+            matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))
+        };
+        if ui.input(|i| i.events.iter().any(is_paste)) {
             let target = selected_source
                 .filter(|k| is_mongo_conn(&k.conn_id))
                 .or_else(|| {
@@ -2050,6 +2075,7 @@ pub fn handle_keyboard(
                 });
             if let Some(key) = target {
                 actions.push(SidebarAction::PasteCollections(key));
+                ui.input_mut(|i| i.events.retain(|e| !is_paste(e)));
             }
         }
     }
@@ -4009,6 +4035,7 @@ fn render_rows(
                                 state.selected_source = Some(key.clone());
                                 state.selected_tables.clear();
                                 state.selected_tables.insert(entry.clone());
+                                state.last_table_anchor = Some(entry.clone());
                                 actions.push(SidebarAction::OpenTablePermanent(
                                     key.clone(),
                                     table.clone(),
@@ -4020,15 +4047,64 @@ fn render_rows(
                             {
                                 state.selected = pos;
                             }
-                            let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            let mods = ui.input(|i| i.modifiers);
+                            let ctrl = mods.command || mods.ctrl;
                             state.selected_source = Some(key.clone());
-                            if ctrl {
+                            // The open table is highlighted too, so it takes part in
+                            // a multi-selection that starts next to it.
+                            let open_entry = active
+                                .filter(|(k, _)| *k == *key)
+                                .map(|(k, n)| (k.clone(), n.clone()));
+                            if mods.shift {
+                                let anchor = state
+                                    .last_table_anchor
+                                    .clone()
+                                    .filter(|(k, _)| k == key)
+                                    .or(open_entry)
+                                    .unwrap_or_else(|| entry.clone());
+                                let names: Vec<String> = rows
+                                    .iter()
+                                    .filter_map(|r| match r {
+                                        Row::Table(k, t, ..) if k == key => {
+                                            schema_for(k, sessions, catalog)
+                                                .and_then(|s| s.tables.get(*t))
+                                                .map(|t| t.display_name())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if !ctrl {
+                                    state.selected_tables.clear();
+                                }
+                                match (
+                                    names.iter().position(|n| *n == anchor.1),
+                                    names.iter().position(|n| *n == name),
+                                ) {
+                                    (Some(a), Some(b)) => {
+                                        for n in &names[a.min(b)..=a.max(b)] {
+                                            state.selected_tables.insert((key.clone(), n.clone()));
+                                        }
+                                        state.last_table_anchor = Some(anchor);
+                                    }
+                                    _ => {
+                                        state.selected_tables.insert(entry.clone());
+                                        state.last_table_anchor = Some(entry.clone());
+                                    }
+                                }
+                            } else if ctrl {
+                                if !state.selected_tables.iter().any(|(k, _)| k == key)
+                                    && let Some(open_entry) = open_entry
+                                {
+                                    state.selected_tables.insert(open_entry);
+                                }
                                 if !state.selected_tables.remove(&entry) {
                                     state.selected_tables.insert(entry.clone());
                                 }
+                                state.last_table_anchor = Some(entry.clone());
                             } else {
                                 state.selected_tables.clear();
                                 state.selected_tables.insert(entry.clone());
+                                state.last_table_anchor = Some(entry.clone());
                                 actions.push(SidebarAction::OpenTable(key.clone(), table.clone()));
                             }
                         } else if line.response.dragged() {
@@ -4166,6 +4242,14 @@ fn render_rows(
                                 if all_selected.len() == 1 && !table.is_view {
                                     pick(
                                         ui,
+                                        "Backup Collection…",
+                                        SidebarAction::BackupMongoCollection(
+                                            key.clone(),
+                                            table.name.clone(),
+                                        ),
+                                    );
+                                    pick(
+                                        ui,
                                         "Rename Collection…",
                                         SidebarAction::RenameMongoCollection(
                                             key.clone(),
@@ -4260,6 +4344,11 @@ fn render_rows(
                                         "Duplicate Table…",
                                         SidebarAction::DuplicateTable(key.clone(), table.clone()),
                                     );
+                                    pick(
+                                        ui,
+                                        "Backup Table…",
+                                        SidebarAction::BackupTable(key.clone(), table.clone()),
+                                    );
                                 }
                                 pick(
                                     ui,
@@ -4273,11 +4362,43 @@ fn render_rows(
                                         SidebarAction::TruncateTable(key.clone(), table.clone()),
                                     );
                                 }
-                                pick(
-                                    ui,
-                                    if table.is_view { "Drop View…" } else { "Drop Table…" },
-                                    SidebarAction::DropTable(key.clone(), table.clone()),
-                                );
+                                let selected: Vec<TableInfo> =
+                                    if state.selected_tables.contains(&entry) {
+                                        schema_for(key, sessions, catalog)
+                                            .map(|s| {
+                                                s.tables
+                                                    .iter()
+                                                    .filter(|t| {
+                                                        state.selected_tables.contains(&(
+                                                            key.clone(),
+                                                            t.display_name(),
+                                                        ))
+                                                    })
+                                                    .cloned()
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if selected.len() > 1 {
+                                    let views = selected.iter().filter(|t| t.is_view).count();
+                                    let noun = if views == 0 {
+                                        "Tables"
+                                    } else if views == selected.len() {
+                                        "Views"
+                                    } else {
+                                        "Objects"
+                                    };
+                                    let label = format!("Drop {} {noun}…", selected.len());
+                                    pick(ui, &label, SidebarAction::DropTables(key.clone(), selected));
+                                } else {
+                                    pick(
+                                        ui,
+                                        if table.is_view { "Drop View…" } else { "Drop Table…" },
+                                        SidebarAction::DropTable(key.clone(), table.clone()),
+                                    );
+                                }
                                 ui.separator();
                             }
                             if ui.button("Copy name").clicked() {
@@ -4573,6 +4694,53 @@ mod tests {
         c.last_connected_at = Some(300);
 
         vec![a, b, c]
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_v_copy_and_paste_mongo_collections() {
+        let connections = vec![ConnectionConfig {
+            id: "m".into(),
+            kind: DbKind::Mongo,
+            ..Default::default()
+        }];
+        let key = SessionKey {
+            conn_id: "m".into(),
+            database: "db".into(),
+        };
+        let mut state = SidebarState::default();
+        state.sidebar_focused = true;
+        state.selected_source = Some(key.clone());
+        state.selected_tables.insert((key.clone(), "users".into()));
+
+        let mut press = |event: egui::Event| {
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = egui::Context::default().run_ui(input, |ui| {
+                handle_keyboard(
+                    ui,
+                    &mut state,
+                    &connections,
+                    &HashMap::new(),
+                    &CatalogCache::default(),
+                    None,
+                    &mut actions,
+                );
+            });
+            output.textures_delta.clear();
+            actions
+        };
+
+        assert!(matches!(
+            press(egui::Event::Copy).as_slice(),
+            [SidebarAction::CopyCollections(_, names, _)] if names == &["users"]
+        ));
+        assert!(matches!(
+            press(egui::Event::Paste("users".into())).as_slice(),
+            [SidebarAction::PasteCollections(k)] if k == &key
+        ));
     }
 
     #[test]

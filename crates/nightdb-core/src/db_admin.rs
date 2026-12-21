@@ -580,6 +580,11 @@ pub fn build_rename_table_sql(
     }
 }
 
+/// Default name for a dated backup copy: `name_backup_yyyy_mm_dd`.
+pub fn backup_name(name: &str, date: chrono::NaiveDate) -> String {
+    format!("{name}_backup_{}", date.format("%Y_%m_%d"))
+}
+
 pub fn build_duplicate_table_sql(
     kind: DbKind,
     schema: Option<&str>,
@@ -634,6 +639,30 @@ pub fn build_truncate_table_sql(kind: DbKind, schema: Option<&str>, table: &str)
         DbKind::Sqlite => format!("DELETE FROM {target};"),
         _ => format!("TRUNCATE TABLE {target};"),
     }
+}
+
+/// Orders a multi-object drop so it does not trip over its own dependencies:
+/// views first, then tables with the referencing side before the referenced one.
+pub fn order_for_drop(tables: Vec<TableInfo>) -> Vec<TableInfo> {
+    let (mut ordered, mut rest): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| t.is_view);
+    while !rest.is_empty() {
+        let free = rest
+            .iter()
+            .position(|target| {
+                !rest.iter().any(|other| {
+                    (other.schema != target.schema || other.name != target.name)
+                        && other.foreign_keys.iter().any(|fk| {
+                            fk.to_table == target.name
+                                && fk.to_schema.as_ref().or(other.schema.as_ref())
+                                    == target.schema.as_ref()
+                        })
+                })
+            })
+            // A reference cycle has no valid order; the server reports it.
+            .unwrap_or(0);
+        ordered.push(rest.remove(free));
+    }
+    ordered
 }
 
 pub fn build_drop_object_sql(
@@ -1314,8 +1343,42 @@ pub fn build_kill_process_sql(kind: DbKind, pid: &str) -> Result<String, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_name_appends_date() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
+        assert_eq!(super::backup_name("orders", date), "orders_backup_2026_03_05");
+    }
+
     use super::*;
     use crate::model::ColumnInfo;
+
+    #[test]
+    fn drop_order_puts_views_and_referencing_tables_first() {
+        let table = |name: &str, is_view: bool, refs: &[&str]| TableInfo {
+            schema: Some("dbo".into()),
+            name: name.into(),
+            is_view,
+            columns: Vec::new(),
+            foreign_keys: refs
+                .iter()
+                .map(|to| crate::model::ForeignKeyInfo {
+                    name: String::new(),
+                    from_column: "id".into(),
+                    to_schema: None,
+                    to_table: (*to).into(),
+                    to_column: "id".into(),
+                })
+                .collect(),
+            indexes: Vec::new(),
+        };
+        let ordered = order_for_drop(vec![
+            table("report", false, &[]),
+            table("item", false, &["report", "item"]),
+            table("v", true, &[]),
+        ]);
+        let names: Vec<&str> = ordered.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["v", "item", "report"]);
+    }
 
     #[test]
     fn create_database_postgres_and_mysql() {

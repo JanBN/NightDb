@@ -51,7 +51,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use eframe::egui;
-use nightdb_core::changes::RowChange;
+use nightdb_core::changes::{RefStep, RowChange, preview_sql, with_cascade};
 use nightdb_core::model::{ConnectionConfig, DbKind};
 use nightdb_drivers::sample::ensure_sample_sqlite;
 
@@ -85,8 +85,38 @@ pub struct Review {
     pub sql: String,
     pub kind: DbKind,
     pub changes: Vec<RowChange>,
+    /// Changes as staged in the grid, without the cascade.
+    pub staged: Vec<RowChange>,
+    pub schema: Option<String>,
+    pub table: String,
+    /// Foreign key paths leading to the table; empty when nothing is being deleted.
+    pub paths: Vec<Vec<RefStep>>,
+    /// Referencing tables and whether their rows are deleted too.
+    pub references: Vec<(Option<String>, String, bool)>,
+    pub cascade: bool,
     pub committing: bool,
     pub error: Option<String>,
+}
+
+impl Review {
+    /// Recompute the statements after the cascade choice changed.
+    pub fn rebuild(&mut self) {
+        // A path is only followed while every table along it stays selected.
+        let selected = |step: &RefStep| {
+            self.references
+                .iter()
+                .any(|(s, t, on)| *on && *s == step.schema && *t == step.table)
+        };
+        let paths: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|p| self.cascade && p.iter().all(selected))
+            .cloned()
+            .collect();
+        self.changes = with_cascade(&self.staged, &paths);
+        self.sql = preview_sql(self.kind, self.schema.as_deref(), &self.table, &self.changes);
+        self.error = None;
+    }
 }
 
 #[derive(Debug, Clone)]

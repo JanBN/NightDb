@@ -263,6 +263,11 @@ impl NightDbApp {
             .frame(Frame::new().fill(p.bg))
             .show(ui, |ui| self.workspace(ui));
 
+        // After the panels, so that an open "find in grid" bar gets F3 first.
+        if !self.modal_open() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+            self.inspector.open = !self.inspector.open;
+            ctx.request_repaint();
+        }
         self.dialogs(&ctx);
         self.toasts(&ctx);
         if self.last_workspace_save.elapsed() >= Duration::from_secs(5) {
@@ -702,9 +707,6 @@ impl NightDbApp {
         if pressed(Modifiers::COMMAND, Key::N) {
             self.form = Some(ConnectionForm::new_connection());
         }
-        if pressed(Modifiers::NONE, Key::F4) {
-            self.inspector.open = !self.inspector.open;
-        }
         if pressed(Modifiers::COMMAND, Key::Backslash)
             && let Some(id) = self.active_tab
         {
@@ -752,6 +754,15 @@ impl NightDbApp {
             })
         });
         if let Some(id) = table {
+            if pressed(Modifiers::NONE, Key::F4)
+                && let Some(t) = self.table_mut(id)
+            {
+                t.view = if t.view == TableView::Form {
+                    TableView::Data
+                } else {
+                    TableView::Form
+                };
+            }
             if !self.sidebar.sidebar_focused && pressed(Modifiers::NONE, Key::F5) {
                 self.reload(id, false);
             }
@@ -1004,7 +1015,7 @@ impl NightDbApp {
                 if item(ui, Icon::Terminal, self.show_sql_log, "Query log") {
                     self.show_sql_log = !self.show_sql_log;
                 }
-                if item(ui, Icon::Info, self.inspector.open, "Cell inspector (F4)") {
+                if item(ui, Icon::Info, self.inspector.open, "Cell inspector (F3)") {
                     self.inspector.open = !self.inspector.open;
                 }
             });
@@ -1101,7 +1112,7 @@ impl NightDbApp {
                     );
                 } else {
                     ui.label(small(
-                        "F1 commands · Ctrl+K T theme · Ctrl+P go to · Ctrl+T query · F4 value · F5 refresh".into(),
+                        "F1 commands · Ctrl+K T theme · Ctrl+P go to · Ctrl+T query · F3 value · F4 form · F5 refresh".into(),
                     ));
                 }
             });
@@ -2161,6 +2172,9 @@ impl NightDbApp {
             }
             SidebarAction::CopyCollections(key, colls, views) => {
                 let count = colls.len() + views.len();
+                // Ctrl+V only reaches the app while the system clipboard is not empty.
+                let names: Vec<&str> = colls.iter().chain(&views).map(String::as_str).collect();
+                self.ctx.copy_text(names.join("\n"));
                 self.mongo_clipboard = Some(crate::MongoClipboard::Collections {
                     key,
                     names: colls,
@@ -2176,6 +2190,7 @@ impl NightDbApp {
             }
             SidebarAction::CopyDatabase(key) => {
                 let db = key.database.clone();
+                self.ctx.copy_text(db.clone());
                 self.mongo_clipboard = Some(crate::MongoClipboard::Database { key });
                 self.toast(false, format!("Copied database '{db}' to clipboard"));
             }
@@ -2412,6 +2427,42 @@ impl NightDbApp {
                     });
                 }
             }
+            SidebarAction::BackupTable(key, table) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let today = chrono::Local::now().date_naive();
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Backup Table \"{}\"", table.name),
+                        description: "Copies all rows into a new table in the same schema.".into(),
+                        input_label: Some("Backup Table Name".into()),
+                        input_value: nightdb_core::db_admin::backup_name(&table.name, today),
+                        checkbox_label: None,
+                        checkbox_value: true,
+                        danger: false,
+                        submit_label: "Backup".into(),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DuplicateTable {
+                            key,
+                            kind: cfg.kind,
+                            table,
+                        },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
+                    });
+                }
+            }
+            SidebarAction::BackupMongoCollection(key, name) => {
+                let today = chrono::Local::now().date_naive();
+                self.mongo_prompt = Some(crate::dialogs::MongoPromptDialog {
+                    title: format!("Backup Collection \"{name}\""),
+                    primary_label: "Backup Collection Name".into(),
+                    primary_value: nightdb_core::db_admin::backup_name(&name, today),
+                    secondary_label: None,
+                    secondary_value: String::new(),
+                    submit_label: "Backup".into(),
+                    target: crate::dialogs::MongoPromptTarget::BackupCollection { key, name },
+                });
+            }
             SidebarAction::TruncateTable(key, table) => {
                 if let Some(cfg) = self.config(&key.conn_id).cloned() {
                     self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
@@ -2456,6 +2507,37 @@ impl NightDbApp {
                             key,
                             kind: cfg.kind,
                             table,
+                        },
+                        in_progress: false,
+                        status_message: None,
+                        progress: None,
+                        error: None,
+                    });
+                }
+            }
+            SidebarAction::DropTables(key, tables) => {
+                if let Some(cfg) = self.config(&key.conn_id).cloned() {
+                    let cascade_lbl = if matches!(cfg.kind, DbKind::Postgres | DbKind::Mysql) {
+                        Some("CASCADE (drop dependent views/constraints)".into())
+                    } else {
+                        None
+                    };
+                    let count = tables.len();
+                    self.sql_prompt_dlg = Some(crate::db_admin_dialog::SqlPromptDialog {
+                        title: format!("Drop {count} objects"),
+                        description: format!(
+                            "Permanently deletes these {count} tables/views and all their data."
+                        ),
+                        input_label: None,
+                        input_value: String::new(),
+                        checkbox_label: cascade_lbl,
+                        checkbox_value: false,
+                        danger: true,
+                        submit_label: format!("Drop {count} objects"),
+                        target: crate::db_admin_dialog::SqlPromptTarget::DropTables {
+                            key,
+                            kind: cfg.kind,
+                            tables: nightdb_core::db_admin::order_for_drop(tables),
                         },
                         in_progress: false,
                         status_message: None,
@@ -3528,7 +3610,20 @@ impl NightDbApp {
             self.start_mysql_import(conn_id, source_path, target_database);
         }
         crate::db_dump_dialog::show_progress(ctx, &self.db_dump_progress);
-        if let Some(action) = crate::mongo_copy_dialog::show(ctx, &mut self.mongo_copy_dlg) {
+        let src_conn = self
+            .config(&self.mongo_copy_dlg.src_conn_id)
+            .filter(|_| self.mongo_copy_dlg.open)
+            .cloned();
+        let dst_conn = self
+            .config(&self.mongo_copy_dlg.dst_conn_id)
+            .filter(|_| self.mongo_copy_dlg.open)
+            .cloned();
+        if let Some(action) = crate::mongo_copy_dialog::show(
+            ctx,
+            &mut self.mongo_copy_dlg,
+            src_conn.as_ref(),
+            dst_conn.as_ref(),
+        ) {
             match action {
                 crate::mongo_copy_dialog::MongoCopyAction::Execute(dlg) => {
                     self.copy_mongo_collections(&dlg);
@@ -3627,6 +3722,9 @@ impl NightDbApp {
                     crate::dialogs::MongoPromptTarget::RenameCollection { key, old_name } => {
                         self.rename_mongo_collection(key, old_name, primary);
                     }
+                    crate::dialogs::MongoPromptTarget::BackupCollection { key, name } => {
+                        self.backup_mongo_collection(key, name, primary);
+                    }
                     crate::dialogs::MongoPromptTarget::RenameDatabase { key } => {
                         self.rename_mongo_database(key, primary);
                     }
@@ -3699,15 +3797,8 @@ impl NightDbApp {
                 }
             }
         }
-        if let Some(review) = &self.review {
-            match dialogs::review(
-                ctx,
-                &review.sql,
-                review.kind,
-                review.changes.len(),
-                review.committing,
-                review.error.as_deref(),
-            ) {
+        if let Some(review) = &mut self.review {
+            match dialogs::review(ctx, review) {
                 Some(true) => self.commit_review(),
                 Some(false) => self.review = None,
                 None => {}
@@ -4588,7 +4679,7 @@ impl NightDbApp {
                                 self.execute_admin_sql(
                                     key,
                                     sql,
-                                    format!("Duplicate {}", table.name),
+                                    format!("{} {}", dlg.submit_label, table.name),
                                     false,
                                     None,
                                     false,
@@ -4617,6 +4708,20 @@ impl NightDbApp {
                                     key,
                                     sql,
                                     format!("Drop {}", table.name),
+                                    false,
+                                    None,
+                                    false,
+                                );
+                            }
+                            crate::db_admin_dialog::SqlPromptTarget::DropTables {
+                                key,
+                                tables,
+                                ..
+                            } => {
+                                self.execute_admin_sql(
+                                    key,
+                                    sql,
+                                    format!("Drop {} objects", tables.len()),
                                     false,
                                     None,
                                     false,

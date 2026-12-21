@@ -12,7 +12,7 @@ use nightdb_core::mcp::{
     jsonrpc_ok, mcp_initialize_result, mcp_tool_err, mcp_tool_ok, mcp_tools_list,
 };
 use nightdb_core::model::{ConnectionConfig, DbKind};
-use nightdb_core::write_guard::check_script_write;
+use nightdb_core::write_guard::{ScriptAccess, classify_script};
 use nightdb_drivers::create_driver;
 use rust_i18n::t;
 use serde_json::{Value, json};
@@ -630,13 +630,10 @@ impl McpServerRuntime {
         database_name: &str,
         query_text: &str,
         reason: Option<String>,
-        escalation_note: Option<String>,
     ) -> Result<Option<String>, String> {
         let req_id = self.next_seq_id();
         let (tx, rx) = oneshot::channel();
-        let warning = kind
-            .and_then(|k| dangerous_query_warning(k, query_text))
-            .or(escalation_note);
+        let warning = kind.and_then(|k| dangerous_query_warning(k, query_text));
 
         let pending = PendingMcpRequest {
             id: req_id,
@@ -741,7 +738,6 @@ impl McpServerRuntime {
                     "-",
                     &t!("mcp.server.discovery_request_text"),
                     reason.clone(),
-                    None,
                 )
                 .await
             {
@@ -824,7 +820,6 @@ impl McpServerRuntime {
                     &conn.database,
                     "list_databases()",
                     reason.clone(),
-                    None,
                 )
                 .await
             {
@@ -917,7 +912,6 @@ impl McpServerRuntime {
                     &conn.database,
                     "list_tables()",
                     reason.clone(),
-                    None,
                 )
                 .await
             {
@@ -1017,7 +1011,7 @@ impl McpServerRuntime {
 
         // Hard lock for Read-Only connections
         if conn.read_only
-            && let Some(op) = check_script_write(conn.kind, query)
+            && let ScriptAccess::Write(op) = classify_script(conn.kind, query)
         {
             let msg = t!(
                 "mcp.server.read_only_blocked",
@@ -1043,17 +1037,10 @@ impl McpServerRuntime {
         }
 
         let policy = self.current_policy();
-        let mut escalation_note: Option<String> = None;
         let should_auto_approve = match policy {
             McpApprovalPolicy::AutoApprove => true,
             McpApprovalPolicy::AutoApproveReadOnly => {
-                match is_safe_read_only_for_mcp(conn.kind, query) {
-                    Ok(()) => true,
-                    Err(why) => {
-                        escalation_note = Some(why);
-                        false
-                    }
-                }
+                is_safe_read_only_for_mcp(conn.kind, query).is_ok()
             }
             McpApprovalPolicy::RequireAll => false,
         };
@@ -1072,7 +1059,6 @@ impl McpServerRuntime {
                     &db_name,
                     query,
                     reason.clone(),
-                    escalation_note,
                 )
                 .await
             {
@@ -1102,7 +1088,7 @@ impl McpServerRuntime {
 
         // Re-check Read-Only in case user edited the query on a read-only connection
         if conn.read_only
-            && let Some(op) = check_script_write(conn.kind, &final_query)
+            && let ScriptAccess::Write(op) = classify_script(conn.kind, &final_query)
         {
             let msg = t!(
                 "mcp.server.read_only_blocked",

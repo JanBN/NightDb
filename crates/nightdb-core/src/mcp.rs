@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::model::{CellValue, ConnectionConfig, DbKind, QueryResult};
 use crate::sql::split_statements;
-use crate::write_guard::check_script_write;
+use crate::write_guard::{ScriptAccess, classify_script};
 
 /// Security policy governing which MCP operations require human approval.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,35 +244,20 @@ pub struct McpLogEntry {
     pub error_message: Option<String>,
 }
 
-/// Strict read-only check for MCP `AutoApproveReadOnly` mode.
-/// Requires:
-/// 1. Non-empty script.
-/// 2. At most ONE non-empty statement (blocks `; DROP TABLE ...` multi-statement injection).
-/// 3. Zero write/DDL/admin operations per `write_guard::check_script_write`.
+/// Strict read-only check for MCP `AutoApproveReadOnly` mode: every statement of the
+/// script has to be recognised as a read, see `write_guard::classify_script`.
 pub fn is_safe_read_only_for_mcp(kind: DbKind, query: &str) -> Result<(), String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(t!("mcp.validation.empty_query").into_owned());
     }
-
-    if kind != DbKind::Mongo {
-        let non_empty_stmts: Vec<&str> = split_statements(trimmed, kind)
-            .into_iter()
-            .map(|r| trimmed[r].trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if non_empty_stmts.len() > 1 {
-            return Err(t!("mcp.validation.multi_statement").into_owned());
+    match classify_script(kind, trimmed) {
+        ScriptAccess::ReadOnly => Ok(()),
+        ScriptAccess::Write(op) => Err(t!("mcp.validation.modifying_op", op = op).into_owned()),
+        ScriptAccess::Unknown(what) => {
+            Err(t!("mcp.verdict.unknown", what = what).into_owned())
         }
-    } else if has_mongo_multi_statement(trimmed) {
-        return Err(t!("mcp.validation.mongo_trailing_code").into_owned());
     }
-
-    if let Some(op) = check_script_write(kind, trimmed) {
-        return Err(t!("mcp.validation.modifying_op", op = op).into_owned());
-    }
-
-    Ok(())
 }
 
 /// Heuristic warning for the approval UI when a query is destructive or lacks a WHERE clause.
@@ -300,56 +285,6 @@ pub fn dangerous_query_warning(kind: DbKind, query: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn has_mongo_multi_statement(script: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escape = false;
-    let mut saw_semi = false;
-    let bytes = script.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if escape {
-            escape = false;
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if c == '\\' {
-                escape = true;
-            } else if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if saw_semi {
-            if !c.is_ascii_whitespace() {
-                return true;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            ';' => saw_semi = true,
-            _ => {}
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Convert a `CellValue` to `serde_json::Value` for MCP JSON responses.
@@ -625,6 +560,7 @@ mod tests {
         assert!(
             is_safe_read_only_for_mcp(DbKind::Mongo, "db.users.deleteOne({ _id: 1 })").is_err()
         );
+        assert!(is_safe_read_only_for_mcp(DbKind::Mssql, "SELECT 1; SELECT 2;").is_ok());
     }
 
     #[test]

@@ -882,6 +882,11 @@ impl DbDriver for MongoDriver {
                         .map_err(|e| DbError::Query(format!("delete_one failed: {e}")))?;
                     affected += res.deleted_count;
                 }
+                RowChange::Cascade { .. } => {
+                    return Err(DbError::Unsupported(
+                        "MongoDB has no foreign keys to cascade.".into(),
+                    ));
+                }
                 RowChange::Insert { values } => {
                     let mut doc = Document::new();
                     for (k, v) in values {
@@ -2562,45 +2567,29 @@ where
         }
 
         let batch_size = opt.batch_size.unwrap_or(1000).max(1);
-        let mut cursor = src_coll
+        let cursor = src_coll
             .find(filter_doc, find_opts)
             .await
             .map_err(|e| DbError::Query(format!("Copy source find failed: {e}")))?;
 
+        // Read and write at the same time, with several batches in flight, so the
+        // copy is not limited by one server round trip after another.
+        // An update batch is sent as a single command, so it stays smaller.
+        let chunk_size = match effective_mode {
+            MongoCopyConflictMode::OverwriteSameId => batch_size.min(UPDATE_BATCH_SIZE),
+            _ => batch_size,
+        };
         let mut coll_docs_copied = 0_u64;
-        let mut batch = Vec::with_capacity(batch_size);
-        while let Some(doc) = cursor
-            .try_next()
-            .await
-            .map_err(|e| DbError::Query(format!("Copy cursor error: {e}")))?
-        {
+        let writes = cursor
+            .try_chunks(chunk_size)
+            .map_err(|e| DbError::Query(format!("Copy cursor error: {}", e.1)))
+            .map_ok(|batch| write_copy_batch(&dst_database, &dst_coll, batch, effective_mode))
+            .try_buffer_unordered(COPY_CONCURRENCY);
+        let mut writes = std::pin::pin!(writes);
+        while let Some(written) = writes.try_next().await? {
             if is_cancelled() {
                 return Err(DbError::Query("Copy cancelled by user".into()));
             }
-            batch.push(doc);
-            if batch.len() >= batch_size {
-                let written =
-                    write_copy_batch(&dst_database, &dst_coll, &mut batch, effective_mode).await?;
-                coll_docs_copied += written;
-                report.copied_docs += written;
-                on_progress(MongoCopyProgress {
-                    phase: "Copying collection".to_string(),
-                    collection: opt.source_collection.clone(),
-                    collection_index: idx + 1,
-                    collection_total: total_colls,
-                    docs_copied: coll_docs_copied,
-                    docs_total,
-                    total_docs_copied: report.copied_docs,
-                    total_indexes_copied: report.copied_indexes,
-                });
-            }
-        }
-        if !batch.is_empty() {
-            if is_cancelled() {
-                return Err(DbError::Query("Copy cancelled by user".into()));
-            }
-            let written =
-                write_copy_batch(&dst_database, &dst_coll, &mut batch, effective_mode).await?;
             coll_docs_copied += written;
             report.copied_docs += written;
             on_progress(MongoCopyProgress {
@@ -2635,13 +2624,66 @@ where
     Ok(report)
 }
 
+/// Copies `name` into the new collection `backup` of the same database.
+/// Refuses to write into a collection that already exists.
+pub async fn backup_collection<F>(
+    driver: &MongoDriver,
+    db_name: &str,
+    name: &str,
+    backup: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: F,
+) -> DbResult<MongoCopyReport>
+where
+    F: FnMut(MongoCopyProgress),
+{
+    let client = driver.get_client().await?;
+    let existing = client
+        .database(db_name)
+        .list_collection_names(None)
+        .await
+        .map_err(|e| DbError::Query(format!("list_collection_names failed: {e}")))?;
+    if existing.iter().any(|c| c == backup) {
+        return Err(DbError::Query(format!(
+            "Collection `{backup}` already exists"
+        )));
+    }
+    // Created up front so that an empty source still gets its backup.
+    create_collection(driver, db_name, backup).await?;
+    let options = MongoCopyOptions {
+        source_collection: name.to_string(),
+        target_collection: backup.to_string(),
+        target_db: None,
+        filter: None,
+        projection: None,
+        drop_target: false,
+        copy_indexes: true,
+        batch_size: None,
+    };
+    copy_collections_with_progress(
+        driver,
+        db_name,
+        driver,
+        db_name,
+        &[options],
+        MongoCopyConflictMode::ErrorOnDuplicate,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Batches written to the target at once while copying.
+const COPY_CONCURRENCY: usize = 8;
+/// Documents per `update` command, keeping it under the server's command limit.
+const UPDATE_BATCH_SIZE: usize = 200;
+
 async fn write_copy_batch(
     dst_database: &mongodb::Database,
     dst_coll: &mongodb::Collection<Document>,
-    batch: &mut Vec<Document>,
+    docs: Vec<Document>,
     mode: MongoCopyConflictMode,
 ) -> DbResult<u64> {
-    let docs = std::mem::take(batch);
     if docs.is_empty() {
         return Ok(0);
     }
@@ -2692,7 +2734,7 @@ async fn write_copy_batch(
                     .map_err(|e| DbError::Query(format!("Copy insert_many failed: {e}")))?;
                 count += res.inserted_ids.len() as u64;
             }
-            for chunk in with_id.chunks(200) {
+            for chunk in with_id.chunks(UPDATE_BATCH_SIZE) {
                 let cmd = doc! {
                     "update": dst_coll.name(),
                     "updates": chunk.to_vec(),
@@ -2727,7 +2769,7 @@ async fn restore_indexes(
         .await
         .map_err(|e| DbError::Query(format!("list_indexes failed during copy: {e}")))?;
 
-    let mut copied = 0_u64;
+    let mut indexes = Vec::new();
     while let Some(idx) = cursor
         .try_next()
         .await
@@ -2738,14 +2780,16 @@ async fn restore_indexes(
             .as_ref()
             .and_then(|o| o.name.as_deref())
             == Some("_id_");
-        if is_id {
-            continue;
+        if !is_id {
+            indexes.push(idx);
         }
+    }
+    let copied = indexes.len() as u64;
+    if copied > 0 {
         dst_coll
-            .create_index(idx, None)
+            .create_indexes(indexes, None)
             .await
             .map_err(|e| DbError::Query(format!("create_index failed during copy: {e}")))?;
-        copied += 1;
     }
     Ok(copied)
 }

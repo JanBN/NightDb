@@ -13,7 +13,7 @@ mcp:
     auto_read_tag: "ODPORÚČANÉ PRE AI"
     auto_all_tag: "PLNÁ AUTONÓMIA"
     require_all_desc: "Každý SQL/Mongo dopyt aj načítanie zoznamu serverov vyžaduje manuálny súhlas."
-    auto_read_desc: "Samostatný SELECT a Mongo čítanie (find, count) bežia ihneď. Zápisy (INSERT, UPDATE, DELETE, drop) sa schvaľujú."
+    auto_read_desc: "Čítacie SQL a Mongo skripty sa spustia hneď, aj s viacerými príkazmi. Zápisy a čokoľvek nejasné vyžaduje schválenie."
     auto_all_desc: "Všetky dopyty, zápisy aj zoznam serverov sa vykonajú okamžite bez akéhokoľvek pýtania."
     require_all_db_rule: "DB: Potvrdzovať"
     auto_read_db_rule: "Čítanie: Voľné · Zápis: Schvaľovať"
@@ -21,10 +21,14 @@ mcp:
     discovery_confirm: "Discovery: Potvrdzovať"
     discovery_auto: "Discovery: Voľné"
 
+  verdict:
+    read_only: "Len čítanie — v žiadnom príkaze nie je zápis. Môžeš schváliť."
+    write: "ZÁPIS! Povoľuješ zmenu dát: %{op}"
+    unknown: "Zápis tam nevidím, ale nemôžem to zaručiť (%{what}). Pred schválením skontroluj."
+    approve_write: "Povoliť ZÁPIS a spustiť"
+
   validation:
     empty_query: "Dopyt je prázdny"
-    multi_statement: "Dopyt obsahuje viacero príkazov oddelených bodkočiarkou (;)"
-    mongo_trailing_code: "Za bodkočiarkou (;) sa nachádza ďalší kód alebo príkaz"
     modifying_op: "Dopyt obsahuje modifikačnú operáciu '%{op}'"
 
   warning:

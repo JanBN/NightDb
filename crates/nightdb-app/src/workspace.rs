@@ -1,18 +1,19 @@
 //! Workspace session persistence (%APPDATA%\NightDB\workspace.json):
 //! open databases, tabs, active tab, sidebar/panel layout, and window geometry.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::vec2;
 use nightdb_core::er_diagram::ErDiagram;
 use nightdb_core::model::{SortSpec, TableInfo};
 use nightdb_core::query_designer::QueryDesignerState;
+use nightdb_core::search::SearchScope;
 use serde::{Deserialize, Serialize};
 
 use crate::NightDbApp;
 use crate::config;
 use crate::grid::GridLayoutSnapshot;
-use crate::mongo_view::MongoViewMode;
+use crate::mongo_view::{MongoViewMode, MongoViewState};
 use crate::state::{
     DesignerSubTab, ErDiagramTab, QueryDesignerTab, QueryTab, SessionKey, TableTab, TableView,
     WorkspaceTab,
@@ -54,6 +55,37 @@ pub struct WorkspaceSnapshot {
     pub right_tab_indices: Vec<usize>,
     #[serde(default)]
     pub secondary_active_tab: Option<usize>,
+    /// Search box of the Connections pane.
+    pub conn_search: String,
+    /// Search box of the Objects pane.
+    pub object_search: String,
+    /// Names / Columns / Code chips of the Objects search.
+    pub search_scope: Option<[bool; 3]>,
+}
+
+/// Filters of a MongoDB result view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedMongoFilters {
+    pub search: String,
+    pub json_search: String,
+    pub column_filters: BTreeMap<String, String>,
+}
+
+impl SavedMongoFilters {
+    fn capture(view: &MongoViewState) -> Self {
+        Self {
+            search: view.search.clone(),
+            json_search: view.json_search.clone(),
+            column_filters: view.column_filters.clone().into_iter().collect(),
+        }
+    }
+
+    fn restore(self, view: &mut MongoViewState) {
+        view.search = self.search;
+        view.json_search = self.json_search;
+        view.column_filters = self.column_filters.into_iter().collect();
+    }
 }
 
 fn default_split_ratio() -> f32 {
@@ -87,6 +119,9 @@ impl Default for WorkspaceSnapshot {
             focused_right: false,
             right_tab_indices: Vec::new(),
             secondary_active_tab: None,
+            conn_search: String::new(),
+            object_search: String::new(),
+            search_scope: None,
         }
     }
 }
@@ -116,6 +151,11 @@ pub enum SavedTab {
         mongo_mode: Option<String>,
         #[serde(default)]
         mongo_page_size: Option<usize>,
+        #[serde(default)]
+        mongo_filters: SavedMongoFilters,
+        /// Search box of the columns list in the table panel.
+        #[serde(default)]
+        panel_search: String,
     },
     Query {
         key: SessionKey,
@@ -136,6 +176,8 @@ pub enum SavedTab {
         mongo_mode: Option<String>,
         #[serde(default)]
         mongo_page_size: Option<usize>,
+        #[serde(default)]
+        mongo_filters: SavedMongoFilters,
     },
     QueryDesigner {
         key: SessionKey,
@@ -215,6 +257,8 @@ impl NightDbApp {
                     grid_layout: Some(t.grid.snapshot_layout()),
                     mongo_mode: Some(t.mongo_view.mode.as_pref().to_string()),
                     mongo_page_size: Some(t.mongo_view.page_size),
+                    mongo_filters: SavedMongoFilters::capture(&t.mongo_view),
+                    panel_search: t.panel.search.clone(),
                 }),
                 WorkspaceTab::Query(q) => Some(SavedTab::Query {
                     key: q.target.key.clone(),
@@ -229,6 +273,7 @@ impl NightDbApp {
                     console_pretty: q.console_pretty,
                     mongo_mode: Some(q.mongo_view.mode.as_pref().to_string()),
                     mongo_page_size: Some(q.mongo_view.page_size),
+                    mongo_filters: SavedMongoFilters::capture(&q.mongo_view),
                 }),
                 WorkspaceTab::QueryDesigner(d) => Some(SavedTab::QueryDesigner {
                     key: d.target.key.clone(),
@@ -297,6 +342,12 @@ impl NightDbApp {
             focused_right: self.tab_manager.focused_group == TabGroupSide::Right,
             right_tab_indices,
             secondary_active_tab,
+            conn_search: self.sidebar.conn_search.clone(),
+            object_search: self.sidebar.search.clone(),
+            search_scope: Some({
+                let s = self.sidebar.scope();
+                [s.names, s.columns, s.code]
+            }),
         }
     }
 
@@ -327,6 +378,15 @@ impl NightDbApp {
         self.sidebar.objects_open = snapshot.sidebar_objects_open;
         self.sidebar.set_split_ratio(snapshot.sidebar_split_ratio);
         self.query_count = snapshot.query_count;
+        self.sidebar.conn_search = snapshot.conn_search;
+        self.sidebar.search = snapshot.object_search;
+        if let Some([names, columns, code]) = snapshot.search_scope {
+            self.sidebar.set_scope(SearchScope {
+                names,
+                columns,
+                code,
+            });
+        }
 
         let mut needed_sessions: Vec<SessionKey> = Vec::new();
         let mut seen: HashSet<SessionKey> = HashSet::new();
@@ -388,6 +448,8 @@ impl NightDbApp {
                     grid_layout,
                     mongo_mode,
                     mongo_page_size,
+                    mongo_filters,
+                    panel_search,
                 } => {
                     let Some(target) = self.target(&key) else {
                         restored_ids.push(None);
@@ -403,6 +465,8 @@ impl NightDbApp {
                     tab.search = search;
                     tab.panel_filters = panel_filters;
                     tab.sorts = sorts;
+                    tab.panel.search = panel_search;
+                    mongo_filters.restore(&mut tab.mongo_view);
                     if let Some(layout) = grid_layout {
                         tab.grid.restore_layout(layout);
                     }
@@ -434,6 +498,7 @@ impl NightDbApp {
                     console_pretty,
                     mongo_mode,
                     mongo_page_size,
+                    mongo_filters,
                 } => {
                     let Some(target) = self.target(&key) else {
                         restored_ids.push(None);
@@ -448,6 +513,7 @@ impl NightDbApp {
                     tab.editor_height = editor_height.clamp(80.0, 900.0);
                     tab.selection = selection;
                     tab.console_pretty = console_pretty;
+                    mongo_filters.restore(&mut tab.mongo_view);
                     if let Some(mode) = mongo_mode {
                         tab.mongo_view.mode = MongoViewMode::from_pref(&mode);
                     }
@@ -600,6 +666,8 @@ mod tests {
                     }),
                     mongo_mode: None,
                     mongo_page_size: None,
+                    mongo_filters: SavedMongoFilters::default(),
+                    panel_search: "stat".to_string(),
                 },
                 SavedTab::Query {
                     key: key.clone(),
@@ -614,6 +682,10 @@ mod tests {
                     console_pretty: true,
                     mongo_mode: None,
                     mongo_page_size: None,
+                    mongo_filters: SavedMongoFilters {
+                        column_filters: BTreeMap::from([("state".into(), "=1".into())]),
+                        ..Default::default()
+                    },
                 },
                 SavedTab::QueryDesigner {
                     key: key.clone(),
@@ -653,6 +725,9 @@ mod tests {
             window_size: Some([1280.0, 800.0]),
             window_pos: Some([100.0, 50.0]),
             window_maximized: false,
+            conn_search: "avecz plann".to_string(),
+            object_search: "state".to_string(),
+            search_scope: Some([true, false, false]),
             ..Default::default()
         };
 
@@ -670,5 +745,12 @@ mod tests {
         assert!(!parsed.show_objects_sidebar);
         assert!(parsed.show_sql_log);
         assert!(parsed.inspector_open);
+        assert_eq!(parsed.conn_search, "avecz plann");
+        assert_eq!(parsed.object_search, "state");
+        assert_eq!(parsed.search_scope, Some([true, false, false]));
+        assert!(matches!(
+            &parsed.tabs[1],
+            SavedTab::Query { mongo_filters, .. } if mongo_filters.column_filters["state"] == "=1"
+        ));
     }
 }

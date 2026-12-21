@@ -96,7 +96,7 @@ pub fn show(ui: &mut Ui, state: &mut Inspector, tab: Option<&mut WorkspaceTab>) 
     ui.horizontal(|ui| {
         widgets::section_label(ui, "CELL VALUE");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::icon_button(ui, Icon::Close, "Close (F4)").clicked() {
+            if widgets::icon_button(ui, Icon::Close, "Close (F3)").clicked() {
                 state.open = false;
             }
         });

@@ -2,7 +2,7 @@
 
 use crate::model::DbKind;
 use crate::mongo::{MongoCommand, MongoValue, parse_mongo_script};
-use crate::sql::split_statements;
+use crate::sql::{TokenKind, split_statements, tokenize};
 
 /// Leading SQL keywords that mutate data, schema, permissions, or database state.
 const SQL_WRITE_KEYWORDS: &[&str] = &[
@@ -232,6 +232,151 @@ pub fn check_script_write(kind: DbKind, script: &str) -> Option<&'static str> {
     }
 }
 
+/// How sure we are about what a script does; used to decide whether a human has to approve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptAccess {
+    ReadOnly,
+    /// Carries the name of the modifying operation.
+    Write(String),
+    /// No write was found, but it cannot be ruled out. Carries the construct that causes the doubt.
+    Unknown(String),
+}
+
+/// Words that modify data or schema wherever they appear. T-SQL needs no `;` between
+/// statements, so looking at the leading keyword alone is not enough.
+const SQL_WRITE_WORDS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
+    "REVOKE", "DENY", "EXEC", "EXECUTE", "INTO",
+];
+
+/// Words with side effects (or hidden code) that are not plain data writes.
+const SQL_DOUBTFUL_WORDS: &[&str] = &[
+    "KILL", "SHUTDOWN", "BACKUP", "RESTORE", "DBCC", "RECONFIGURE", "OPENQUERY", "OPENROWSET",
+    "SETVAL", "NEXTVAL", "DBLINK_EXEC", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND",
+];
+
+/// Leading keywords of statements that only read (or only touch local variables).
+const SQL_READ_KEYWORDS: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "DECLARE", "USE", "PRAGMA", "VALUES",
+];
+
+/// JavaScript constructs that can call a write method without naming it literally.
+const MONGO_DYNAMIC_TOKENS: &[&str] = &[
+    "](", "db[", "eval(", "function(", ".call(", ".apply(", ".bind(", "globalthis", "reflect.",
+    ".mapreduce(",
+];
+
+/// Classify every statement of a script as read-only, writing, or undecidable.
+pub fn classify_script(kind: DbKind, script: &str) -> ScriptAccess {
+    if let Some(op) = check_script_write(kind, script) {
+        return ScriptAccess::Write(op.to_string());
+    }
+    if kind == DbKind::Mongo {
+        classify_mongo(script)
+    } else {
+        classify_sql(kind, script)
+    }
+}
+
+fn classify_mongo(script: &str) -> ScriptAccess {
+    let compact: String = script
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(token) = MONGO_DYNAMIC_TOKENS.iter().find(|t| compact.contains(*t)) {
+        return ScriptAccess::Unknown((*token).to_string());
+    }
+    // A write method taken as a value (`const f = db.a.deleteOne; f({})`).
+    for method in MONGO_WRITE_TOKENS.iter().filter_map(|t| t.strip_suffix('(')) {
+        let referenced = compact.match_indices(method).any(|(at, _)| {
+            compact[at + method.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        });
+        if referenced {
+            return ScriptAccess::Unknown(method.to_string());
+        }
+    }
+    ScriptAccess::ReadOnly
+}
+
+fn classify_sql(kind: DbKind, sql: &str) -> ScriptAccess {
+    let mut doubt: Option<String> = None;
+    let mut previous = String::new();
+    for (token, range) in tokenize(sql, kind) {
+        let text = &sql[range];
+        match token {
+            TokenKind::Space => continue,
+            // MySQL runs `/*! ... */`, and reads `--x` as two minus signs.
+            TokenKind::Comment if kind == DbKind::Mysql => {
+                let runs = text.starts_with("/*!")
+                    || text
+                        .strip_prefix("--")
+                        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_whitespace()));
+                if runs {
+                    doubt.get_or_insert_with(|| text.chars().take(3).collect());
+                }
+                continue;
+            }
+            TokenKind::Comment => continue,
+            // PostgreSQL `E'\''` strings can hide code from the tokenizer.
+            TokenKind::String
+                if kind == DbKind::Postgres && previous == "E" && text.contains('\\') =>
+            {
+                doubt.get_or_insert_with(|| "E'...'".to_string());
+            }
+            TokenKind::Keyword | TokenKind::Ident => {
+                let word = text.to_ascii_uppercase();
+                if SQL_WRITE_WORDS.contains(&word.as_str()) && previous != "SHOW" {
+                    return ScriptAccess::Write(word);
+                }
+                if SQL_DOUBTFUL_WORDS.contains(&word.as_str())
+                    || word.starts_with("SP_")
+                    || word.starts_with("XP_")
+                {
+                    doubt.get_or_insert_with(|| word.clone());
+                }
+                previous = word;
+                continue;
+            }
+            _ => {}
+        }
+        previous.clear();
+    }
+
+    let mut statements = 0;
+    for range in split_statements(sql, kind) {
+        let stmt = strip_leading_sql_comments(&sql[range])
+            .trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+        if stmt.is_empty() {
+            continue;
+        }
+        statements += 1;
+        let keyword = first_sql_keyword(stmt).unwrap_or_default();
+        let reads = SQL_READ_KEYWORDS.contains(&keyword.as_str())
+            || (keyword == "SET" && {
+                let rest = stmt[3..].trim_start().to_ascii_uppercase();
+                rest.starts_with('@') || rest.starts_with("NOCOUNT")
+            });
+        if !reads {
+            let what = if keyword.is_empty() {
+                stmt.chars().take(20).collect()
+            } else {
+                keyword
+            };
+            doubt.get_or_insert(what);
+        }
+    }
+
+    match doubt {
+        Some(what) => ScriptAccess::Unknown(what),
+        None if statements == 0 => ScriptAccess::Unknown(String::new()),
+        None => ScriptAccess::ReadOnly,
+    }
+}
+
 /// Enforce read-only mode on a SQL or MongoDB script.
 pub fn ensure_writable_script(
     read_only: bool,
@@ -314,6 +459,35 @@ mod tests {
             is_sql_write_script(DbKind::Mysql, "DROP TABLE users"),
             Some("DROP")
         );
+    }
+
+    #[test]
+    fn classify_checks_every_statement() {
+        let read = |kind, sql| assert_eq!(classify_script(kind, sql), ScriptAccess::ReadOnly, "{sql}");
+        let write = |kind, sql| {
+            assert!(matches!(classify_script(kind, sql), ScriptAccess::Write(_)), "{sql}")
+        };
+        let unknown = |kind, sql| {
+            assert!(matches!(classify_script(kind, sql), ScriptAccess::Unknown(_)), "{sql}")
+        };
+
+        read(DbKind::Mssql, "SELECT 1; SELECT COUNT(*) FROM (SELECT a FROM t) d;");
+        read(DbKind::Mssql, "DECLARE @a int; SET @a = 1; SELECT @a\nGO\nSELECT 2");
+        read(DbKind::Mssql, "SELECT [Update], 'delete' FROM t -- drop");
+        read(DbKind::Mysql, "SHOW CREATE TABLE t; SELECT REPLACE(a, 'x', 'y') FROM t");
+        read(DbKind::Mongo, "db.a.find({}); db.b.countDocuments({})");
+
+        write(DbKind::Mssql, "SELECT 1; DELETE FROM t");
+        write(DbKind::Mssql, "SELECT 1 DELETE FROM t");
+        write(DbKind::Mssql, "IF 1 = 1 DROP TABLE t");
+        write(DbKind::Mongo, "db.a.find({}); db.a.drop()");
+
+        unknown(DbKind::Mssql, "SELECT 1; sp_who");
+        unknown(DbKind::Mssql, "SELECT 1; my_procedure");
+        unknown(DbKind::Mysql, "SELECT 1 /*! , SLEEP(1) */");
+        unknown(DbKind::Mysql, "SET GLOBAL max_connections = 1");
+        unknown(DbKind::Mongo, "db.a['delete' + 'One']({})");
+        unknown(DbKind::Mongo, "const f = db.a.deleteOne; f({})");
     }
 
     #[test]

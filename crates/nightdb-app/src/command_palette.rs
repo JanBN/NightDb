@@ -168,7 +168,7 @@ const COMMANDS: &[CommandDef] = &[
     CommandDef {
         action: CommandAction::ToggleInspector,
         label: "View: Toggle Cell Inspector",
-        shortcut: "F4",
+        shortcut: "F3",
         requires_active_table: false,
     },
     CommandDef {

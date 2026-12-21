@@ -1,6 +1,6 @@
 //! Staged row changes and their SQL, shared by drivers and the SQL preview.
 use crate::driver::{quote_ident, quote_table};
-use crate::model::{CellValue, DbKind};
+use crate::model::{CellValue, DbKind, TableInfo};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowChange {
@@ -14,6 +14,109 @@ pub enum RowChange {
     Delete {
         key: Vec<(String, CellValue)>,
     },
+    /// Delete the rows referencing a row that is about to be deleted. `path` leads from
+    /// the edited table to the referencing one; `key` identifies the row in the former.
+    Cascade {
+        path: Vec<RefStep>,
+        key: Vec<(String, CellValue)>,
+    },
+}
+
+impl RowChange {
+    /// Whether matching any other number of rows means the data changed under us.
+    pub fn expects_one_row(&self) -> bool {
+        matches!(self, Self::Update { .. } | Self::Delete { .. })
+    }
+}
+
+/// One hop along a foreign key, from the referenced table to the referencing one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefStep {
+    pub schema: Option<String>,
+    pub table: String,
+    /// `(column of this table, column of the referenced table)`.
+    pub columns: Vec<(String, String)>,
+}
+
+/// Longest list of referencing paths; beyond it the database refuses the delete anyway.
+const MAX_PATHS: usize = 200;
+
+/// Every foreign key path leading to `table`, deepest first so it is safe to delete in order.
+/// Cycles (including self references) are not followed.
+pub fn cascade_paths(
+    kind: DbKind,
+    tables: &[TableInfo],
+    schema: Option<&str>,
+    table: &str,
+) -> Vec<Vec<RefStep>> {
+    fn walk(
+        kind: DbKind,
+        tables: &[TableInfo],
+        parent: (Option<&str>, &str),
+        visited: &mut Vec<(Option<String>, String)>,
+        path: &mut Vec<RefStep>,
+        out: &mut Vec<Vec<RefStep>>,
+    ) {
+        let same = |a: &str, b: &str| match kind {
+            DbKind::Sqlite => a.eq_ignore_ascii_case(b),
+            _ => a == b,
+        };
+        for child in tables.iter().filter(|t| !t.is_view) {
+            let id = (child.schema.clone(), child.name.clone());
+            if visited.contains(&id) {
+                continue;
+            }
+            let mut keys: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+            for fk in &child.foreign_keys {
+                let to_schema = fk.to_schema.as_deref().or(child.schema.as_deref());
+                if !same(&fk.to_table, parent.1)
+                    || matches!((to_schema, parent.0), (Some(a), Some(b)) if !same(a, b))
+                {
+                    continue;
+                }
+                let column = (fk.from_column.clone(), fk.to_column.clone());
+                match keys.iter_mut().find(|(name, _)| *name == fk.name) {
+                    Some((_, columns)) => columns.push(column),
+                    None => keys.push((&fk.name, vec![column])),
+                }
+            }
+            for (_, columns) in keys {
+                if out.len() >= MAX_PATHS {
+                    return;
+                }
+                path.push(RefStep {
+                    schema: child.schema.clone(),
+                    table: child.name.clone(),
+                    columns,
+                });
+                visited.push(id.clone());
+                let parent = (child.schema.as_deref(), child.name.as_str());
+                walk(kind, tables, parent, visited, path, out);
+                visited.pop();
+                out.push(path.clone());
+                path.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = vec![(schema.map(str::to_string), table.to_string())];
+    walk(kind, tables, (schema, table), &mut visited, &mut Vec::new(), &mut out);
+    out
+}
+
+/// `changes` with the referencing rows of every deleted row removed first.
+pub fn with_cascade(changes: &[RowChange], paths: &[Vec<RefStep>]) -> Vec<RowChange> {
+    let mut out = Vec::new();
+    for change in changes {
+        if let RowChange::Delete { key } = change {
+            out.extend(paths.iter().map(|path| RowChange::Cascade {
+                path: path.clone(),
+                key: key.clone(),
+            }));
+        }
+        out.push(change.clone());
+    }
+    out
 }
 
 /// Build the statement for one change. `placeholder(value, n)` renders the n-th value (1-based).
@@ -25,13 +128,16 @@ pub fn change_sql(
     placeholder: &mut dyn FnMut(&CellValue) -> String,
 ) -> String {
     let target = quote_table(kind, schema, table);
-    let condition = |key: &[(String, CellValue)], ph: &mut dyn FnMut(&CellValue) -> String| {
+    let condition = |prefix: &str,
+                     key: &[(String, CellValue)],
+                     ph: &mut dyn FnMut(&CellValue) -> String| {
         key.iter()
             .map(|(c, v)| {
+                let column = format!("{prefix}{}", quote_ident(kind, c));
                 if v.is_null() {
-                    format!("{} IS NULL", quote_ident(kind, c))
+                    format!("{column} IS NULL")
                 } else {
-                    format!("{} = {}", quote_ident(kind, c), ph(v))
+                    format!("{column} = {}", ph(v))
                 }
             })
             .collect::<Vec<_>>()
@@ -44,7 +150,7 @@ pub fn change_sql(
                 .map(|(c, v)| format!("{} = {}", quote_ident(kind, c), placeholder(v)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let cond = condition(key, placeholder);
+            let cond = condition("", key, placeholder);
             format!("UPDATE {target} SET {assignments} WHERE {cond}")
         }
         RowChange::Insert { values } => {
@@ -67,8 +173,37 @@ pub fn change_sql(
             format!("INSERT INTO {target} ({cols}) VALUES ({vals})")
         }
         RowChange::Delete { key } => {
-            let cond = condition(key, placeholder);
+            let cond = condition("", key, placeholder);
             format!("DELETE FROM {target} WHERE {cond}")
+        }
+        RowChange::Cascade { path, key } => {
+            let mut cond = condition("_r0.", key, placeholder);
+            let mut parent = target.clone();
+            let mut child_table = target;
+            for (i, step) in path.iter().enumerate() {
+                child_table = quote_table(kind, step.schema.as_deref(), &step.table);
+                // The innermost level is the deleted table itself, which has no alias.
+                let child = if i + 1 == path.len() {
+                    child_table.clone()
+                } else {
+                    format!("_r{}", i + 1)
+                };
+                let join = step
+                    .columns
+                    .iter()
+                    .map(|(c, p)| {
+                        format!(
+                            "{child}.{} = _r{i}.{}",
+                            quote_ident(kind, c),
+                            quote_ident(kind, p)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                cond = format!("EXISTS (SELECT 1 FROM {parent} _r{i} WHERE {join} AND {cond})");
+                parent = child_table.clone();
+            }
+            format!("DELETE FROM {child_table} WHERE {cond}")
         }
     }
 }

@@ -485,6 +485,9 @@ impl ColumnInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyInfo {
+    /// Constraint name; columns of one composite key share it.
+    #[serde(default)]
+    pub name: String,
     pub from_column: String,
     pub to_schema: Option<String>,
     pub to_table: String,

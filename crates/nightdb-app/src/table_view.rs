@@ -429,7 +429,7 @@ fn toolbar(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
 
         export_menu(ui, tab, actions);
         if widgets::icon_text_button(ui, Icon::Info, "Value", false, None)
-            .on_hover_text("Cell inspector (F4)")
+            .on_hover_text("Cell inspector (F3)")
             .clicked()
         {
             actions.push(TableAction::ToggleInspector);
@@ -931,91 +931,196 @@ fn form(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     let editable = tab.read_only_reason().is_none();
     let id = egui::Id::unique(("form", tab.id));
     let mut edit = None;
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             Frame::new()
-                .inner_margin(Margin::symmetric(16, 10))
-                .show(ui, |ui| {
-                    egui::Grid::new(id)
-                        .num_columns(2)
-                        .spacing([Space::LG, Space::SM])
-                        .show(ui, |ui| {
-                            for (col, column) in tab.columns.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.set_width(200.0);
-                                    ui.label(RichText::new(&column.name).font(semibold(TextSize::SM)));
-                                    ui.label(
-                                        RichText::new(column.data_type.to_lowercase())
-                                            .size(TextSize::XS)
-                                            .color(p.text_dim),
-                                    );
-                                });
-                                let value = tab.value(row, col);
-                                let field_id = id.with((row, col));
-                                // While focused, the typed text lives in egui memory.
-                                let mut text: String = ui
-                                    .data(|d| d.get_temp(field_id))
-                                    .unwrap_or_else(|| match value {
-                                        CellValue::Null => String::new(),
-                                        other => other.as_display_string(),
-                                    });
-                                let long = text.len() > 80 || text.contains('\n');
-                                let width = (ui.available_width() - 90.0).clamp(240.0, 720.0);
-                                ui.horizontal(|ui| {
-                                    let hint = if value.is_null() { "NULL" } else { "" };
-                                    let response = if long {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut text)
-                                                .desired_rows(4)
-                                                .id(field_id)
-                                                .hint_text(hint)
-                                                .interactive(editable)
-                                                .desired_width(width),
-                                        )
-                                    } else if editable {
-                                        widgets::clearable_text_edit(
-                                            ui,
-                                            &mut text,
-                                            Some(width),
-                                            |te| te.id(field_id).hint_text(hint),
-                                        )
-                                    } else {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut text)
-                                                .id(field_id)
-                                                .hint_text(hint)
-                                                .interactive(false)
-                                                .desired_width(width),
-                                        )
-                                    };
-                                    if response.has_focus() || response.changed() {
-                                        ui.data_mut(|d| d.insert_temp(field_id, text.clone()));
-                                    }
-                                    if response.lost_focus() {
-                                        ui.data_mut(|d| d.remove::<String>(field_id));
-                                        let unchanged = match value {
-                                            CellValue::Null => text.is_empty(),
-                                            other => other.as_display_string() == text,
-                                        };
-                                        if !unchanged {
-                                            edit = Some((col, parse_input(&text, column.class())));
-                                        }
-                                    }
-                                    if editable && column.nullable && ui.small_button("NULL").clicked()
-                                    {
-                                        edit = Some((col, CellValue::Null));
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                });
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| form_table(ui, tab, row, id, editable, &mut edit));
         });
     if let Some((col, value)) = edit {
         if let Some(delta) = tab.set_value_recorded(row, col, value) {
             tab.record_undo(delta);
         }
+    }
+}
+
+const FORM_ROW: f32 = 24.0;
+const FORM_PAD: f32 = 8.0;
+const FORM_KEY: f32 = 18.0;
+
+/// One record as a dense two-column table: column name and type, then its value.
+fn form_table(
+    ui: &mut Ui,
+    tab: &TableTab,
+    row: usize,
+    id: egui::Id,
+    editable: bool,
+    edit: &mut Option<(usize, CellValue)>,
+) {
+    let p = Palette::of(ui);
+    let line = Stroke::new(1.0, p.border);
+    let value_font = egui::FontId::proportional(TextSize::SM);
+    let width_of = |text: String, font: egui::FontId| {
+        ui.painter().layout_no_wrap(text, font, p.text).size().x
+    };
+
+    let labels: Vec<_> = tab
+        .columns
+        .iter()
+        .map(|column| {
+            let font = if column.nullable {
+                egui::FontId::proportional(TextSize::SM)
+            } else {
+                semibold(TextSize::SM)
+            };
+            let name = ui.painter().layout_no_wrap(column.name.clone(), font, p.text);
+            let data_type = ui.painter().layout_no_wrap(
+                column.data_type.to_lowercase(),
+                egui::FontId::proportional(TextSize::SM),
+                p.text_dim,
+            );
+            (name, data_type)
+        })
+        .collect();
+    let name_w = labels
+        .iter()
+        .map(|(n, t)| n.size().x + t.size().x)
+        .fold(0.0, f32::max)
+        + FORM_KEY
+        + FORM_PAD * 3.0;
+    let widest = (0..tab.columns.len())
+        .map(|col| {
+            let text: String = tab.value(row, col).as_display_string().chars().take(120).collect();
+            width_of(text, value_font.clone())
+        })
+        .fold(0.0, f32::max);
+    let value_w = (widest + FORM_PAD * 4.0)
+        .min(720.0)
+        .min(ui.available_width() - name_w)
+        .max(320.0);
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (col, (column, (name, data_type))) in tab.columns.iter().zip(labels).enumerate() {
+        let value = tab.value(row, col);
+        let field_id = id.with((row, col));
+        // While focused, the typed text lives in egui memory.
+        let mut text: String = ui
+            .data(|d| d.get_temp(field_id))
+            .unwrap_or_else(|| match value {
+                CellValue::Null => String::new(),
+                other => other.as_display_string(),
+            });
+        let long = text.len() > 80 || text.contains('\n');
+        let height = if long {
+            let galley = ui.painter().layout(
+                text.clone(),
+                value_font.clone(),
+                p.text,
+                value_w - FORM_PAD * 2.0,
+            );
+            (galley.size().y + 8.0).clamp(FORM_ROW, 200.0)
+        } else {
+            FORM_ROW
+        };
+
+        let (rect, label) =
+            ui.allocate_exact_size(vec2(name_w + value_w, height), egui::Sense::click());
+        let split = rect.left() + name_w;
+        let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+        let value_rect = egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max);
+        let painter = ui.painter();
+        painter.rect_filled(name_rect, 0.0, p.panel_bg);
+        if col == 0 {
+            painter.hline(rect.x_range(), rect.top(), line);
+        }
+        painter.hline(rect.x_range(), rect.bottom(), line);
+        for x in [rect.left(), split, rect.right()] {
+            painter.vline(x, rect.y_range(), line);
+        }
+        let mid = rect.top() + FORM_ROW * 0.5;
+        if column.is_primary_key {
+            let icon = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + FORM_PAD + 6.0, mid),
+                vec2(14.0, 14.0),
+            );
+            widgets::paint_icon(painter, icon, Icon::Key, p.modified);
+        }
+        let x = rect.left() + FORM_PAD + FORM_KEY;
+        let type_x = x + name.size().x + FORM_PAD;
+        painter.galley(egui::pos2(x, mid - name.size().y * 0.5), name, p.text);
+        painter.galley(
+            egui::pos2(type_x, mid - data_type.size().y * 0.5),
+            data_type,
+            p.text_dim,
+        );
+
+        let class = column.class();
+        let color = if class.is_numeric()
+            || matches!(value, CellValue::Bool(_))
+            || value.is_numeric()
+            || column.data_type.to_lowercase().contains("date")
+            || column.data_type.to_lowercase().contains("time")
+        {
+            p.added
+        } else {
+            p.text
+        };
+        let hint = if value.is_null() {
+            RichText::new("(NULL)").italics().color(p.text_dim)
+        } else {
+            RichText::new("")
+        };
+        let inner = value_rect.shrink2(vec2(FORM_PAD, 1.0));
+        let field = if long {
+            egui::TextEdit::multiline(&mut text).desired_rows(1)
+        } else {
+            egui::TextEdit::singleline(&mut text).align(egui::Align2::LEFT_CENTER)
+        }
+        .id(field_id)
+        .font(value_font.clone())
+        .text_color(color)
+        .hint_text(hint)
+        .interactive(editable)
+        .frame(egui::Frame::NONE)
+        .margin(Margin::ZERO)
+        .desired_width(inner.width());
+        let response = ui
+            .new_child(egui::UiBuilder::new().max_rect(inner))
+            .add_sized(inner.size(), field);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                value_rect,
+                0.0,
+                Stroke::new(1.5, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if response.has_focus() || response.changed() {
+            ui.data_mut(|d| d.insert_temp(field_id, text.clone()));
+        }
+        if response.lost_focus() {
+            ui.data_mut(|d| d.remove::<String>(field_id));
+            let unchanged = match value {
+                CellValue::Null => text.is_empty(),
+                other => other.as_display_string() == text,
+            };
+            if !unchanged {
+                *edit = Some((col, parse_input(&text, column.class())));
+            }
+        }
+        let menu = |ui: &mut Ui| {
+            if ui.button("Copy value").clicked() {
+                ui.ctx().copy_text(value.as_display_string());
+                ui.close();
+            }
+            if editable && column.nullable && ui.button("Set NULL").clicked() {
+                ui.data_mut(|d| d.remove::<String>(field_id));
+                *edit = Some((col, CellValue::Null));
+                ui.close();
+            }
+        };
+        label.context_menu(menu);
     }
 }
 

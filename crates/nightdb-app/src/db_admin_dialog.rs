@@ -644,6 +644,11 @@ pub enum SqlPromptTarget {
         kind: DbKind,
         table: TableInfo,
     },
+    DropTables {
+        key: SessionKey,
+        kind: DbKind,
+        tables: Vec<TableInfo>,
+    },
     DropRoutine {
         key: SessionKey,
         kind: DbKind,
@@ -720,6 +725,23 @@ impl SqlPromptDialog {
                     self.checkbox_value,
                 )])
             }
+            SqlPromptTarget::DropTables { kind, tables, .. } => Ok(tables
+                .iter()
+                .map(|t| {
+                    let obj = if t.is_view {
+                        DropObjectKind::View
+                    } else {
+                        DropObjectKind::Table
+                    };
+                    db_admin::build_drop_object_sql(
+                        *kind,
+                        obj,
+                        t.schema.as_deref(),
+                        &t.name,
+                        self.checkbox_value,
+                    )
+                })
+                .collect()),
             SqlPromptTarget::DropRoutine { kind, routine, .. } => Ok(vec![
                 db_admin::build_drop_routine_sql(*kind, routine, self.checkbox_value),
             ]),

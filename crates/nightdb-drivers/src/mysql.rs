@@ -267,9 +267,10 @@ impl DbDriver for MysqlDriver {
             }
         }
 
-        let rows: Vec<(String, String, String, String)> = conn
+        let rows: Vec<(String, String, String, String, String)> = conn
             .exec(
-                "SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                "SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, \
+                        CONSTRAINT_NAME \
                  FROM information_schema.KEY_COLUMN_USAGE \
                  WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
                  ORDER BY TABLE_NAME, ORDINAL_POSITION",
@@ -277,9 +278,10 @@ impl DbDriver for MysqlDriver {
             )
             .await
             .map_err(err)?;
-        for (table, from_column, to_table, to_column) in rows {
+        for (table, from_column, to_table, to_column, name) in rows {
             if let Some(table) = tables.get_mut(&table) {
                 table.foreign_keys.push(ForeignKeyInfo {
+                    name,
                     from_column,
                     to_schema: None,
                     to_table,
@@ -501,7 +503,7 @@ impl DbDriver for MysqlDriver {
             });
             tx.exec_drop(&sql, values).await.map_err(err)?;
             let affected = tx.affected_rows();
-            if !matches!(change, RowChange::Insert { .. }) && affected != 1 {
+            if change.expects_one_row() && affected != 1 {
                 return Err(DbError::Query(format!(
                     "Expected to change exactly one row, but {affected} matched. Nothing was saved; refresh and try again."
                 )));

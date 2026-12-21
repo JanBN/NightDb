@@ -1,7 +1,7 @@
 //! Background database work and the handling of its results.
 use std::time::Instant;
 
-use nightdb_core::changes::preview_sql;
+use nightdb_core::changes::{RowChange, cascade_paths, preview_sql};
 use nightdb_core::export::{ExportFormat, export};
 use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
 use nightdb_drivers::create_driver;
@@ -836,18 +836,37 @@ impl NightDbApp {
             return;
         }
         let changes = tab.changes();
-        let sql = preview_sql(
-            tab.target.kind,
-            tab.table.schema.as_deref(),
-            &tab.table.name,
-            &changes,
-        );
         let kind = tab.target.kind;
+        let schema = tab.table.schema.clone();
+        let table = tab.table.name.clone();
+        let key = tab.target.key.clone();
+        let sql = preview_sql(kind, schema.as_deref(), &table, &changes);
+        let deletes = changes.iter().any(|c| matches!(c, RowChange::Delete { .. }));
+        let paths = match self.sessions.get(&key) {
+            Some(session) if deletes => {
+                cascade_paths(kind, &session.schema.tables, schema.as_deref(), &table)
+            }
+            _ => Vec::new(),
+        };
+        let mut references: Vec<(Option<String>, String, bool)> = Vec::new();
+        for step in paths.iter().filter_map(|p| p.last()) {
+            let entry = (step.schema.clone(), step.table.clone(), true);
+            if !references.contains(&entry) {
+                references.push(entry);
+            }
+        }
+        references.sort();
         self.review = Some(Review {
             tab: id,
             sql,
             kind,
+            staged: changes.clone(),
             changes,
+            schema,
+            table,
+            paths,
+            references,
+            cascade: false,
             committing: false,
             error: None,
         });
@@ -891,7 +910,7 @@ impl NightDbApp {
         &mut self,
         id: u64,
         sql: &str,
-        changes: Vec<nightdb_core::changes::RowChange>,
+        changes: Vec<RowChange>,
     ) {
         let Some(conn_id) = self
             .table_mut(id)
@@ -1839,6 +1858,10 @@ impl NightDbApp {
                     Err(err) => {
                         self.log(&description, 0, err.clone(), true);
                         self.toast(true, err);
+                        // A script can fail half way; show what is really left.
+                        if !refresh_server && self.sessions.contains_key(&key) {
+                            self.connect(key);
+                        }
                     }
                 },
                 AppEvent::DropDatabaseProgress {
@@ -2628,6 +2651,78 @@ impl NightDbApp {
                     .await
                     .map(|_| format!("Created collection `{db_name}.{coll_name}`"))
                     .map_err(|e| e.to_string()),
+                None => Err("Not a MongoDB driver".to_string()),
+            };
+            let _ = tx.send(AppEvent::MongoCopied {
+                target: key,
+                report,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Copies a collection with its indexes into a new one in the same database.
+    pub fn backup_mongo_collection(&mut self, key: SessionKey, name: String, backup: String) {
+        if self.mongo_copy_progress.active && !self.mongo_copy_progress.finished {
+            self.toast(true, "A MongoDB copy is already in progress".to_string());
+            return;
+        }
+        if backup.is_empty() {
+            self.toast(true, "Backup collection name cannot be empty".to_string());
+            return;
+        }
+        if !self.ensure_conn_writable(&key.conn_id, "backup collection") {
+            return;
+        }
+        let driver = match self.resolve_mongo_driver(&key) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(true, e);
+                return;
+            }
+        };
+
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.mongo_copy_progress = crate::mongo_copy_dialog::MongoCopyProgressState {
+            active: true,
+            src_db: key.database.clone(),
+            dst_db: key.database.clone(),
+            progress: nightdb_drivers::mongo::MongoCopyProgress {
+                phase: "Preparing backup…".to_string(),
+                collection: name.clone(),
+                collection_total: 1,
+                ..Default::default()
+            },
+            cancel_flag: cancel_flag.clone(),
+            ..Default::default()
+        };
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let report = match driver
+                .as_any()
+                .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
+            {
+                Some(m) => nightdb_drivers::mongo::backup_collection(
+                    m,
+                    &key.database,
+                    &name,
+                    &backup,
+                    Some(&cancel_flag),
+                    |progress| {
+                        let _ = tx.send(AppEvent::MongoCopyProgress(progress));
+                        ctx.request_repaint();
+                    },
+                )
+                .await
+                .map(|r| {
+                    format!(
+                        "Backed up `{name}` to `{backup}`: {} document(s), {} index(es)",
+                        r.copied_docs, r.copied_indexes
+                    )
+                })
+                .map_err(|e| e.to_string()),
                 None => Err("Not a MongoDB driver".to_string()),
             };
             let _ = tx.send(AppEvent::MongoCopied {

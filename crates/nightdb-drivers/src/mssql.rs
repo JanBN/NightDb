@@ -456,7 +456,7 @@ fn change_statement(
     let order = match change {
         RowChange::Update { key, set } => [sets(set), keys(key)].concat(),
         RowChange::Insert { values } => sets(values),
-        RowChange::Delete { key } => keys(key),
+        RowChange::Delete { key } | RowChange::Cascade { key, .. } => keys(key),
     };
     let mut order = order.into_iter();
     let mut params = Vec::new();
@@ -914,7 +914,8 @@ impl DbDriver for MssqlDriver {
 
         let rows = self
             .rows(
-                "SELECT s.name, t.name, c.name, rs.name, rt.name, rc.name \
+                "SELECT s.name, t.name, c.name, rs.name, rt.name, rc.name, \
+                        OBJECT_NAME(k.constraint_object_id) \
                  FROM sys.foreign_key_columns k \
                  JOIN sys.objects t ON t.object_id = k.parent_object_id \
                  JOIN sys.schemas s ON s.schema_id = t.schema_id \
@@ -930,6 +931,7 @@ impl DbDriver for MssqlDriver {
         for r in rows {
             if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
                 table.foreign_keys.push(ForeignKeyInfo {
+                    name: text(&r, 6),
                     from_column: text(&r, 2),
                     to_schema: Some(text(&r, 3)),
                     to_table: text(&r, 4),
@@ -1080,7 +1082,7 @@ impl DbDriver for MssqlDriver {
                 .last()
                 .and_then(|s| s.rows.first())
                 .map_or(0, |r| int(r, 0).max(0) as u64);
-            if !matches!(change, RowChange::Insert { .. }) && affected != 1 {
+            if change.expects_one_row() && affected != 1 {
                 return Err(DbError::Query(format!(
                     "Expected to change exactly one row, but {affected} matched. Nothing was saved; refresh and try again."
                 )));

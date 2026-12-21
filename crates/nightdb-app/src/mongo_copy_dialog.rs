@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::RichText;
+use nightdb_core::model::ConnectionConfig;
 use nightdb_core::mongo::{MongoCopyOptions, generate_copy_script};
 use nightdb_drivers::mongo::MongoCopyProgress;
 
 use crate::fonts::semibold;
-use crate::theme::{Palette, Space, TextSize};
+use crate::theme::{Palette, Space, TextSize, env_tab_color};
 use crate::widgets::{self, Icon};
 
 /// State for the MongoDB Copy Collection dialog.
@@ -84,6 +85,36 @@ impl Default for MongoCopyProgressState {
     }
 }
 
+/// Connection name with its environment badge, so Prod is never mistaken for Test.
+fn connection_row(ui: &mut egui::Ui, label: &str, conn: Option<&ConnectionConfig>) {
+    let p = Palette::of(ui);
+    ui.label(RichText::new(label).color(p.text_dim));
+    ui.horizontal(|ui| {
+        let Some(conn) = conn else {
+            ui.label(RichText::new("Unknown connection").color(p.deleted));
+            return;
+        };
+        let env = conn.effective_environment();
+        let color = env_tab_color(env)
+            .and_then(|c| c.rgb())
+            .unwrap_or(p.border);
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.2))
+            .stroke(egui::Stroke::new(1.0, color))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(env.to_uppercase())
+                        .font(semibold(TextSize::SM))
+                        .color(p.text),
+                );
+            });
+        ui.add(egui::Label::new(RichText::new(&conn.name).color(p.text)).truncate());
+    });
+    ui.end_row();
+}
+
 fn option_label(replace_existing: bool) -> &'static str {
     if replace_existing {
         "Drop and recreate target collection"
@@ -133,7 +164,12 @@ fn build_preview_script(dlg: &MongoCopyDialog) -> String {
 }
 
 /// Render the MongoDB Copy Collection modal dialog.
-pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyAction> {
+pub fn show(
+    ctx: &egui::Context,
+    dlg: &mut MongoCopyDialog,
+    src_conn: Option<&ConnectionConfig>,
+    dst_conn: Option<&ConnectionConfig>,
+) -> Option<MongoCopyAction> {
     if !dlg.open {
         return None;
     }
@@ -164,6 +200,7 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
             .num_columns(2)
             .spacing([Space::MD, Space::SM])
             .show(ui, |ui| {
+                connection_row(ui, "Source Connection", src_conn);
                 ui.label(RichText::new("Source").color(p.text_dim));
                 let source_text = if dlg.items.len() == 1 {
                     let coll = &dlg.items[0].source_collection;
@@ -179,6 +216,8 @@ pub fn show(ctx: &egui::Context, dlg: &mut MongoCopyDialog) -> Option<MongoCopyA
                 };
                 ui.label(RichText::new(source_text).color(p.text));
                 ui.end_row();
+
+                connection_row(ui, "Target Connection", dst_conn);
 
                 ui.label(RichText::new("Target Database").color(p.text_dim));
                 widgets::clearable_text_edit(ui, &mut dlg.dst_db, Some(300.0), |te| {

@@ -14,7 +14,7 @@ pub struct TablePanel {
     pub columns_open: bool,
     pub filters_open: bool,
     pub references_open: bool,
-    search: String,
+    pub search: String,
     /// Column being dragged in the columns list.
     drag: Option<usize>,
 }

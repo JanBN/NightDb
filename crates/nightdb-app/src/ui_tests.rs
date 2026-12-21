@@ -332,6 +332,14 @@ fn window_walkthrough() {
     assert!(table(&mut h).deleted.contains(&0));
     app(&mut h).review_changes(id);
     assert!(app(&mut h).review.as_ref().unwrap().sql.contains("DELETE FROM"));
+    let review = app(&mut h).review.as_mut().unwrap();
+    assert!(!review.references.is_empty() && !review.cascade);
+    review.cascade = true;
+    review.rebuild();
+    assert!(review.sql.contains("WHERE EXISTS"), "{}", review.sql);
+    h.step();
+    h.step();
+    shot(&mut h, "17-cascade-review");
     app(&mut h).review = None;
     table(&mut h).discard_changes();
 
@@ -1026,4 +1034,55 @@ fn split_pane_renders_two_tables_side_by_side_and_merges() {
         assert_eq!(a.tab_manager.focused_group, crate::tabs::TabGroupSide::Left);
     }
     h.step();
+}
+
+#[test]
+fn ctrl_and_shift_click_select_several_tables() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+    let names: Vec<String> = app(&mut h)
+        .sessions
+        .values()
+        .find(|s| matches!(s.status, SessionStatus::Ready))
+        .unwrap()
+        .schema
+        .tables
+        .iter()
+        .filter(|t| !t.is_view)
+        .map(|t| t.display_name())
+        .collect();
+    assert!(names.len() >= 3, "{names:?}");
+    let pos: Vec<Pos2> = names[..3]
+        .iter()
+        .map(|n| h.get_all_by_label(n).next().unwrap().rect().center())
+        .collect();
+    let selected = |h: &mut App| {
+        let mut s: Vec<String> = app(h)
+            .sidebar
+            .selected_tables
+            .iter()
+            .map(|(_, n)| n.clone())
+            .collect();
+        s.sort();
+        s
+    };
+    let sorted = |ix: &[usize]| {
+        let mut s: Vec<String> = ix.iter().map(|&i| names[i].clone()).collect();
+        s.sort();
+        s
+    };
+
+    click(&mut h, pos[0]);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    click(&mut h, pos[2]);
+    assert_eq!(selected(&mut h), sorted(&[0, 1, 2]));
+
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    click(&mut h, pos[1]);
+    assert_eq!(selected(&mut h), sorted(&[0, 2]));
 }
