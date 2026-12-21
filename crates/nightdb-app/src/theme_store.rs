@@ -21,14 +21,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use syntect::highlighting::Theme as SyntectTheme;
 
-const QUICK_SEARCH_TAGS: [&str; 6] = [
-    "Catppuccin",
-    "Dracula",
-    "Tokyo Night",
-    "One Dark",
-    "Nord",
-    "Gruvbox",
-];
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const PAGE_SIZE: usize = 30;
 
@@ -854,33 +846,6 @@ impl NightDbApp {
             self.theme_browser.start_search(&ctx, false);
         }
 
-        // Quick-search tag chips when query is empty
-        if self.theme_browser.search_query.trim().is_empty() {
-            ui.add_space(Space::XS);
-            let mut clicked_tag: Option<&'static str> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for &tag in &QUICK_SEARCH_TAGS {
-                    let btn = egui::Button::new(
-                        RichText::new(tag)
-                            .font(FontId::proportional(TextSize::XS))
-                            .color(p.text),
-                    )
-                    .fill(p.control)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(Radius::SM)
-                    .min_size(vec2(0.0, 20.0));
-                    if ui.add(btn).pointer().clicked() {
-                        clicked_tag = Some(tag);
-                    }
-                }
-            });
-            if let Some(tag) = clicked_tag {
-                self.theme_browser.search_query = tag.to_string();
-                self.theme_browser.start_search(&ctx, false);
-            }
-        }
-
         // Filter pills, Live Preview toggle & Sort bar
         ui.add_space(Space::XS);
         ui.horizontal_wrapped(|ui| {
@@ -957,354 +922,338 @@ impl NightDbApp {
             .id_salt("themes-sidebar-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Section 1: INSTALLED
                 ui.add_space(Space::XS);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("INSTALLED")
-                            .font(semibold(TextSize::XS))
-                            .color(p.text_dim),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-                        for kf in KindFilter::ALL.into_iter().rev() {
-                            let active = self.theme_browser.kind_filter == kf;
-                            if role_button(ui, &p, kf.label(), active).clicked() {
-                                self.theme_browser.kind_filter = kf;
-                            }
+                let installed_fold = section(ui, &p, "themes-installed", "INSTALLED", |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                    for kf in KindFilter::ALL.into_iter().rev() {
+                        let active = self.theme_browser.kind_filter == kf;
+                        if role_button(ui, &p, kf.label(), active).clicked() {
+                            self.theme_browser.kind_filter = kf;
                         }
-                    });
+                    }
                 });
-                ui.add_space(2.0);
-
-                let mut any_installed = false;
-                for item in &self.theme_browser.installed {
-                    if !query_lower.is_empty()
-                        && !item.name.to_ascii_lowercase().contains(&query_lower)
-                    {
-                        continue;
-                    }
-                    let kind_matches = match self.theme_browser.kind_filter {
-                        KindFilter::All => true,
-                        KindFilter::Dark => item.kind == ThemeKind::Dark,
-                        KindFilter::Light => item.kind == ThemeKind::Light,
-                    };
-                    if !kind_matches {
-                        continue;
-                    }
-                    any_installed = true;
-                    visible_items.push(SelectedTheme::Installed(item.id.clone()));
-                    let is_selected = matches!(
-                        &self.theme_browser.selected,
-                        Some(SelectedTheme::Installed(id)) if id == &item.id
-                    );
-                    let is_dark_active = self.settings.dark_theme_id == item.id;
-                    let is_light_active = self.settings.light_theme_id == item.id;
-                    let is_live_active = match item.kind {
-                        ThemeKind::Dark => is_dark_active && currently_dark,
-                        ThemeKind::Light => is_light_active && !currently_dark,
-                    };
-
-                    let row_w = (ui.available_width() - 2.0).max(100.0);
-                    let (rect, resp) = ui.allocate_exact_size(
-                        vec2(row_w, 40.0),
-                        egui::Sense::click(),
-                    );
-                    if is_selected {
-                        ui.painter().rect_filled(rect, Radius::SM, p.selected);
-                        if scroll_to_selected {
-                            resp.scroll_to_me(Some(egui::Align::Center));
+                section_body(ui, installed_fold, |ui| {
+                    let mut any_installed = false;
+                    for item in &self.theme_browser.installed {
+                        if !query_lower.is_empty()
+                            && !item.name.to_ascii_lowercase().contains(&query_lower)
+                        {
+                            continue;
                         }
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, Radius::SM, p.hover);
-                    }
+                        let kind_matches = match self.theme_browser.kind_filter {
+                            KindFilter::All => true,
+                            KindFilter::Dark => item.kind == ThemeKind::Dark,
+                            KindFilter::Light => item.kind == ThemeKind::Light,
+                        };
+                        if !kind_matches {
+                            continue;
+                        }
+                        any_installed = true;
+                        visible_items.push(SelectedTheme::Installed(item.id.clone()));
+                        let is_selected = matches!(
+                            &self.theme_browser.selected,
+                            Some(SelectedTheme::Installed(id)) if id == &item.id
+                        );
+                        let is_dark_active = self.settings.dark_theme_id == item.id;
+                        let is_light_active = self.settings.light_theme_id == item.id;
+                        let is_live_active = match item.kind {
+                            ThemeKind::Dark => is_dark_active && currently_dark,
+                            ThemeKind::Light => is_light_active && !currently_dark,
+                        };
 
-                    let mut quick_clicked = false;
-                    let row_hovered = resp.hovered() || ui.rect_contains_pointer(rect);
-                    let show_actions = row_hovered
-                        || is_selected
-                        || self.theme_browser.filter == ThemeFilter::InstalledOnly;
-                    let inner = rect.shrink2(vec2(8.0, 5.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        ui.horizontal(|ui| {
-                            draw_theme_tile(ui, &p, &item.palette);
-                            ui.add_space(4.0);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if show_actions && item.source != ThemeSource::Builtin {
-                                        if let Some(ref pack) = item.pack_dir_name {
-                                            let del_btn = egui::Button::new(
-                                                RichText::new("Uninstall")
-                                                    .font(FontId::proportional(TextSize::XS))
-                                                    .color(p.deleted),
+                        let row_w = (ui.available_width() - 2.0).max(100.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(row_w, 40.0),
+                            egui::Sense::click(),
+                        );
+                        if is_selected {
+                            ui.painter().rect_filled(rect, Radius::SM, p.selected);
+                            if scroll_to_selected {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, Radius::SM, p.hover);
+                        }
+
+                        let mut quick_clicked = false;
+                        let row_hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+                        let show_actions = row_hovered
+                            || is_selected
+                            || self.theme_browser.filter == ThemeFilter::InstalledOnly;
+                        let inner = rect.shrink2(vec2(8.0, 5.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                            ui.horizontal(|ui| {
+                                draw_theme_tile(ui, &p, &item.palette);
+                                ui.add_space(4.0);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if show_actions && item.source != ThemeSource::Builtin {
+                                            if let Some(ref pack) = item.pack_dir_name {
+                                                let del_btn = egui::Button::new(
+                                                    RichText::new("Uninstall")
+                                                        .font(FontId::proportional(TextSize::XS))
+                                                        .color(p.deleted),
+                                                )
+                                                .fill(p.control)
+                                                .stroke(Stroke::new(1.0, p.border))
+                                                .corner_radius(Radius::SM)
+                                                .min_size(vec2(0.0, 22.0));
+                                                if ui
+                                                    .add(del_btn)
+                                                    .on_hover_text("Uninstall this theme pack")
+                                                    .pointer()
+                                                    .clicked()
+                                                {
+                                                    quick_clicked = true;
+                                                    uninstall_pack = Some(pack.clone());
+                                                }
+                                            }
+                                        }
+                                        if is_live_active {
+                                            active_pill(ui, &p, "✓ Active");
+                                        } else if row_hovered || is_selected {
+                                            let btn = egui::Button::new(
+                                                RichText::new("Apply")
+                                                    .font(semibold(TextSize::XS))
+                                                    .color(p.accent_text),
                                             )
-                                            .fill(p.control)
-                                            .stroke(Stroke::new(1.0, p.border))
+                                            .fill(p.accent_fill)
+                                            .stroke(Stroke::NONE)
                                             .corner_radius(Radius::SM)
-                                            .min_size(vec2(0.0, 22.0));
+                                            .min_size(vec2(46.0, 22.0));
                                             if ui
-                                                .add(del_btn)
-                                                .on_hover_text("Uninstall this theme pack")
+                                                .add(btn)
+                                                .on_hover_text("Apply this color theme")
                                                 .pointer()
                                                 .clicked()
                                             {
                                                 quick_clicked = true;
-                                                uninstall_pack = Some(pack.clone());
+                                                apply_installed = Some((item.id.clone(), item.kind));
                                             }
-                                        }
-                                    }
-                                    if is_live_active {
-                                        active_pill(ui, &p, "✓ Active");
-                                    } else if row_hovered || is_selected {
-                                        let btn = egui::Button::new(
-                                            RichText::new("Apply")
-                                                .font(semibold(TextSize::XS))
-                                                .color(p.accent_text),
-                                        )
-                                        .fill(p.accent_fill)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(Radius::SM)
-                                        .min_size(vec2(46.0, 22.0));
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_text("Apply this color theme")
-                                            .pointer()
-                                            .clicked()
-                                        {
-                                            quick_clicked = true;
-                                            apply_installed = Some((item.id.clone(), item.kind));
-                                        }
-                                    } else if self.settings.theme_mode == ThemeMode::System {
-                                        if is_dark_active {
-                                            ui.label(
-                                                RichText::new("Auto Dark")
-                                                    .font(FontId::proportional(TextSize::XS))
-                                                    .color(p.text_dim),
-                                            );
-                                        } else if is_light_active {
-                                            ui.label(
-                                                RichText::new("Auto Light")
-                                                    .font(FontId::proportional(TextSize::XS))
-                                                    .color(p.text_dim),
-                                            );
-                                        }
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.name)
-                                                        .font(semibold(TextSize::SM))
-                                                        .color(p.text),
-                                                )
-                                                .truncate(),
-                                            );
-                                            let kind_label = match item.kind {
-                                                ThemeKind::Dark => "Dark",
-                                                ThemeKind::Light => "Light",
-                                            };
-                                            let src_label = match &item.source {
-                                                ThemeSource::Builtin => "Built-in",
-                                                ThemeSource::Local => "Local",
-                                                ThemeSource::OpenVsx { extension_id } => extension_id.as_str(),
-                                            };
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!("{kind_label} · {src_label}"))
+                                        } else if self.settings.theme_mode == ThemeMode::System {
+                                            if is_dark_active {
+                                                ui.label(
+                                                    RichText::new("Auto Dark")
                                                         .font(FontId::proportional(TextSize::XS))
                                                         .color(p.text_dim),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                },
-                            );
+                                                );
+                                            } else if is_light_active {
+                                                ui.label(
+                                                    RichText::new("Auto Light")
+                                                        .font(FontId::proportional(TextSize::XS))
+                                                        .color(p.text_dim),
+                                                );
+                                            }
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&item.name)
+                                                            .font(semibold(TextSize::SM))
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let kind_label = match item.kind {
+                                                    ThemeKind::Dark => "Dark",
+                                                    ThemeKind::Light => "Light",
+                                                };
+                                                let src_label = match &item.source {
+                                                    ThemeSource::Builtin => "Built-in",
+                                                    ThemeSource::Local => "Local",
+                                                    ThemeSource::OpenVsx { extension_id } => extension_id.as_str(),
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("{kind_label} · {src_label}"))
+                                                            .font(FontId::proportional(TextSize::XS))
+                                                            .color(p.text_dim),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                         });
-                    });
 
-                    if !quick_clicked
-                        && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                    {
-                        select_installed = Some(item.id.clone());
+                        if !quick_clicked
+                            && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        {
+                            select_installed = Some(item.id.clone());
+                        }
                     }
-                }
 
-                if !any_installed {
-                    ui.label(
-                        RichText::new("No matching installed themes.")
-                            .font(FontId::proportional(TextSize::XS))
-                            .color(p.text_dim),
-                    );
-                }
+                    if !any_installed {
+                        ui.label(
+                            RichText::new("No matching installed themes.")
+                                .font(FontId::proportional(TextSize::XS))
+                                .color(p.text_dim),
+                        );
+                    }
+                });
 
                 if self.theme_browser.filter != ThemeFilter::InstalledOnly {
                     ui.add_space(Space::SM);
-                    ui.separator();
-                    ui.add_space(Space::XS);
+                    let remote_fold = section(ui, &p, "themes-open-vsx", "OPEN VSX", |_| {});
+                    section_body(ui, remote_fold, |ui| {
+                        let hide_icons = self.theme_browser.filter == ThemeFilter::ColorThemes;
+                        let visible_results: Vec<&OpenVsxThemeExt> = self
+                            .theme_browser
+                            .search_results
+                            .iter()
+                            .filter(|ext| !hide_icons || !open_vsx::is_likely_icon_only(ext))
+                            .collect();
 
-                    // Section 2: OPEN VSX MARKETPLACE
-                    ui.label(
-                        RichText::new("OPEN VSX MARKETPLACE")
-                            .font(semibold(TextSize::XS))
-                            .color(p.text_dim),
-                    );
-                    ui.add_space(2.0);
-
-                    let hide_icons = self.theme_browser.filter == ThemeFilter::ColorThemes;
-                    let visible_results: Vec<&OpenVsxThemeExt> = self
-                        .theme_browser
-                        .search_results
-                        .iter()
-                        .filter(|ext| !hide_icons || !open_vsx::is_likely_icon_only(ext))
-                        .collect();
-
-                    if let Some(ref err) = self.theme_browser.search_error {
-                        ui.label(
-                            RichText::new(err)
-                                .font(FontId::proportional(TextSize::XS))
-                                .color(p.deleted),
-                        );
-                    } else if self.theme_browser.search_results.is_empty()
-                        && self.theme_browser.search_rx.is_some()
-                    {
-                        ui.label(
-                            RichText::new("Loading themes from Open VSX…")
-                                .font(FontId::proportional(TextSize::XS))
-                                .color(p.text_dim),
-                        );
-                    } else if visible_results.is_empty() {
-                        ui.label(
-                            RichText::new("No matching themes found.")
-                                .font(FontId::proportional(TextSize::XS))
-                                .color(p.text_dim),
-                        );
-                    } else {
-                        for ext in visible_results {
-                            visible_items.push(SelectedTheme::OpenVsx(ext.clone()));
-                            let ext_id = ext.extension_id();
-                            let is_installed =
-                                self.theme_browser.installed_ext_ids.contains(&ext_id);
-                            let is_installing =
-                                self.theme_browser.installing_id.as_deref() == Some(&ext_id);
-                            let busy = self.theme_browser.installing_id.is_some();
-                            let is_selected = matches!(
-                                &self.theme_browser.selected,
-                                Some(SelectedTheme::OpenVsx(s)) if s.extension_id() == ext_id
+                        if let Some(ref err) = self.theme_browser.search_error {
+                            ui.label(
+                                RichText::new(err)
+                                    .font(FontId::proportional(TextSize::XS))
+                                    .color(p.deleted),
                             );
-
-                            let row_w = (ui.available_width() - 2.0).max(100.0);
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(row_w, 42.0),
-                                egui::Sense::click(),
+                        } else if self.theme_browser.search_results.is_empty()
+                            && self.theme_browser.search_rx.is_some()
+                        {
+                            ui.label(
+                                RichText::new("Loading themes from Open VSX…")
+                                    .font(FontId::proportional(TextSize::XS))
+                                    .color(p.text_dim),
                             );
-                            if is_selected {
-                                ui.painter().rect_filled(rect, Radius::SM, p.selected);
-                                if scroll_to_selected {
-                                    resp.scroll_to_me(Some(egui::Align::Center));
+                        } else if visible_results.is_empty() {
+                            ui.label(
+                                RichText::new("No matching themes found.")
+                                    .font(FontId::proportional(TextSize::XS))
+                                    .color(p.text_dim),
+                            );
+                        } else {
+                            for ext in visible_results {
+                                visible_items.push(SelectedTheme::OpenVsx(ext.clone()));
+                                let ext_id = ext.extension_id();
+                                let is_installed =
+                                    self.theme_browser.installed_ext_ids.contains(&ext_id);
+                                let is_installing =
+                                    self.theme_browser.installing_id.as_deref() == Some(&ext_id);
+                                let busy = self.theme_browser.installing_id.is_some();
+                                let is_selected = matches!(
+                                    &self.theme_browser.selected,
+                                    Some(SelectedTheme::OpenVsx(s)) if s.extension_id() == ext_id
+                                );
+
+                                let row_w = (ui.available_width() - 2.0).max(100.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(row_w, 42.0),
+                                    egui::Sense::click(),
+                                );
+                                if is_selected {
+                                    ui.painter().rect_filled(rect, Radius::SM, p.selected);
+                                    if scroll_to_selected {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, Radius::SM, p.hover);
                                 }
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(rect, Radius::SM, p.hover);
-                            }
 
-                            let mut btn_clicked = false;
-                            let inner = rect.shrink2(vec2(6.0, 4.0));
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let btn_label = if is_installing {
-                                                "…"
-                                            } else if is_installed {
-                                                "✓"
-                                            } else {
-                                                "Install"
-                                            };
-                                            let btn = ui
-                                                .add_enabled(
-                                                    !busy,
-                                                    egui::Button::new(btn_label).small(),
-                                                )
-                                                .pointer();
-                                            if btn.clicked() {
-                                                btn_clicked = true;
-                                                install_ext = Some(ext.clone());
-                                            }
+                                let mut btn_clicked = false;
+                                let inner = rect.shrink2(vec2(6.0, 4.0));
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let btn_label = if is_installing {
+                                                    "…"
+                                                } else if is_installed {
+                                                    "✓"
+                                                } else {
+                                                    "Install"
+                                                };
+                                                let btn = ui
+                                                    .add_enabled(
+                                                        !busy,
+                                                        egui::Button::new(btn_label).small(),
+                                                    )
+                                                    .pointer();
+                                                if btn.clicked() {
+                                                    btn_clicked = true;
+                                                    install_ext = Some(ext.clone());
+                                                }
 
-                                            ui.with_layout(
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&ext.display_name)
-                                                                .font(semibold(TextSize::SM))
-                                                                .color(p.text),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                    let meta_text = match ext.average_rating {
-                                                        Some(r) => format!(
-                                                            "{} · {} · ★ {:.1}",
-                                                            ext.namespace,
-                                                            format_downloads(ext.download_count),
-                                                            r
-                                                        ),
-                                                        None => format!(
-                                                            "{} · {}",
-                                                            ext.namespace,
-                                                            format_downloads(ext.download_count)
-                                                        ),
-                                                    };
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(meta_text)
-                                                                .font(FontId::proportional(
-                                                                    TextSize::XS,
-                                                                ))
-                                                                .color(p.text_dim),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    );
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&ext.display_name)
+                                                                    .font(semibold(TextSize::SM))
+                                                                    .color(p.text),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        let meta_text = match ext.average_rating {
+                                                            Some(r) => format!(
+                                                                "{} · {} · ★ {:.1}",
+                                                                ext.namespace,
+                                                                format_downloads(ext.download_count),
+                                                                r
+                                                            ),
+                                                            None => format!(
+                                                                "{} · {}",
+                                                                ext.namespace,
+                                                                format_downloads(ext.download_count)
+                                                            ),
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(meta_text)
+                                                                    .font(FontId::proportional(
+                                                                        TextSize::XS,
+                                                                    ))
+                                                                    .color(p.text_dim),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
                                 });
-                            });
 
-                            if !btn_clicked
-                                && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                            {
-                                select_openvsx = Some(ext.clone());
+                                if !btn_clicked
+                                    && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                {
+                                    select_openvsx = Some(ext.clone());
+                                }
+                            }
+
+                            if self.theme_browser.search_results.len() < self.theme_browser.total_size {
+                                ui.add_space(Space::XS);
+                                let loading = self.theme_browser.search_rx.is_some();
+                                let label = if loading && self.theme_browser.search_append {
+                                    "Loading more…"
+                                } else {
+                                    "Load more…"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !loading,
+                                        egui::Button::new(label).min_size(vec2(ui.available_width(), 26.0)),
+                                    )
+                                    .pointer()
+                                    .clicked()
+                                {
+                                    load_more = true;
+                                }
                             }
                         }
-
-                        if self.theme_browser.search_results.len() < self.theme_browser.total_size {
-                            ui.add_space(Space::XS);
-                            let loading = self.theme_browser.search_rx.is_some();
-                            let label = if loading && self.theme_browser.search_append {
-                                "Loading more…"
-                            } else {
-                                "Load more…"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !loading,
-                                    egui::Button::new(label).min_size(vec2(ui.available_width(), 26.0)),
-                                )
-                                .pointer()
-                                .clicked()
-                            {
-                                load_more = true;
-                            }
-                        }
-                    }
+                    });
                 }
             });
 
@@ -2317,4 +2266,74 @@ fn highlight_preview_lines(lines: &[&str], theme_ref: &SyntectTheme) -> Option<V
         out.push(spans);
     }
     Some(out)
+}
+
+/// Sidebar heading like VS Code: click it to fold the list underneath.
+fn section(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    salt: &'static str,
+    title: &str,
+    extra: impl FnOnce(&mut egui::Ui),
+) -> egui::collapsing_header::CollapsingState {
+    let id = ui.make_persistent_id(salt);
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let (rect, header) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+    header.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, title));
+    let hovered = header.hovered();
+    {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, if hovered { p.hover } else { p.raised });
+        paint_chevron(
+            painter,
+            egui::pos2(rect.min.x + 9.0, rect.center().y),
+            state.openness(ui.ctx()),
+            p.text_dim,
+        );
+        painter.text(
+            egui::pos2(rect.min.x + 20.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(TextSize::XS),
+            p.text,
+        );
+    }
+    // Trailing controls sit on the header without moving the list cursor.
+    let mut extra_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(4.0, 2.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    extra(&mut extra_ui);
+    if header.clicked() {
+        state.toggle(ui);
+    }
+    state.store(ui.ctx());
+    state
+}
+
+fn section_body(
+    ui: &mut egui::Ui,
+    mut state: egui::collapsing_header::CollapsingState,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    if state.is_open() {
+        ui.add_space(2.0);
+    }
+    state.show_body_unindented(ui, add_body);
+}
+
+fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, openness: f32, colour: Color32) {
+    let angle = openness * std::f32::consts::FRAC_PI_2;
+    let (s, co) = angle.sin_cos();
+    let rot = |x: f32, y: f32| {
+        egui::pos2(center.x + x * co - y * s, center.y + x * s + y * co)
+    };
+    painter.add(egui::Shape::convex_polygon(
+        vec![rot(-2.4, -3.8), rot(3.4, 0.0), rot(-2.4, 3.8)],
+        colour,
+        Stroke::NONE,
+    ));
 }
