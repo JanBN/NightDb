@@ -153,6 +153,7 @@ pub fn render_mcp_tab(
     ui: &mut Ui,
     mcp: &mut McpState,
     port: u16,
+    token: &str,
     policy: McpApprovalPolicy,
     connections: &[ConnectionConfig],
 ) -> Vec<McpUiAction> {
@@ -231,7 +232,7 @@ pub fn render_mcp_tab(
                             };
                             let icon = if copied { Icon::Check } else { Icon::Copy };
                             if widgets::icon_button(ui, icon, tip.as_ref()).clicked() {
-                                ui.ctx().copy_text(endpoint_url.clone());
+                                ui.ctx().copy_text(format!("{endpoint_url}?token={token}"));
                                 mcp.copied_url_until = Some(now + Duration::from_secs(2));
                             }
                         });
@@ -279,7 +280,7 @@ pub fn render_mcp_tab(
                     )
                     .clicked()
                     {
-                        ui.ctx().copy_text(mcp_config_json(port));
+                        ui.ctx().copy_text(mcp_config_json(port, token));
                         mcp.copied_cfg_until = Some(now + Duration::from_secs(2));
                     }
 
@@ -1416,7 +1417,7 @@ pub fn render_mcp_tab(
         });
 
     render_policy_modal(ui.ctx(), mcp, policy, &mut actions);
-    render_config_modal(ui.ctx(), mcp, port, &mut actions);
+    render_config_modal(ui.ctx(), mcp, port, token, &mut actions);
     render_inspect_modal(ui.ctx(), p, mcp, &mut actions);
 
     actions
@@ -1598,6 +1599,7 @@ fn render_config_modal(
     ctx: &egui::Context,
     mcp: &mut McpState,
     port: u16,
+    token: &str,
     actions: &mut Vec<McpUiAction>,
 ) {
     if !mcp.show_config_modal {
@@ -1647,7 +1649,7 @@ fn render_config_modal(
                     }
                 });
 
-                let cfg_json = mcp_config_json(port);
+                let cfg_json = mcp_config_json(port, token);
                 ui.label(
                     RichText::new(t!("mcp.ui.config_json_label").as_ref())
                         .size(TextSize::XS)
@@ -1692,9 +1694,9 @@ fn render_config_modal(
         });
 }
 
-fn mcp_config_json(port: u16) -> String {
+fn mcp_config_json(port: u16, token: &str) -> String {
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"nightdb\": {{\n      \"serverUrl\": \"http://127.0.0.1:{port}/mcp/sse\",\n      \"url\": \"http://127.0.0.1:{port}/api/mcp\"\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"nightdb\": {{\n      \"serverUrl\": \"http://127.0.0.1:{port}/mcp/sse?token={token}\",\n      \"url\": \"http://127.0.0.1:{port}/api/mcp?token={token}\"\n    }}\n  }}\n}}"
     )
 }
 

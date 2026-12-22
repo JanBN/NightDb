@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use nightdb_core::driver::DbDriver;
 use nightdb_core::mcp::{
     McpApprovalPolicy, McpCallerInfo, McpLogEntry, McpLogStatus, McpServerInfo,
-    dangerous_query_warning, format_query_results_json, is_safe_read_only_for_mcp, jsonrpc_err,
-    jsonrpc_ok, mcp_initialize_result, mcp_tool_err, mcp_tool_ok, mcp_tools_list,
+    authorize_mcp_request, dangerous_query_warning, format_query_results_json, jsonrpc_err,
+    jsonrpc_ok, mcp_auto_approves, mcp_initialize_result, mcp_read_only_violation,
+    mcp_runs_read_only, mcp_tool_err, mcp_tool_ok, mcp_tools_list,
 };
 use nightdb_core::model::{ConnectionConfig, DbKind};
-use nightdb_core::write_guard::{ScriptAccess, classify_script};
 use nightdb_drivers::create_driver;
 use rust_i18n::t;
 use serde_json::{Value, json};
@@ -82,6 +82,7 @@ pub struct McpSnapshot {
 
 pub struct McpServerRuntime {
     pub port: u16,
+    token: String,
     policy: RwLock<McpApprovalPolicy>,
     connections: RwLock<Vec<ConnectionConfig>>,
     known_databases: RwLock<HashMap<String, Vec<String>>>,
@@ -98,6 +99,7 @@ impl McpServerRuntime {
     pub fn start(
         rt: &tokio::runtime::Runtime,
         port: u16,
+        token: String,
         policy: McpApprovalPolicy,
         connections: Vec<ConnectionConfig>,
         known_databases: HashMap<String, Vec<String>>,
@@ -107,6 +109,7 @@ impl McpServerRuntime {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let runtime = Arc::new(Self {
             port,
+            token,
             policy: RwLock::new(policy),
             connections: RwLock::new(connections),
             known_databases: RwLock::new(known_databases),
@@ -276,6 +279,19 @@ impl McpServerRuntime {
             return;
         }
 
+        let header = |name: &str| headers.get(name).map(String::as_str);
+        if let Err((status, message)) = authorize_mcp_request(
+            &self.token,
+            header("host"),
+            header("origin"),
+            header("authorization"),
+            query_str,
+        ) {
+            let _ = write_http_response(&mut write_half, status, "text/plain", message.as_bytes())
+                .await;
+            return;
+        }
+
         let caller = McpCallerInfo::from_http_headers(
             Some(peer_ip),
             headers
@@ -300,7 +316,6 @@ impl McpServerRuntime {
                 "Content-Type: text/event-stream\r\n",
                 "Cache-Control: no-cache\r\n",
                 "Connection: keep-alive\r\n",
-                "Access-Control-Allow-Origin: *\r\n",
                 "\r\n"
             );
             if write_half.write_all(head.as_bytes()).await.is_err() {
@@ -310,7 +325,7 @@ impl McpServerRuntime {
                 return;
             }
 
-            let endpoint_ev = format!("event: endpoint\ndata: /mcp/message?sessionId={session_id}\n\n");
+            let endpoint_ev = format!("event: endpoint\ndata: /mcp/message?sessionId={session_id}&token={}\n\n", self.token);
             if write_half.write_all(endpoint_ev.as_bytes()).await.is_err() {
                 if let Ok(mut map) = self.sse_sessions.lock() {
                     map.remove(&session_id);
@@ -1011,7 +1026,7 @@ impl McpServerRuntime {
 
         // Hard lock for Read-Only connections
         if conn.read_only
-            && let ScriptAccess::Write(op) = classify_script(conn.kind, query)
+            && let Some(op) = mcp_read_only_violation(conn.kind, query)
         {
             let msg = t!(
                 "mcp.server.read_only_blocked",
@@ -1037,13 +1052,7 @@ impl McpServerRuntime {
         }
 
         let policy = self.current_policy();
-        let should_auto_approve = match policy {
-            McpApprovalPolicy::AutoApprove => true,
-            McpApprovalPolicy::AutoApproveReadOnly => {
-                is_safe_read_only_for_mcp(conn.kind, query).is_ok()
-            }
-            McpApprovalPolicy::RequireAll => false,
-        };
+        let should_auto_approve = mcp_auto_approves(policy, conn.kind, query);
 
         let (final_query, approved_status) = if should_auto_approve {
             (query.to_string(), McpLogStatus::AutoApproved)
@@ -1088,7 +1097,7 @@ impl McpServerRuntime {
 
         // Re-check Read-Only in case user edited the query on a read-only connection
         if conn.read_only
-            && let ScriptAccess::Write(op) = classify_script(conn.kind, &final_query)
+            && let Some(op) = mcp_read_only_violation(conn.kind, &final_query)
         {
             let msg = t!(
                 "mcp.server.read_only_blocked",
@@ -1153,10 +1162,18 @@ impl McpServerRuntime {
         }));
 
         let sw = Instant::now();
+        let read_only = mcp_runs_read_only(policy, conn.read_only, conn.kind, &final_query);
+        let execution = async {
+            if read_only {
+                driver.execute_read_only(&final_query, MAX_MCP_ROWS + 1).await
+            } else {
+                driver.execute_script(&final_query, MAX_MCP_ROWS + 1).await
+            }
+        };
         let exec_res = tokio::select! {
             res = tokio::time::timeout(
                 Duration::from_secs(EXECUTION_TIMEOUT_SECS),
-                driver.execute_script(&final_query, MAX_MCP_ROWS + 1),
+                execution,
             ) => {
                 match res {
                     Ok(r) => r.map_err(|e| (McpLogStatus::Error, e.to_string())),
@@ -1243,7 +1260,7 @@ async fn write_http_response<W: AsyncWriteExt + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     writer.write_all(header.as_bytes()).await?;
@@ -1251,4 +1268,100 @@ async fn write_http_response<W: AsyncWriteExt + Unpin>(
         writer.write_all(body).await?;
     }
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    fn post(port: u16, path: &str, body: &str) -> String {
+        let mut stream = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+            })
+            .expect("MCP server did not start");
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn query(port: u16, server: &str, sql: &str) -> String {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "execute_query",
+                "arguments": { "serverId": server, "query": sql, "reason": "test" }
+            }
+        });
+        post(port, "/api/mcp?token=secret", &body.to_string())
+    }
+
+    #[test]
+    fn server_guards_token_read_only_and_javascript() {
+        let db = std::env::temp_dir().join(format!("nightdb-mcp-{}.db", std::process::id()));
+        std::fs::write(&db, b"").unwrap();
+        let mut sqlite = ConnectionConfig::new_sqlite("locked", db.to_string_lossy().into_owned());
+        sqlite.read_only = true;
+        let mongo = ConnectionConfig {
+            name: "mongo".into(),
+            kind: DbKind::Mongo,
+            ..Default::default()
+        };
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = McpServerRuntime::start(
+            &rt,
+            port,
+            "secret".into(),
+            McpApprovalPolicy::AutoApprove,
+            vec![sqlite, mongo],
+            HashMap::new(),
+            tx,
+            egui::Context::default(),
+        );
+
+        assert!(post(port, "/api/mcp", "{}").starts_with("HTTP/1.1 401"));
+        assert!(query(port, "locked", "SELECT 41 + 1 AS answer").contains("42"));
+        assert!(query(port, "locked", "CREATE TABLE t (a)").contains("\"isError\":true"));
+        assert!(query(port, "locked", "PRAGMA user_version(5)").contains("\"isError\":true"));
+
+        // JavaScript waits for a human even when everything else is auto-approved.
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| query(port, "mongo", "require('fs').unlinkSync('x')"));
+            let responder = loop {
+                match rx.recv_timeout(Duration::from_secs(10)).expect("no approval request") {
+                    AppEvent::McpApprovalRequested(mut request) => {
+                        assert!(request.warning.is_some());
+                        break request.responder.take().unwrap();
+                    }
+                    AppEvent::McpExecutionStarted(exec) => {
+                        assert_ne!(exec.engine, "Mongo", "ran without approval");
+                    }
+                    _ => {}
+                }
+            };
+            let _ = responder.send(McpApprovalDecision::Reject { reason: "nope".into() });
+            assert!(call.join().unwrap().contains("nope"));
+        });
+
+        server.stop();
+        let _ = std::fs::remove_file(db);
+    }
 }

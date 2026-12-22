@@ -1598,7 +1598,17 @@ fn highlight_search_in_layout_job(
 ) {
     let active_bg = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 120);
     let inactive_bg = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 45);
+    highlight_ranges(job, matches, active_idx, active_bg, inactive_bg);
+}
 
+/// Gives the sorted, non-overlapping byte ranges of `job` a background.
+pub(crate) fn highlight_ranges(
+    job: &mut egui::text::LayoutJob,
+    matches: &[(usize, usize)],
+    active_idx: usize,
+    active_bg: Color32,
+    inactive_bg: Color32,
+) {
     let mut new_sections = Vec::with_capacity(job.sections.len() + matches.len() * 2);
     let mut m_idx = 0usize;
 

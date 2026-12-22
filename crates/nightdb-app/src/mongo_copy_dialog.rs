@@ -1,15 +1,31 @@
 //! Modal dialog for copying one or more MongoDB collections.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use egui::RichText;
 use nightdb_core::model::ConnectionConfig;
 use nightdb_core::mongo::{MongoCopyOptions, generate_copy_script};
-use nightdb_drivers::mongo::MongoCopyProgress;
+use nightdb_drivers::mongo::{MongoCopyProgress, MongoCopyTuning};
 
 use crate::fonts::semibold;
 use crate::theme::{Palette, Space, TextSize, env_tab_color};
 use crate::widgets::{self, Icon};
+
+/// Picker for one setting of a running copy.
+fn tuning_combo(ui: &mut egui::Ui, label: &str, value: &AtomicUsize, choices: &[usize]) {
+    let mut selected = value.load(Ordering::Relaxed);
+    ui.label(label);
+    egui::ComboBox::from_id_salt(label)
+        .width(80.0)
+        .selected_text(selected.to_string())
+        .show_ui(ui, |ui| {
+            for &choice in choices {
+                ui.selectable_value(&mut selected, choice, choice.to_string());
+            }
+        });
+    value.store(selected, Ordering::Relaxed);
+}
 
 /// State for the MongoDB Copy Collection dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +77,8 @@ pub enum MongoCopyAction {
 #[derive(Debug, Clone)]
 pub struct MongoCopyProgressState {
     pub active: bool,
+    /// Dismissed with OK while the copy still finishes in the background.
+    pub hidden: bool,
     pub is_database_copy: bool,
     pub src_db: String,
     pub dst_db: String,
@@ -68,12 +86,18 @@ pub struct MongoCopyProgressState {
     pub finished: bool,
     pub result: Option<Result<String, String>>,
     pub cancel_flag: Arc<AtomicBool>,
+    /// Batch settings shared with the running copy.
+    pub tuning: Option<Arc<MongoCopyTuning>>,
+    /// Time and total document count the current speed is measured from.
+    pub speed_sample: Option<(Instant, u64)>,
+    pub docs_per_sec: Option<f64>,
 }
 
 impl Default for MongoCopyProgressState {
     fn default() -> Self {
         Self {
             active: false,
+            hidden: false,
             is_database_copy: false,
             src_db: String::new(),
             dst_db: String::new(),
@@ -81,6 +105,9 @@ impl Default for MongoCopyProgressState {
             finished: false,
             result: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            tuning: None,
+            speed_sample: None,
+            docs_per_sec: None,
         }
     }
 }
@@ -330,9 +357,49 @@ pub fn show(
     action
 }
 
+/// Round tinted icon telling how the copy ended.
+fn status_badge(ui: &mut egui::Ui, icon: Icon, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 18.0, color.gamma_multiply(0.15));
+    widgets::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+        icon,
+        color,
+    );
+}
+
+/// Outcome message in a tinted box; the part after the last ": " (the counts) goes on its own line.
+fn result_card(ui: &mut egui::Ui, message: &str, color: egui::Color32) {
+    let p = Palette::of(ui);
+    let message = message.replace('`', "");
+    let (main, counts) = match message.rsplit_once(": ") {
+        Some((main, counts)) => (main, Some(counts)),
+        None => (message.as_str(), None),
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.08))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.4)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(main).color(p.text)).wrap());
+            if let Some(counts) = counts {
+                ui.add_space(Space::XS);
+                ui.label(
+                    RichText::new(counts)
+                        .font(semibold(TextSize::MD))
+                        .color(p.text),
+                );
+            }
+        });
+}
+
 /// Render the MongoDB copy progress & completion modal dialog.
 pub fn show_progress(ctx: &egui::Context, state: &mut MongoCopyProgressState) {
-    if !state.active {
+    if !state.active || state.hidden {
         return;
     }
 
@@ -354,45 +421,38 @@ pub fn show_progress(ctx: &egui::Context, state: &mut MongoCopyProgressState) {
         } else {
             "Copying MongoDB Collection…"
         };
-        ui.label(RichText::new(title).font(semibold(TextSize::LG)));
-
         let route = if state.src_db.is_empty() {
             state.dst_db.clone()
         } else {
             format!("{} -> {}", state.src_db, state.dst_db)
         };
-        if !route.is_empty() {
-            ui.label(RichText::new(route).size(TextSize::SM).color(p.text_dim));
-        }
+        let outcome = state.finished.then(|| match &state.result {
+            Some(Err(_)) => (Icon::Close, p.deleted),
+            _ => (Icon::Check, p.added),
+        });
+
+        ui.horizontal(|ui| {
+            if let Some((icon, color)) = outcome {
+                status_badge(ui, icon, color);
+                ui.add_space(Space::SM);
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).font(semibold(TextSize::LG)));
+                if !route.is_empty() {
+                    ui.label(RichText::new(route).size(TextSize::SM).color(p.text_dim));
+                }
+            });
+        });
         ui.add_space(Space::MD);
 
         if state.finished {
             match &state.result {
-                Some(Ok(summary)) => {
-                    ui.add(egui::ProgressBar::new(1.0).text("100.0%"));
-                    ui.add_space(Space::SM);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Done:")
-                                .font(semibold(TextSize::MD))
-                                .color(p.added),
-                        );
-                        ui.label(RichText::new(summary).color(p.text));
-                    });
-                }
-                Some(Err(err)) => {
-                    ui.label(
-                        RichText::new(err)
-                            .color(p.deleted)
-                            .font(semibold(TextSize::MD)),
-                    );
-                }
-                None => {
-                    ui.label(RichText::new("Done.").color(p.added));
-                }
+                Some(Ok(summary)) => result_card(ui, summary, p.added),
+                Some(Err(err)) => result_card(ui, err, p.deleted),
+                None => result_card(ui, "Done.", p.added),
             }
 
-            ui.add_space(Space::MD);
+            ui.add_space(Space::LG);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::primary_button(ui, Some(Icon::Check), "Done").clicked() {
@@ -461,12 +521,48 @@ pub fn show_progress(ctx: &egui::Context, state: &mut MongoCopyProgressState) {
                 )
             };
             ui.label(RichText::new(stats).size(TextSize::SM).color(p.text_dim));
+
+            let now = Instant::now();
+            match state.speed_sample {
+                None => state.speed_sample = Some((now, pr.total_docs_copied)),
+                Some((at, docs)) => {
+                    let secs = now.duration_since(at).as_secs_f64();
+                    if secs >= 3.0 {
+                        let copied = pr.total_docs_copied.saturating_sub(docs);
+                        state.docs_per_sec = Some(copied as f64 / secs);
+                        state.speed_sample = Some((now, pr.total_docs_copied));
+                    }
+                }
+            }
+            if let Some(speed) = state.docs_per_sec {
+                let mut line = format!("Speed: {speed:.0} docs/s");
+                if let Some(total) = pr.docs_total
+                    && speed >= 1.0
+                {
+                    let left = (total.saturating_sub(pr.docs_copied) as f64 / speed) as u64;
+                    line.push_str(&format!("   •   Remaining: {}m {}s", left / 60, left % 60));
+                }
+                ui.label(RichText::new(line).size(TextSize::SM).color(p.text_dim));
+            }
+
+            if let Some(tuning) = state.tuning.as_ref().filter(|_| !pr.server_side) {
+                ui.add_space(Space::SM);
+                ui.horizontal(|ui| {
+                    tuning_combo(ui, "Batch size", &tuning.batch_size, &[100, 500, 1000, 2000, 5000]);
+                    tuning_combo(ui, "Parallel writes", &tuning.parallel, &[1, 2, 4, 8, 16, 32]);
+                });
+            }
             ui.add_space(Space::MD);
 
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let cancelling = state.cancel_flag.load(Ordering::Relaxed);
-                    if ui
+                    // All documents are in; only indexes and views remain.
+                    if frac >= 1.0 && !cancelling {
+                        if widgets::primary_button(ui, Some(Icon::Check), "OK").clicked() {
+                            state.hidden = true;
+                        }
+                    } else if ui
                         .add_enabled(
                             !cancelling,
                             egui::Button::new(if cancelling { "Cancelling…" } else { "Cancel" }),

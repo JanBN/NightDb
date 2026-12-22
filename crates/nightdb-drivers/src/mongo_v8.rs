@@ -24,9 +24,10 @@ use nightdb_core::mongo_debug::{
 };
 
 use crate::mongo::{
-    JsWriteOp, JsScriptOutput, exec_bridge_op, format_js_args_preview, format_write_ops_log,
+    JsStatementOutput, JsWriteOp, JsScriptOutput, exec_bridge_op, format_js_args_preview, format_write_ops_log,
     is_write_or_ddl_op, write_op_affected,
 };
+use crate::mongo_statements::{Instrumented, instrument_statements};
 
 const WORKER_JS: &str = include_str!("mongo_node_worker.js");
 const USER_SCRIPT_URL: &str = "nightdb_query.js";
@@ -137,6 +138,7 @@ struct BridgeContext {
     logs: Arc<Mutex<Vec<String>>>,
     write_ops: Arc<Mutex<Vec<JsWriteOp>>>,
     final_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
+    statements: Arc<Mutex<Vec<JsStatementOutput>>>,
     debug_tx: Option<mpsc::Sender<DebugEvent>>,
 }
 
@@ -162,6 +164,8 @@ fn spawn_bridge_server(ctx: BridgeContext) -> DbResult<(u16, Arc<AtomicBool>)> {
                 return;
             };
             let reader = BufReader::new(stream);
+            // Write-op count and start time of the running top-level statement.
+            let mut mark = (0_usize, Instant::now());
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() {
@@ -241,6 +245,25 @@ fn spawn_bridge_server(ctx: BridgeContext) -> DbResult<(u16, Arc<AtomicBool>)> {
                             Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
                         }
                     }
+                    "mark" => {
+                        let writes = ctx.write_ops.lock().map(|g| g.len()).unwrap_or_default();
+                        mark = (writes, Instant::now());
+                        serde_json::json!({ "ok": true })
+                    }
+                    "output" => {
+                        let affected_rows = ctx.write_ops.lock().ok().and_then(|g| {
+                            let writes = g.get(mark.0..).filter(|w| !w.is_empty())?;
+                            Some(writes.iter().map(|w| w.affected).sum())
+                        });
+                        if let Ok(mut g) = ctx.statements.lock() {
+                            g.push(JsStatementOutput {
+                                value: req.get("value").cloned().unwrap_or_default(),
+                                affected_rows,
+                                elapsed_ms: mark.1.elapsed().as_millis(),
+                            });
+                        }
+                        serde_json::json!({ "ok": true })
+                    }
                     "result" => {
                         let ok = req.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                         let res = if ok {
@@ -279,20 +302,25 @@ fn build_script_output(
     logs: &Arc<Mutex<Vec<String>>>,
     write_ops: &Arc<Mutex<Vec<JsWriteOp>>>,
     max_rows: usize,
+    statements: &Arc<Mutex<Vec<JsStatementOutput>>>,
+    ends_in_compound: bool,
 ) -> DbResult<JsScriptOutput> {
-    let val = final_val.map_err(|e| DbError::Query(format!("JS execution error: {e}")))?;
-    let mut out_docs = Vec::new();
-    if !val.is_null() {
-        match val {
-            serde_json::Value::Array(arr) => {
-                let limit = if max_rows == 0 { usize::MAX } else { max_rows };
-                for item in arr.into_iter().take(limit) {
-                    out_docs.push(MongoValue::from_json_value(&item));
-                }
-            }
-            other => out_docs.push(MongoValue::from_json_value(&other)),
-        }
+    let (val, error) = match final_val {
+        Ok(val) => (val, None),
+        Err(e) => (serde_json::Value::Null, Some(e)),
+    };
+    let mut statements = statements.lock().map(|g| g.clone()).unwrap_or_default();
+    if ends_in_compound
+        && !val.is_null()
+        && statements.last().is_some_and(|s| s.value != val)
+    {
+        statements.push(JsStatementOutput {
+            value: val.clone(),
+            affected_rows: None,
+            elapsed_ms: 0,
+        });
     }
+    let out_docs = value_to_docs(val, max_rows);
     let mut collected_logs = logs.lock().map(|g| g.clone()).unwrap_or_default();
     let collected_write_ops = write_ops.lock().map(|g| g.clone()).unwrap_or_default();
     let affected_rows = if collected_write_ops.is_empty() {
@@ -306,7 +334,35 @@ fn build_script_output(
         docs: out_docs,
         logs: collected_logs,
         affected_rows,
+        statements,
+        error,
     })
+}
+
+/// Splits a script value into result documents.
+pub(crate) fn value_to_docs(val: serde_json::Value, max_rows: usize) -> Vec<MongoValue> {
+    match val {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(arr) => {
+            let limit = if max_rows == 0 { usize::MAX } else { max_rows };
+            arr.iter()
+                .take(limit)
+                .map(MongoValue::from_json_value)
+                .collect()
+        }
+        other => vec![MongoValue::from_json_value(&other)],
+    }
+}
+
+/// Returns the source to execute and whether it ends in a compound statement.
+fn prepare_script(script: &str) -> (String, bool) {
+    match instrument_statements(script) {
+        Some(Instrumented {
+            source,
+            ends_in_compound,
+        }) => (source, ends_in_compound),
+        None => (script.to_string(), false),
+    }
 }
 
 /// Runs a MongoDB JS script in V8 (Node.js) without debugging.
@@ -324,16 +380,19 @@ pub(crate) fn run_v8_mongo_script(
     let logs = Arc::new(Mutex::new(Vec::new()));
     let write_ops = Arc::new(Mutex::new(Vec::new()));
     let final_result = Arc::new(Mutex::new(None));
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let (source, ends_in_compound) = prepare_script(script);
 
     let (port, _done) = spawn_bridge_server(BridgeContext {
         client: client.cloned(),
         db_name: db_name.to_string(),
         handle: handle.clone(),
         max_rows,
-        script: script.to_string(),
+        script: source,
         logs: logs.clone(),
         write_ops: write_ops.clone(),
         final_result: final_result.clone(),
+        statements: statements.clone(),
         debug_tx: None,
     })?;
 
@@ -356,7 +415,14 @@ pub(crate) fn run_v8_mongo_script(
 
     let res_opt = final_result.lock().ok().and_then(|mut g| g.take());
     match res_opt {
-        Some(r) => build_script_output(r, &logs, &write_ops, max_rows),
+        Some(r) => build_script_output(
+            r.map_err(|e| format!("JS execution error: {e}")),
+            &logs,
+            &write_ops,
+            max_rows,
+            &statements,
+            ends_in_compound,
+        ),
         None => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(DbError::Query(format!(
@@ -710,6 +776,8 @@ fn is_sandbox_builtin_global(name: &str) -> bool {
             | "NumberDecimal"
             | "UUID"
             | "__nightdb_exec"
+            | "__ndb_mark"
+            | "__ndb_out"
             | "structuredClone"
             | "atob"
             | "btoa"
@@ -971,16 +1039,19 @@ pub(crate) fn debug_v8_mongo_script(
     let logs = Arc::new(Mutex::new(Vec::new()));
     let write_ops = Arc::new(Mutex::new(Vec::new()));
     let final_result = Arc::new(Mutex::new(None));
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let (source, ends_in_compound) = prepare_script(script);
 
     let (bridge_port, bridge_done) = spawn_bridge_server(BridgeContext {
         client: client.cloned(),
         db_name: db_name.to_string(),
         handle: handle.clone(),
         max_rows,
-        script: script.to_string(),
+        script: source,
         logs: logs.clone(),
         write_ops: write_ops.clone(),
         final_result: final_result.clone(),
+        statements: statements.clone(),
         debug_tx: Some(event_tx.clone()),
     })?;
 
@@ -1082,7 +1153,14 @@ pub(crate) fn debug_v8_mongo_script(
         if aborted.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(DbError::Query("Debug session aborted by user".into()));
+            return build_script_output(
+                Err("Debug session aborted by user".into()),
+                &logs,
+                &write_ops,
+                max_rows,
+                &statements,
+                ends_in_compound,
+            );
         }
 
         // Process CDP events.
@@ -1299,7 +1377,14 @@ pub(crate) fn debug_v8_mongo_script(
                     aborted.store(true, Ordering::SeqCst);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(DbError::Query("Debug session stopped by user".into()));
+                    return build_script_output(
+                        Err("Debug session stopped by user".into()),
+                        &logs,
+                        &write_ops,
+                        max_rows,
+                        &statements,
+                        ends_in_compound,
+                    );
                 }
                 DebugCommand::SetBreakpoints { lines } => {
                     sync_breakpoints(&mut cdp, &mut active_bp_ids, &lines);
@@ -1387,7 +1472,14 @@ pub(crate) fn debug_v8_mongo_script(
     let _ = child.wait();
     let res_opt = final_result.lock().ok().and_then(|mut g| g.take());
     match res_opt {
-        Some(r) => build_script_output(r, &logs, &write_ops, max_rows),
+        Some(r) => build_script_output(
+            r.map_err(|e| format!("JS execution error: {e}")),
+            &logs,
+            &write_ops,
+            max_rows,
+            &statements,
+            ends_in_compound,
+        ),
         None => Err(DbError::Query(
             "V8 debug session ended without returning a result".into(),
         )),
@@ -1422,6 +1514,44 @@ mod tests {
         let out = run_v8_mongo_script(None, "test", rt.handle(), script, 100).unwrap();
         assert_eq!(out.logs, vec!["sum = 60"]);
         assert_eq!(out.docs.len(), 3);
+    }
+
+    #[test]
+    fn yields_one_result_per_database_statement() {
+        if !is_v8_node_available() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // No client is attached, so each call fails; the statement still counts as database work.
+        let script = r#"
+            const ids = [1];
+            const op = (n) => { try { db.a.countDocuments({}); } catch (e) {} return n; };
+            op(4);
+            ids.push(2);
+            op(0);
+            "done";
+        "#;
+        let out = run_v8_mongo_script(None, "test", rt.handle(), script, 100).unwrap();
+        let values: Vec<_> = out.statements.iter().map(|s| s.value.clone()).collect();
+        assert_eq!(values, vec![serde_json::json!(4), serde_json::json!(0)]);
+    }
+
+    #[test]
+    fn keeps_earlier_statements_when_a_later_one_fails() {
+        if !is_v8_node_available() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let script = r#"
+            const op = () => { try { db.a.countDocuments({}); } catch (e) {} return 7; };
+            op();
+            missing();
+        "#;
+        let out = run_v8_mongo_script(None, "test", rt.handle(), script, 100).unwrap();
+        assert_eq!(out.statements.len(), 1);
+        let error = out.error.expect("script failed");
+        assert!(error.contains("missing is not defined"), "{error}");
+        assert!(!error.contains("__ndb_"), "{error}");
     }
 
     #[test]

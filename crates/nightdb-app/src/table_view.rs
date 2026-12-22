@@ -1313,7 +1313,7 @@ fn structure(ui: &mut Ui, tab: &mut TableTab, actions: &mut Vec<TableAction>) {
     ];
     let total = ui.available_height();
     // Small sections take what they need, the column list gets the rest.
-    let need = |s: &Sheet| (s.rows.len() as f32 + 1.0) * crate::grid::ROW_H + 24.0;
+    let need = |s: &Sheet| (s.rows.len() as f32 + 1.0) * crate::fonts::row_height() + 24.0;
     let lower = need(&indexes).min(total * 0.25) + need(&keys).min(total * 0.25);
     let heights = [
         (total - lower - 90.0).max(120.0),

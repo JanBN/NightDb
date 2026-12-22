@@ -13,8 +13,8 @@ mcp:
     auto_read_tag: "ODPORÚČANÉ PRE AI"
     auto_all_tag: "PLNÁ AUTONÓMIA"
     require_all_desc: "Každý SQL/Mongo dopyt aj načítanie zoznamu serverov vyžaduje manuálny súhlas."
-    auto_read_desc: "Čítacie SQL a Mongo skripty sa spustia hneď, aj s viacerými príkazmi. Zápisy a čokoľvek nejasné vyžaduje schválenie."
-    auto_all_desc: "Všetky dopyty, zápisy aj zoznam serverov sa vykonajú okamžite bez akéhokoľvek pýtania."
+    auto_read_desc: "Čítacie SQL a Mongo príkazy sa spustia hneď, aj viaceré naraz. Zápisy, Mongo JavaScript a čokoľvek nejasné vyžaduje schválenie."
+    auto_all_desc: "Dopyty, zápisy aj zoznam serverov sa vykonajú okamžite bez pýtania. Schválenie vyžaduje len Mongo JavaScript."
     require_all_db_rule: "DB: Potvrdzovať"
     auto_read_db_rule: "Čítanie: Voľné · Zápis: Schvaľovať"
     auto_all_db_rule: "DB: Bez potvrdenia"
@@ -32,6 +32,7 @@ mcp:
     modifying_op: "Dopyt obsahuje modifikačnú operáciu '%{op}'"
 
   warning:
+    mongo_javascript: "POZOR: JavaScript. Beží v Node.js s plným prístupom k počítaču aj databáze — prečítajte ho celý!"
     mongo_drop: "POZOR: Príkaz maže celú kolekciu alebo databázu!"
     mongo_delete_all: "POZOR: deleteMany({}) vymaže všetky dokumenty v kolekcii!"
     destructive_ddl: "POZOR: Deštruktívny DDL/TRUNCATE príkaz!"

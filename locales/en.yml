@@ -13,8 +13,8 @@ mcp:
     auto_read_tag: "RECOMMENDED FOR AI"
     auto_all_tag: "FULL AUTONOMY"
     require_all_desc: "Every SQL/Mongo query and server list request requires manual approval."
-    auto_read_desc: "Read-only SQL and Mongo scripts run immediately, including several statements. Writes and anything uncertain require approval."
-    auto_all_desc: "All queries, writes, and server discovery run immediately without any confirmation."
+    auto_read_desc: "Read-only SQL and Mongo commands run immediately, including several statements. Writes, Mongo JavaScript and anything uncertain require approval."
+    auto_all_desc: "Queries, writes, and server discovery run immediately without confirmation. Only Mongo JavaScript still asks."
     require_all_db_rule: "DB: Confirm"
     auto_read_db_rule: "Read: Auto · Write: Confirm"
     auto_all_db_rule: "DB: No confirmation"
@@ -32,6 +32,7 @@ mcp:
     modifying_op: "Query contains modifying operation '%{op}'"
 
   warning:
+    mongo_javascript: "WARNING: JavaScript script. It runs in Node.js with full access to your computer and database — read all of it!"
     mongo_drop: "WARNING: Command drops an entire collection or database!"
     mongo_delete_all: "WARNING: deleteMany({}) will delete all documents in the collection!"
     destructive_ddl: "WARNING: Destructive DDL/TRUNCATE statement!"

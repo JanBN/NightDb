@@ -1,7 +1,7 @@
 //! Native MongoDB driver, Boa JS runtime fallback, and Collection Copy Engine.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,10 +9,12 @@ use async_trait::async_trait;
 use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsArgs, JsError, JsResult, JsValue, NativeFunction, Source, js_string};
-use futures_util::TryStreamExt;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{StreamExt, TryStreamExt};
 use mongodb::Client;
 use mongodb::bson::{self, Bson, Document, doc, oid::ObjectId};
 use mongodb::options::{
+    ClientOptions, Compressor,
     FindOneOptions, FindOptions, IndexOptions, InsertManyOptions, ReplaceOptions, UpdateOptions,
 };
 use tokio::sync::{OnceCell, RwLock};
@@ -88,8 +90,15 @@ impl MongoDriver {
     async fn get_client(&self) -> DbResult<&Client> {
         self.client
             .get_or_try_init(|| async {
-                Client::with_uri_str(&self.uri)
+                let mut options = ClientOptions::parse(&self.uri)
                     .await
+                    .map_err(|e| DbError::Connection(format!("MongoDB connection failed: {e}")))?;
+                // Smaller transfers, which matters most for copies over a slow link.
+                // A `compressors=` setting in the URI wins.
+                options
+                    .compressors
+                    .get_or_insert_with(|| vec![Compressor::Zstd { level: None }]);
+                Client::with_options(options)
                     .map_err(|e| DbError::Connection(format!("MongoDB connection failed: {e}")))
             })
             .await
@@ -812,16 +821,36 @@ impl DbDriver for MongoDriver {
         }
     }
 
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        if nightdb_core::write_guard::is_mongo_javascript(sql) {
+            return Err(DbError::Query(
+                "JavaScript cannot run in read-only mode.".into(),
+            ));
+        }
+        self.execute_script(sql, max_rows).await
+    }
+
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
         self.cancelled.store(false, Ordering::Relaxed);
         match nightdb_core::mongo::parse_mongo_script_with_sources(sql) {
             Ok(commands) => {
                 let mut results = Vec::with_capacity(commands.len());
                 for (cmd, src_stmt) in commands {
-                    if self.cancelled.load(Ordering::Relaxed) {
-                        return Err(DbError::Query("Query cancelled".into()));
-                    }
-                    let mut res = self.execute_command(cmd, max_rows).await?;
+                    let outcome = if self.cancelled.load(Ordering::Relaxed) {
+                        Err(DbError::Query("Query cancelled".into()))
+                    } else {
+                        self.execute_command(cmd, max_rows).await
+                    };
+                    let mut res = match outcome {
+                        Ok(res) => res,
+                        Err(e) if results.is_empty() => return Err(e),
+                        Err(e) => {
+                            return Err(DbError::Script {
+                                message: e.to_string(),
+                                results,
+                            });
+                        }
+                    };
                     if res.executed_sql.as_deref().is_none_or(|s| s.trim().is_empty()) {
                         res.executed_sql = Some(src_stmt);
                     }
@@ -1464,21 +1493,7 @@ impl MongoDriver {
         .await
         .map_err(|e| DbError::Query(format!("JS runtime task panicked: {e}")))??;
 
-        let executed_sql = Some(script.trim().to_string());
-        if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
-            return Ok(vec![QueryResult {
-                elapsed_ms: start.elapsed().as_millis(),
-                affected_rows: output.affected_rows,
-                executed_sql,
-                console_logs: output.logs,
-                ..Default::default()
-            }]);
-        }
-        let mut res = docs_result(None, output.docs, start, false, None);
-        res.affected_rows = output.affected_rows;
-        res.executed_sql = executed_sql;
-        res.console_logs = output.logs;
-        Ok(vec![res])
+        script_outcome(output, script, start, max_rows)
     }
 
     /// Executes a MongoDB JS script under the V8 Inspector (CDP) debugger.
@@ -1515,22 +1530,85 @@ impl MongoDriver {
         .await
         .map_err(|e| DbError::Query(format!("V8 debug task panicked: {e}")))??;
 
-        let executed_sql = Some(script.trim().to_string());
-        if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
-            return Ok(vec![QueryResult {
-                elapsed_ms: start.elapsed().as_millis(),
-                affected_rows: output.affected_rows,
-                executed_sql,
-                console_logs: output.logs,
-                ..Default::default()
-            }]);
-        }
-        let mut res = docs_result(None, output.docs, start, false, None);
-        res.affected_rows = output.affected_rows;
-        res.executed_sql = executed_sql;
-        res.console_logs = output.logs;
-        Ok(vec![res])
+        script_outcome(output, script, start, max_rows)
     }
+}
+
+/// Turns a failed script into an error that keeps the results produced so far.
+fn script_outcome(
+    mut output: JsScriptOutput,
+    script: &str,
+    start: Instant,
+    max_rows: usize,
+) -> DbResult<Vec<QueryResult>> {
+    let error = output.error.take();
+    // A failed script has no final value, so only statements and logs can be left.
+    let has_partial = !output.statements.is_empty() || !output.logs.is_empty();
+    match error {
+        None => Ok(script_results(output, script, start, max_rows)),
+        Some(message) if has_partial => Err(DbError::Script {
+            message,
+            results: script_results(output, script, start, max_rows),
+        }),
+        Some(message) => Err(DbError::Query(message)),
+    }
+}
+
+/// One result per top-level statement, or a single result for the script's final value.
+fn script_results(
+    output: JsScriptOutput,
+    script: &str,
+    start: Instant,
+    max_rows: usize,
+) -> Vec<QueryResult> {
+    let executed_sql = Some(script.trim().to_string());
+    if !output.statements.is_empty() {
+        let mut results: Vec<QueryResult> = output
+            .statements
+            .into_iter()
+            .map(|statement| {
+                let docs = tabular_docs(crate::mongo_v8::value_to_docs(statement.value, max_rows));
+                let mut res = docs_result(None, docs, start, false, None);
+                res.elapsed_ms = statement.elapsed_ms;
+                res.affected_rows = statement.affected_rows;
+                res.executed_sql = executed_sql.clone();
+                res
+            })
+            .collect();
+        results[0].console_logs = output.logs;
+        return results;
+    }
+    if output.docs.is_empty() && (!output.logs.is_empty() || output.affected_rows.is_some()) {
+        return vec![QueryResult {
+            elapsed_ms: start.elapsed().as_millis(),
+            affected_rows: output.affected_rows,
+            executed_sql,
+            console_logs: output.logs,
+            ..Default::default()
+        }];
+    }
+    let mut res = docs_result(None, tabular_docs(output.docs), start, false, None);
+    res.affected_rows = output.affected_rows;
+    res.executed_sql = executed_sql;
+    res.console_logs = output.logs;
+    vec![res]
+}
+
+/// Puts scalars (e.g. a `countDocuments` result) into a `value` field so they show in a table.
+fn tabular_docs(docs: Vec<MongoValue>) -> Vec<MongoValue> {
+    docs.into_iter()
+        .map(|doc| match doc {
+            MongoValue::Document(_) => doc,
+            other => MongoValue::Document(vec![("value".to_string(), other)]),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct JsStatementOutput {
+    pub(crate) value: serde_json::Value,
+    pub(crate) affected_rows: Option<u64>,
+    pub(crate) elapsed_ms: u128,
 }
 
 #[derive(Debug, Clone)]
@@ -1547,6 +1625,8 @@ pub(crate) struct JsScriptOutput {
     pub(crate) docs: Vec<MongoValue>,
     pub(crate) logs: Vec<String>,
     pub(crate) affected_rows: Option<u64>,
+    pub(crate) statements: Vec<JsStatementOutput>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Clone, boa_engine::Trace, boa_engine::Finalize)]
@@ -1634,6 +1714,8 @@ fn run_boa_mongo_script(
         docs: out_docs,
         logs: collected_logs,
         affected_rows,
+        statements: Vec::new(),
+        error: None,
     })
 }
 
@@ -2456,6 +2538,28 @@ pub struct MongoCopyProgress {
     pub docs_total: Option<u64>,
     pub total_docs_copied: u64,
     pub total_indexes_copied: u64,
+    /// The server copies the documents itself, so there are no batches to tune.
+    pub server_side: bool,
+}
+
+/// Settings of a running copy. The batch size and the number of parallel writes
+/// may be changed while it runs.
+#[derive(Debug)]
+pub struct MongoCopyTuning {
+    pub batch_size: AtomicUsize,
+    pub parallel: AtomicUsize,
+    /// Source and target are the same server, so it can copy on its own.
+    pub same_server: bool,
+}
+
+impl MongoCopyTuning {
+    pub fn new(same_server: bool) -> Self {
+        Self {
+            batch_size: AtomicUsize::new(1000),
+            parallel: AtomicUsize::new(8),
+            same_server,
+        }
+    }
 }
 
 pub async fn copy_collections_with_mode(
@@ -2466,8 +2570,19 @@ pub async fn copy_collections_with_mode(
     opts: &[MongoCopyOptions],
     conflict_mode: MongoCopyConflictMode,
 ) -> DbResult<MongoCopyReport> {
-    copy_collections_with_progress(src, src_db, dst, dst_db, opts, conflict_mode, None, |_| {})
-        .await
+    let tuning = MongoCopyTuning::new(false);
+    copy_collections_with_progress(
+        src,
+        src_db,
+        dst,
+        dst_db,
+        opts,
+        conflict_mode,
+        &tuning,
+        None,
+        |_| {},
+    )
+    .await
 }
 
 pub async fn copy_collections_with_progress<F>(
@@ -2477,6 +2592,7 @@ pub async fn copy_collections_with_progress<F>(
     dst_db: &str,
     opts: &[MongoCopyOptions],
     conflict_mode: MongoCopyConflictMode,
+    tuning: &MongoCopyTuning,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> DbResult<MongoCopyReport>
@@ -2534,6 +2650,7 @@ where
             docs_total,
             total_docs_copied: report.copied_docs,
             total_indexes_copied: report.copied_indexes,
+            server_side: false,
         });
 
         if opt.drop_target {
@@ -2566,42 +2683,106 @@ where
                 Some(mongo_value_to_doc(&MongoValue::from_json_value(&json))?);
         }
 
-        let batch_size = opt.batch_size.unwrap_or(1000).max(1);
-        let cursor = src_coll
-            .find(filter_doc, find_opts)
-            .await
-            .map_err(|e| DbError::Query(format!("Copy source find failed: {e}")))?;
-
-        // Read and write at the same time, with several batches in flight, so the
-        // copy is not limited by one server round trip after another.
-        // An update batch is sent as a single command, so it stays smaller.
-        let chunk_size = match effective_mode {
-            MongoCopyConflictMode::OverwriteSameId => batch_size.min(UPDATE_BATCH_SIZE),
-            _ => batch_size,
-        };
         let mut coll_docs_copied = 0_u64;
-        let writes = cursor
-            .try_chunks(chunk_size)
-            .map_err(|e| DbError::Query(format!("Copy cursor error: {}", e.1)))
-            .map_ok(|batch| write_copy_batch(&dst_database, &dst_coll, batch, effective_mode))
-            .try_buffer_unordered(COPY_CONCURRENCY);
-        let mut writes = std::pin::pin!(writes);
-        while let Some(written) = writes.try_next().await? {
-            if is_cancelled() {
-                return Err(DbError::Query("Copy cancelled by user".into()));
+        let mut server_side_done = false;
+        let same_namespace =
+            target_db_name == src_db && opt.target_collection == opt.source_collection;
+        if tuning.same_server && !same_namespace && find_opts.projection.is_none() {
+            let done_before = report.copied_docs;
+            let copied = copy_on_server(
+                &src_client,
+                &src_coll,
+                &dst_coll,
+                filter_doc.clone(),
+                effective_mode,
+                cancel,
+                |copied| {
+                    on_progress(MongoCopyProgress {
+                        phase: "Copying on server".to_string(),
+                        collection: opt.source_collection.clone(),
+                        collection_index: idx + 1,
+                        collection_total: total_colls,
+                        docs_copied: copied,
+                        docs_total,
+                        total_docs_copied: done_before + copied,
+                        total_indexes_copied: report.copied_indexes,
+                        server_side: true,
+                    })
+                },
+            )
+            .await?;
+            if let Some(copied) = copied {
+                coll_docs_copied = copied;
+                report.copied_docs += copied;
+                server_side_done = true;
             }
-            coll_docs_copied += written;
-            report.copied_docs += written;
-            on_progress(MongoCopyProgress {
-                phase: "Copying collection".to_string(),
-                collection: opt.source_collection.clone(),
-                collection_index: idx + 1,
-                collection_total: total_colls,
-                docs_copied: coll_docs_copied,
-                docs_total,
-                total_docs_copied: report.copied_docs,
-                total_indexes_copied: report.copied_indexes,
-            });
+        }
+
+        if !server_side_done {
+            let cursor = src_coll
+                .find(filter_doc, find_opts)
+                .await
+                .map_err(|e| DbError::Query(format!("Copy source find failed: {e}")))?;
+
+            // Read and write at the same time, with several batches in flight, so the
+            // copy is not limited by one server round trip after another.
+            let mut cursor = cursor.fuse();
+            let mut writes = FuturesUnordered::new();
+            let mut batch: Vec<Document> = Vec::new();
+            let mut cursor_done = false;
+            loop {
+                // Read on every turn, the user may change them while the copy runs.
+                let parallel = tuning.parallel.load(Ordering::Relaxed).max(1);
+                let mut batch_size = opt
+                    .batch_size
+                    .unwrap_or_else(|| tuning.batch_size.load(Ordering::Relaxed))
+                    .max(1);
+                // An update batch is sent as a single command, so it stays smaller.
+                if matches!(effective_mode, MongoCopyConflictMode::OverwriteSameId) {
+                    batch_size = batch_size.min(UPDATE_BATCH_SIZE);
+                }
+                let batch_ready = batch.len() >= batch_size || (cursor_done && !batch.is_empty());
+                if batch_ready && writes.len() < parallel {
+                    let rest = batch.split_off(batch.len().min(batch_size));
+                    let docs = std::mem::replace(&mut batch, rest);
+                    writes.push(write_copy_batch(&dst_database, &dst_coll, docs, effective_mode));
+                    continue;
+                }
+                if cursor_done && batch.is_empty() && writes.is_empty() {
+                    break;
+                }
+                let written = tokio::select! {
+                    doc = cursor.next(), if !cursor_done && !batch_ready => {
+                        match doc {
+                            Some(doc) => batch.push(
+                                doc.map_err(|e| DbError::Query(format!("Copy cursor error: {e}")))?,
+                            ),
+                            None => cursor_done = true,
+                        }
+                        if is_cancelled() {
+                            return Err(DbError::Query("Copy cancelled by user".into()));
+                        }
+                        continue;
+                    }
+                    Some(written) = writes.next(), if !writes.is_empty() => written?,
+                };
+                if is_cancelled() {
+                    return Err(DbError::Query("Copy cancelled by user".into()));
+                }
+                coll_docs_copied += written;
+                report.copied_docs += written;
+                on_progress(MongoCopyProgress {
+                    phase: "Copying collection".to_string(),
+                    collection: opt.source_collection.clone(),
+                    collection_index: idx + 1,
+                    collection_total: total_colls,
+                    docs_copied: coll_docs_copied,
+                    docs_total,
+                    total_docs_copied: report.copied_docs,
+                    total_indexes_copied: report.copied_indexes,
+                    server_side: false,
+                });
+            }
         }
 
         if opt.copy_indexes {
@@ -2614,6 +2795,7 @@ where
                 docs_total,
                 total_docs_copied: report.copied_docs,
                 total_indexes_copied: report.copied_indexes,
+                server_side: server_side_done,
             });
             report.copied_indexes += restore_indexes(&src_coll, &dst_coll).await?;
         }
@@ -2667,14 +2849,93 @@ where
         db_name,
         &[options],
         MongoCopyConflictMode::ErrorOnDuplicate,
+        &MongoCopyTuning::new(true),
         cancel,
         on_progress,
     )
     .await
 }
 
-/// Batches written to the target at once while copying.
-const COPY_CONCURRENCY: usize = 8;
+/// Lets the server copy the documents with `$merge`, so they never travel to the
+/// client. Returns `None` if the server refused before writing anything, and the
+/// caller has to copy them itself.
+async fn copy_on_server(
+    client: &Client,
+    src_coll: &mongodb::Collection<Document>,
+    dst_coll: &mongodb::Collection<Document>,
+    filter: Document,
+    mode: MongoCopyConflictMode,
+    cancel: Option<&AtomicBool>,
+    mut on_count: impl FnMut(u64),
+) -> DbResult<Option<u64>> {
+    let when_matched = match mode {
+        MongoCopyConflictMode::ErrorOnDuplicate => "fail",
+        MongoCopyConflictMode::SkipExisting => "keepExisting",
+        MongoCopyConflictMode::OverwriteSameId => "replace",
+    };
+    let target = dst_coll.namespace();
+    let tag = format!("nightdb-copy-{}", ObjectId::new().to_hex());
+    let pipeline = vec![
+        doc! { "$match": filter },
+        doc! { "$merge": {
+            "into": { "db": target.db, "coll": target.coll },
+            "whenMatched": when_matched,
+            "whenNotMatched": "insert",
+        } },
+    ];
+    let options = mongodb::options::AggregateOptions::builder()
+        .comment(tag.clone())
+        .allow_disk_use(true)
+        .build();
+
+    let before = dst_coll.estimated_document_count(None).await.unwrap_or(0);
+    let added = || async {
+        let now = dst_coll.estimated_document_count(None).await;
+        now.unwrap_or(before).saturating_sub(before)
+    };
+
+    let merge = src_coll.aggregate(pipeline, options);
+    let mut merge = std::pin::pin!(merge);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let result = loop {
+        tokio::select! {
+            result = &mut merge => break result,
+            _ = tick.tick() => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    // Dropping the request would leave it running on the server.
+                    kill_tagged_op(client, &tag).await;
+                }
+                on_count(added().await);
+            }
+        }
+    };
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(DbError::Query("Copy cancelled by user".into()));
+    }
+    let copied = added().await;
+    match result {
+        Ok(_) => Ok(Some(copied)),
+        Err(_) if copied == 0 => Ok(None),
+        Err(e) => Err(DbError::Query(format!("Copy on server failed: {e}"))),
+    }
+}
+
+/// Stops our own server operation carrying this comment, if it still runs.
+async fn kill_tagged_op(client: &Client, tag: &str) {
+    let admin = client.database("admin");
+    let command = doc! { "currentOp": 1, "$ownOps": true, "command.comment": tag };
+    let Ok(reply) = admin.run_command(command, None).await else {
+        return;
+    };
+    let ops = reply.get_array("inprog").map(Vec::as_slice).unwrap_or_default();
+    for opid in ops.iter().filter_map(|op| op.as_document()?.get("opid")) {
+        let _ = admin
+            .run_command(doc! { "killOp": 1, "op": opid.clone() }, None)
+            .await;
+    }
+}
+
 /// Documents per `update` command, keeping it under the server's command limit.
 const UPDATE_BATCH_SIZE: usize = 200;
 

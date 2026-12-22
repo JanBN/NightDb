@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::model::{CellValue, ConnectionConfig, DbKind, QueryResult};
 use crate::sql::split_statements;
-use crate::write_guard::{ScriptAccess, classify_script};
+use crate::write_guard::{ScriptAccess, classify_script, is_mongo_javascript};
 
 /// Security policy governing which MCP operations require human approval.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,9 +260,86 @@ pub fn is_safe_read_only_for_mcp(kind: DbKind, query: &str) -> Result<(), String
     }
 }
 
+/// Whether `query` may run without a human looking at it.
+pub fn mcp_auto_approves(policy: McpApprovalPolicy, kind: DbKind, query: &str) -> bool {
+    // Mongo JavaScript can reach the whole computer: no policy runs it unattended.
+    if kind == DbKind::Mongo && is_mongo_javascript(query) {
+        return false;
+    }
+    match policy {
+        McpApprovalPolicy::AutoApprove => true,
+        McpApprovalPolicy::AutoApproveReadOnly => is_safe_read_only_for_mcp(kind, query).is_ok(),
+        McpApprovalPolicy::RequireAll => false,
+    }
+}
+
+/// On a read-only connection only a provable read passes. Returns what stands in the way.
+pub fn mcp_read_only_violation(kind: DbKind, query: &str) -> Option<String> {
+    match classify_script(kind, query) {
+        ScriptAccess::ReadOnly => None,
+        ScriptAccess::Write(what) | ScriptAccess::Unknown(what) => Some(what),
+    }
+}
+
+/// Whether the database itself should be told to refuse writes: always on a read-only
+/// connection, and for reads unless the policy allows everything anyway.
+pub fn mcp_runs_read_only(
+    policy: McpApprovalPolicy,
+    read_only_connection: bool,
+    kind: DbKind,
+    query: &str,
+) -> bool {
+    read_only_connection
+        || (policy != McpApprovalPolicy::AutoApprove
+            && classify_script(kind, query) == ScriptAccess::ReadOnly)
+}
+
+/// Accept a request only from a local, non-web caller that knows the access token.
+pub fn authorize_mcp_request(
+    token: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+    authorization: Option<&str>,
+    query_string: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    fn is_local(authority: &str) -> bool {
+        let name = match authority.rsplit_once(':') {
+            Some((name, port)) if port.parse::<u16>().is_ok() => name,
+            _ => authority,
+        };
+        name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
+    }
+
+    // A foreign `Host` means DNS rebinding, a foreign `Origin` a web page in a browser.
+    if host.is_some_and(|h| !is_local(h)) {
+        return Err(("403 Forbidden", "Host not allowed."));
+    }
+    if origin.is_some_and(|o| {
+        !o.strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .is_some_and(is_local)
+    }) {
+        return Err(("403 Forbidden", "Origin not allowed."));
+    }
+    let bearer = authorization.and_then(|a| a.strip_prefix("Bearer "));
+    let from_url = query_string
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="));
+    if token.is_empty() || (bearer != Some(token) && from_url != Some(token)) {
+        return Err((
+            "401 Unauthorized",
+            "Missing or wrong access token. Copy the MCP config from NightDB again.",
+        ));
+    }
+    Ok(())
+}
+
 /// Heuristic warning for the approval UI when a query is destructive or lacks a WHERE clause.
 pub fn dangerous_query_warning(kind: DbKind, query: &str) -> Option<String> {
     if kind == DbKind::Mongo {
+        if is_mongo_javascript(query) {
+            return Some(t!("mcp.warning.mongo_javascript").into_owned());
+        }
         let lower = query.to_ascii_lowercase();
         if lower.contains(".dropdatabase(") || lower.contains(".drop(") {
             return Some(t!("mcp.warning.mongo_drop").into_owned());
@@ -561,6 +638,43 @@ mod tests {
             is_safe_read_only_for_mcp(DbKind::Mongo, "db.users.deleteOne({ _id: 1 })").is_err()
         );
         assert!(is_safe_read_only_for_mcp(DbKind::Mssql, "SELECT 1; SELECT 2;").is_ok());
+    }
+
+    #[test]
+    fn mongo_javascript_is_never_auto_approved() {
+        let js = "require('fs').unlinkSync('x')";
+        for policy in McpApprovalPolicy::ALL {
+            assert!(!mcp_auto_approves(policy, DbKind::Mongo, js));
+        }
+        assert!(mcp_read_only_violation(DbKind::Mongo, js).is_some());
+        assert!(mcp_auto_approves(
+            McpApprovalPolicy::AutoApproveReadOnly,
+            DbKind::Mongo,
+            "db.a.find({})"
+        ));
+    }
+
+    #[test]
+    fn read_only_connection_lets_only_provable_reads_through() {
+        assert!(mcp_read_only_violation(DbKind::Mssql, "SELECT 1").is_none());
+        assert!(mcp_read_only_violation(DbKind::Mssql, "sp_rename 't', 'u'").is_some());
+        assert!(mcp_read_only_violation(DbKind::Mssql, "purge_all_orders").is_some());
+    }
+
+    #[test]
+    fn requests_need_the_token_and_a_local_caller() {
+        let ok = |host, origin, auth, query| {
+            authorize_mcp_request("abc", host, origin, auth, query).is_ok()
+        };
+        assert!(ok(Some("127.0.0.1:5242"), None, None, "token=abc"));
+        assert!(ok(Some("localhost:5242"), None, Some("Bearer abc"), ""));
+        assert!(ok(None, Some("http://localhost:6274"), None, "sessionId=s1&token=abc"));
+        assert!(!ok(Some("127.0.0.1:5242"), None, None, ""));
+        assert!(!ok(None, None, None, "token=abd"));
+        assert!(!ok(Some("evil.example:5242"), None, None, "token=abc"));
+        assert!(!ok(None, Some("https://evil.example"), None, "token=abc"));
+        assert!(!ok(None, Some("null"), None, "token=abc"));
+        assert!(authorize_mcp_request("", None, None, None, "token=").is_err());
     }
 
     #[test]

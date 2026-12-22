@@ -11,11 +11,11 @@ use nightdb_core::export::{ExportFormat, export};
 use nightdb_core::model::{CellValue, ColumnInfo, DbKind, SortDir, SortSpec, TypeClass};
 use serde::{Deserialize, Serialize};
 
+use crate::fonts;
 use crate::fonts::semibold;
 use crate::theme::{FILTER_ACTIVE, Palette, Radius, TextSize};
 use crate::widgets::{self, Icon, paint_icon};
 
-pub const ROW_H: f32 = 26.0;
 const NAME_H: f32 = 32.0;
 const FILTER_H: f32 = 32.0;
 const MIN_COL_W: f32 = 56.0;
@@ -530,7 +530,7 @@ pub fn group(n: u64) -> String {
 }
 
 fn cell_font() -> FontId {
-    FontId::proportional(TextSize::MD - 0.5)
+    fonts::grid()
 }
 
 fn auto_width(model: &dyn GridModel, painter: &Painter, col: usize, sample: usize) -> f32 {
@@ -703,7 +703,7 @@ impl Grid<'_> {
         // Space after the last column keeps its resize handle and filter button reachable.
         let content = vec2(
             layout.gutter_w + layout.total_w + 60.0,
-            rows as f32 * ROW_H + 8.0,
+            rows as f32 * fonts::row_height() + 8.0,
         );
 
         let mut scroll = egui::ScrollArea::both()
@@ -745,10 +745,10 @@ impl Grid<'_> {
     ) {
         let p = Palette::of(ui);
         let rows = self.model.row_count();
-        let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
-        let last = ((viewport.max.y / ROW_H).ceil().max(0.0) as usize).min(rows);
+        let first = (viewport.min.y / fonts::row_height()).floor().max(0.0) as usize;
+        let last = ((viewport.max.y / fonts::row_height()).ceil().max(0.0) as usize).min(rows);
         self.state.last_visible_row = last;
-        self.state.visible_count = ((viewport.height() / ROW_H) as usize).max(1);
+        self.state.visible_count = ((viewport.height() / fonts::row_height()) as usize).max(1);
 
         let id = self.id.with("body");
         let area = body.intersect(ui.clip_rect());
@@ -760,7 +760,7 @@ impl Grid<'_> {
             if y < 0.0 {
                 return None;
             }
-            let row = (y / ROW_H) as usize;
+            let row = (y / fonts::row_height()) as usize;
             if row >= rows {
                 return None;
             }
@@ -805,15 +805,15 @@ impl Grid<'_> {
         let unpinned_painter = painter.with_clip_rect(unpinned_area);
 
         for row in first..last {
-            let y = origin.y + row as f32 * ROW_H;
-            let row_rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), ROW_H));
+            let y = origin.y + row as f32 * fonts::row_height();
+            let row_rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), fonts::row_height()));
             let selected_row = selection.is_some_and(|((a, b), _)| row >= a && row <= b)
                 || self.state.picked_cells.range((row, 0)..=(row, usize::MAX)).next().is_some();
             let fill = if selected_row {
                 Some(p.selected.gamma_multiply(0.45))
             } else if hovered_row == Some(row) {
                 Some(p.hover.gamma_multiply(0.55))
-            } else if row % 2 == 1 {
+            } else if row % 2 == 1 && fonts::striped_rows() {
                 Some(p.row_alt)
             } else {
                 None
@@ -821,7 +821,7 @@ impl Grid<'_> {
             if let Some(fill) = fill {
                 let width = (data_x + layout.total_w - area.left()).min(area.width());
                 unpinned_painter.rect_filled(
-                    Rect::from_min_size(row_rect.min, vec2(width.max(0.0), ROW_H)),
+                    Rect::from_min_size(row_rect.min, vec2(width.max(0.0), fonts::row_height())),
                     0.0,
                     fill,
                 );
@@ -833,7 +833,7 @@ impl Grid<'_> {
                 if x > area.right() {
                     break;
                 }
-                let rect = Rect::from_min_size(pos2(x, y), vec2(self.state.widths[col], ROW_H));
+                let rect = Rect::from_min_size(pos2(x, y), vec2(self.state.widths[col], fonts::row_height()));
                 self.paint_cell(
                     &unpinned_painter,
                     rect,
@@ -846,13 +846,13 @@ impl Grid<'_> {
             }
             unpinned_painter.hline(
                 area.left()..=(data_x + layout.total_w).min(area.right()),
-                y + ROW_H - 0.5,
+                y + fonts::row_height() - 0.5,
                 Stroke::new(1.0, p.border.gamma_multiply(0.55)),
             );
         }
 
         // Column separators down to the last row (unpinned).
-        let rows_bottom = (origin.y + rows as f32 * ROW_H).min(area.bottom());
+        let rows_bottom = (origin.y + rows as f32 * fonts::row_height()).min(area.bottom());
         for pos in first_col..layout.visible.len() {
             let col = layout.visible[pos];
             let x = data_x + layout.starts[pos] + self.state.widths[col] - 0.5;
@@ -875,19 +875,19 @@ impl Grid<'_> {
             );
             let pinned_painter = painter.with_clip_rect(pinned_area);
             for row in first..last {
-                let y = origin.y + row as f32 * ROW_H;
+                let y = origin.y + row as f32 * fonts::row_height();
                 let selected_row = selection.is_some_and(|((a, b), _)| row >= a && row <= b)
                     || self.state.picked_cells.range((row, 0)..=(row, usize::MAX)).next().is_some();
                 let bg_rect = Rect::from_min_size(
                     pos2(area.left() + layout.gutter_w, y),
-                    vec2(layout.pinned_w, ROW_H),
+                    vec2(layout.pinned_w, fonts::row_height()),
                 );
                 pinned_painter.rect_filled(bg_rect, 0.0, p.bg);
                 let fill = if selected_row {
                     Some(p.selected.gamma_multiply(0.45))
                 } else if hovered_row == Some(row) {
                     Some(p.hover.gamma_multiply(0.55))
-                } else if row % 2 == 1 {
+                } else if row % 2 == 1 && fonts::striped_rows() {
                     Some(p.row_alt)
                 } else {
                     None
@@ -898,12 +898,12 @@ impl Grid<'_> {
                 for pos in 0..layout.pinned_count {
                     let col = layout.visible[pos];
                     let x = area.left() + layout.gutter_w + layout.starts[pos];
-                    let rect = Rect::from_min_size(pos2(x, y), vec2(self.state.widths[col], ROW_H));
+                    let rect = Rect::from_min_size(pos2(x, y), vec2(self.state.widths[col], fonts::row_height()));
                     self.paint_cell(&pinned_painter, rect, row, pos, col, find_q.as_deref(), p);
                 }
                 pinned_painter.hline(
                     pinned_area.x_range(),
-                    y + ROW_H - 0.5,
+                    y + fonts::row_height() - 0.5,
                     Stroke::new(1.0, p.border.gamma_multiply(0.55)),
                 );
             }
@@ -932,8 +932,8 @@ impl Grid<'_> {
             let col = layout.visible[pos];
             let x = layout.cell_x(pos, area.left(), data_x);
             let rect = Rect::from_min_size(
-                pos2(x, origin.y + row as f32 * ROW_H),
-                vec2(self.state.widths[col] - 1.0, ROW_H - 1.0),
+                pos2(x, origin.y + row as f32 * fonts::row_height()),
+                vec2(self.state.widths[col] - 1.0, fonts::row_height() - 1.0),
             );
             let strong = ui.memory(|m| m.has_focus(id)) || self.state.editing.is_some();
             let color = if strong { p.accent } else { p.text_dim };
@@ -951,12 +951,12 @@ impl Grid<'_> {
         let gutter = Rect::from_min_size(area.min, vec2(layout.gutter_w, area.height()));
         painter.rect_filled(gutter, 0.0, p.panel_bg);
         for row in first..last {
-            let y = origin.y + row as f32 * ROW_H;
+            let y = origin.y + row as f32 * fonts::row_height();
             let selected = selection.is_some_and(|((a, b), _)| row >= a && row <= b)
                 || self.state.picked_cells.range((row, 0)..=(row, usize::MAX)).next().is_some();
             if selected {
                 painter.rect_filled(
-                    Rect::from_min_size(pos2(area.left(), y), vec2(layout.gutter_w, ROW_H)),
+                    Rect::from_min_size(pos2(area.left(), y), vec2(layout.gutter_w, fonts::row_height())),
                     0.0,
                     p.selected,
                 );
@@ -972,13 +972,13 @@ impl Grid<'_> {
             };
             if let Some(color) = strip {
                 painter.rect_filled(
-                    Rect::from_min_size(pos2(area.left(), y), vec2(3.0, ROW_H)),
+                    Rect::from_min_size(pos2(area.left(), y), vec2(3.0, fonts::row_height())),
                     0.0,
                     color,
                 );
             }
             painter.text(
-                pos2(area.left() + layout.gutter_w - 8.0, y + ROW_H * 0.5),
+                pos2(area.left() + layout.gutter_w - 8.0, y + fonts::row_height() * 0.5),
                 Align2::RIGHT_CENTER,
                 self.model.row_label(row),
                 FontId::monospace(TextSize::XS),
@@ -1012,17 +1012,17 @@ impl Grid<'_> {
                 let col = layout.visible[pos];
                 let rect = if pos < layout.pinned_count {
                     Rect::from_min_size(
-                        pos2(area.left() + layout.gutter_w + layout.starts[pos], origin.y + row as f32 * ROW_H),
-                        vec2(self.state.widths[col], ROW_H),
+                        pos2(area.left() + layout.gutter_w + layout.starts[pos], origin.y + row as f32 * fonts::row_height()),
+                        vec2(self.state.widths[col], fonts::row_height()),
                     )
                 } else {
                     // Extend to the left by the gutter + pinned columns so the cell is not hidden under them.
                     Rect::from_min_size(
                         pos2(
                             data_x + layout.starts[pos] - layout.gutter_w - layout.pinned_w,
-                            origin.y + row as f32 * ROW_H,
+                            origin.y + row as f32 * fonts::row_height(),
                         ),
-                        vec2(self.state.widths[col] + layout.gutter_w + layout.pinned_w, ROW_H),
+                        vec2(self.state.widths[col] + layout.gutter_w + layout.pinned_w, fonts::row_height()),
                     )
                 };
                 ui.scroll_to_rect(rect, None);
@@ -1100,7 +1100,7 @@ impl Grid<'_> {
         let c1 = c1.min(layout.visible.len() - 1);
         let data_x = origin.x + layout.gutter_w;
         let col_right = layout.cell_x(c1, area.left(), data_x) + self.state.widths[layout.visible[c1]];
-        let row_bottom = origin.y + (r1 + 1) as f32 * ROW_H;
+        let row_bottom = origin.y + (r1 + 1) as f32 * fonts::row_height();
         let p = Palette::of(ui);
 
         let visible_horizontally = c1 < layout.pinned_count
@@ -1155,8 +1155,8 @@ impl Grid<'_> {
                 let right = layout.cell_x(tc1, area.left(), data_x)
                     + self.state.widths[layout.visible[tc1]];
                 let target_rect = Rect::from_min_max(
-                    pos2(left, origin.y + tr0 as f32 * ROW_H),
-                    pos2(right, origin.y + (tr1 + 1) as f32 * ROW_H),
+                    pos2(left, origin.y + tr0 as f32 * fonts::row_height()),
+                    pos2(right, origin.y + (tr1 + 1) as f32 * fonts::row_height()),
                 );
                 painter.rect_filled(target_rect, 0.0, p.accent.gamma_multiply(0.10));
                 painter.rect_stroke(
@@ -1991,8 +1991,8 @@ impl Grid<'_> {
         }
         let x = layout.cell_x(pos, area_left, data_origin.x);
         let rect = Rect::from_min_size(
-            pos2(x, data_origin.y + editing.row as f32 * ROW_H),
-            vec2(self.state.widths[editing.col].max(120.0), ROW_H),
+            pos2(x, data_origin.y + editing.row as f32 * fonts::row_height()),
+            vec2(self.state.widths[editing.col].max(120.0), fonts::row_height()),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.set_clip_rect(area);

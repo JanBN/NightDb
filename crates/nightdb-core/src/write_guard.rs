@@ -246,7 +246,7 @@ pub enum ScriptAccess {
 /// statements, so looking at the leading keyword alone is not enough.
 const SQL_WRITE_WORDS: &[&str] = &[
     "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
-    "REVOKE", "DENY", "EXEC", "EXECUTE", "INTO",
+    "REVOKE", "DENY", "EXEC", "EXECUTE", "INTO", "WRITETEXT", "UPDATETEXT",
 ];
 
 /// Words with side effects (or hidden code) that are not plain data writes.
@@ -258,12 +258,6 @@ const SQL_DOUBTFUL_WORDS: &[&str] = &[
 /// Leading keywords of statements that only read (or only touch local variables).
 const SQL_READ_KEYWORDS: &[&str] = &[
     "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "DECLARE", "USE", "PRAGMA", "VALUES",
-];
-
-/// JavaScript constructs that can call a write method without naming it literally.
-const MONGO_DYNAMIC_TOKENS: &[&str] = &[
-    "](", "db[", "eval(", "function(", ".call(", ".apply(", ".bind(", "globalthis", "reflect.",
-    ".mapreduce(",
 ];
 
 /// Classify every statement of a script as read-only, writing, or undecidable.
@@ -278,28 +272,56 @@ pub fn classify_script(kind: DbKind, script: &str) -> ScriptAccess {
     }
 }
 
+/// Whether the Mongo driver would run this script in the JavaScript runtime. That runtime
+/// has full access to the computer, so no text inspection can vouch for such a script.
+pub fn is_mongo_javascript(script: &str) -> bool {
+    parse_mongo_script(script).is_err()
+}
+
+/// Only what the built-in command parser understands is provably a read.
 fn classify_mongo(script: &str) -> ScriptAccess {
-    let compact: String = script
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
+    if is_mongo_javascript(script) {
+        ScriptAccess::Unknown("JavaScript".to_string())
+    } else {
+        ScriptAccess::ReadOnly
+    }
+}
+
+/// PRAGMAs that take an argument in parentheses and still only read.
+const SQLITE_READ_PRAGMAS_WITH_ARGUMENT: &[&str] = &[
+    "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo",
+    "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+];
+
+/// PRAGMAs that change the database even without an argument.
+const SQLITE_ACTING_PRAGMAS: &[&str] =
+    &["wal_checkpoint", "incremental_vacuum", "optimize", "shrink_memory"];
+
+/// `PRAGMA name(value)` sets a value just like `PRAGMA name = value`.
+fn is_read_pragma(stmt: &str) -> bool {
+    let words: Vec<&str> = tokenize(stmt, DbKind::Sqlite)
+        .into_iter()
+        .filter(|(t, _)| !matches!(t, TokenKind::Space | TokenKind::Comment))
+        .map(|(_, r)| &stmt[r])
+        .collect();
+    let mut at = 1;
+    if words.get(2) == Some(&".") {
+        at = 3;
+    }
+    let Some(name) = words.get(at) else {
+        return false;
+    };
+    let name = name
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '[' | ']'))
         .to_ascii_lowercase();
-    if let Some(token) = MONGO_DYNAMIC_TOKENS.iter().find(|t| compact.contains(*t)) {
-        return ScriptAccess::Unknown((*token).to_string());
+    if SQLITE_ACTING_PRAGMAS.contains(&name.as_str()) {
+        return false;
     }
-    // A write method taken as a value (`const f = db.a.deleteOne; f({})`).
-    for method in MONGO_WRITE_TOKENS.iter().filter_map(|t| t.strip_suffix('(')) {
-        let referenced = compact.match_indices(method).any(|(at, _)| {
-            compact[at + method.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
-        });
-        if referenced {
-            return ScriptAccess::Unknown(method.to_string());
-        }
+    match words.get(at + 1) {
+        None => true,
+        Some(&"(") => SQLITE_READ_PRAGMAS_WITH_ARGUMENT.contains(&name.as_str()),
+        Some(_) => false,
     }
-    ScriptAccess::ReadOnly
 }
 
 fn classify_sql(kind: DbKind, sql: &str) -> ScriptAccess {
@@ -333,6 +355,7 @@ fn classify_sql(kind: DbKind, sql: &str) -> ScriptAccess {
                     return ScriptAccess::Write(word);
                 }
                 if SQL_DOUBTFUL_WORDS.contains(&word.as_str())
+                    || (word == "TRIGGER" && matches!(previous.as_str(), "ENABLE" | "DISABLE"))
                     || word.starts_with("SP_")
                     || word.starts_with("XP_")
                 {
@@ -355,11 +378,11 @@ fn classify_sql(kind: DbKind, sql: &str) -> ScriptAccess {
         }
         statements += 1;
         let keyword = first_sql_keyword(stmt).unwrap_or_default();
-        let reads = SQL_READ_KEYWORDS.contains(&keyword.as_str())
-            || (keyword == "SET" && {
-                let rest = stmt[3..].trim_start().to_ascii_uppercase();
-                rest.starts_with('@') || rest.starts_with("NOCOUNT")
-            });
+        let reads = match keyword.as_str() {
+            "PRAGMA" => kind == DbKind::Sqlite && is_read_pragma(stmt),
+            "SET" => is_local_set(kind, stmt),
+            other => SQL_READ_KEYWORDS.contains(&other),
+        };
         if !reads {
             let what = if keyword.is_empty() {
                 stmt.chars().take(20).collect()
@@ -375,6 +398,21 @@ fn classify_sql(kind: DbKind, sql: &str) -> ScriptAccess {
         None if statements == 0 => ScriptAccess::Unknown(String::new()),
         None => ScriptAccess::ReadOnly,
     }
+}
+
+/// `SET` that only touches local variables. In MySQL the same statement can also change
+/// server settings (`SET @@GLOBAL.x = 1`, `SET @a = 1, GLOBAL x = 1`).
+fn is_local_set(kind: DbKind, stmt: &str) -> bool {
+    let rest = stmt[3..].trim_start().to_ascii_uppercase();
+    if kind == DbKind::Mysql
+        && (rest.contains("@@")
+            || ["GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD"]
+                .iter()
+                .any(|w| contains_sql_word(&rest, w)))
+    {
+        return false;
+    }
+    rest.starts_with('@') || rest.starts_with("NOCOUNT")
 }
 
 /// Enforce read-only mode on a SQL or MongoDB script.
@@ -488,6 +526,34 @@ mod tests {
         unknown(DbKind::Mysql, "SET GLOBAL max_connections = 1");
         unknown(DbKind::Mongo, "db.a['delete' + 'One']({})");
         unknown(DbKind::Mongo, "const f = db.a.deleteOne; f({})");
+    }
+
+    #[test]
+    fn classify_rejects_known_bypasses() {
+        let not_read = |kind, script: &str| {
+            assert_ne!(classify_script(kind, script), ScriptAccess::ReadOnly, "{script}")
+        };
+        not_read(DbKind::Mongo, "require('child_process').execSync('whoami')");
+        not_read(DbKind::Mongo, r#"__nightdb_exec("d","users","deleteMany","[{}]")"#);
+        not_read(DbKind::Mongo, "const {deleteMany: d} = db.users; d({})");
+        not_read(DbKind::Mongo, "const m = db.users[k]; m({})");
+        not_read(DbKind::Mssql, "SELECT 1 /* /* */ ' */ DELETE FROM t --'");
+        not_read(DbKind::Postgres, "SELECT 1; /* /* */ ' */ DELETE FROM t; --'");
+        not_read(DbKind::Mssql, "SELECT 1 DISABLE TRIGGER trg ON t");
+        not_read(DbKind::Mysql, "SET @@GLOBAL.max_connections = 1");
+        not_read(DbKind::Mysql, "SET @a = 1, GLOBAL max_connections = 1");
+        not_read(DbKind::Sqlite, "PRAGMA user_version(5)");
+        not_read(DbKind::Sqlite, "PRAGMA main.foreign_keys(0)");
+        not_read(DbKind::Sqlite, "PRAGMA wal_checkpoint");
+
+        let read = |kind, script: &str| {
+            assert_eq!(classify_script(kind, script), ScriptAccess::ReadOnly, "{script}")
+        };
+        read(DbKind::Mongo, "db.users.find({ a: 1 }).sort({ a: -1 }).limit(10)");
+        read(DbKind::Sqlite, "PRAGMA table_info(users)");
+        read(DbKind::Sqlite, "PRAGMA user_version");
+        read(DbKind::Mysql, "SET @a = 1; SELECT @a");
+        read(DbKind::Postgres, "SELECT /* a /* b */ delete */ 1");
     }
 
     #[test]

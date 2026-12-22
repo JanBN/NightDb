@@ -718,6 +718,17 @@ impl MssqlDriver {
         res
     }
 
+    /// SQL Server has no read-only transaction, so whatever the script did is undone.
+    async fn rolled_back_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let mut conn = self.open().await?;
+        query(&mut conn, "BEGIN TRANSACTION", &[], 0)
+            .await
+            .map_err(sql_error)?;
+        let res = run_mssql_batches(&mut conn, sql, max_rows, true).await;
+        let _ = query(&mut conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[], 0).await;
+        res
+    }
+
     async fn view_or_table_columns(&self, target: &str) -> DbResult<Vec<Vec<CellValue>>> {
         let sql = format!(
             "SELECT c.name, {TYPE_NAME}, c.max_length, c.precision, c.scale, c.is_nullable, \
@@ -1030,6 +1041,11 @@ impl DbDriver for MssqlDriver {
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
         self.cancellable(self.script(sql, max_rows, false)).await
+    }
+
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        self.cancellable(self.rolled_back_script(sql, max_rows))
+            .await
     }
 
     async fn execute_script_with_tx(

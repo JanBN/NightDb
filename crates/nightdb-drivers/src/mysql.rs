@@ -171,6 +171,82 @@ fn where_clause(query: &TableQuery) -> DbResult<(String, Vec<Value>)> {
     Ok((sql, params.iter().map(filter_value).collect()))
 }
 
+impl MysqlDriver {
+    /// Runs the statements, inside a transaction when `tx` gives its opening and closing command.
+    async fn run_statements(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        tx: Option<(&str, &str)>,
+    ) -> DbResult<Vec<QueryResult>> {
+        let mut conn = self.conn().await?;
+        self.track(conn.id());
+        let use_transaction = tx.is_some();
+        if let Some((begin, _)) = tx {
+            conn.query_drop(begin).await.map_err(err)?;
+        }
+        let mut results = Vec::new();
+        for range in split_statements(sql, DbKind::Mysql) {
+            let statement = &sql[range];
+            let start = Instant::now();
+            let mut set = match conn.query_iter(statement).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if use_transaction {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                    }
+                    return Err(err(e));
+                }
+            };
+            let columns: Vec<ColumnInfo> = set
+                .columns()
+                .map(|c| c.iter().map(column_info).collect())
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            loop {
+                match set.next().await {
+                    Ok(Some(row)) => {
+                        if rows.len() >= max_rows {
+                            truncated = true;
+                            break;
+                        }
+                        rows.push(row_cells(row));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if use_transaction {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
+                        return Err(err(e));
+                    }
+                }
+            }
+            let affected_rows = columns.is_empty().then(|| set.affected_rows());
+            if let Err(e) = set.drop_result().await {
+                if use_transaction {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                }
+                return Err(err(e));
+            }
+            results.push(QueryResult {
+                columns,
+                rows,
+                truncated,
+                affected_rows,
+                elapsed_ms: start.elapsed().as_millis(),
+                executed_sql: Some(statement.to_string()),
+                console_logs: Vec::new(),
+                mongo: None,
+            });
+        }
+        if let Some((_, end)) = tx {
+            conn.query_drop(end).await.map_err(err)?;
+        }
+        Ok(results)
+    }
+}
+
 #[async_trait]
 impl DbDriver for MysqlDriver {
     fn kind(&self) -> DbKind {
@@ -399,76 +475,19 @@ impl DbDriver for MysqlDriver {
         self.execute_script_with_tx(sql, max_rows, false).await
     }
 
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let tx = Some(("START TRANSACTION READ ONLY", "ROLLBACK"));
+        self.run_statements(sql, max_rows, tx).await
+    }
+
     async fn execute_script_with_tx(
         &self,
         sql: &str,
         max_rows: usize,
         use_transaction: bool,
     ) -> DbResult<Vec<QueryResult>> {
-        let mut conn = self.conn().await?;
-        self.track(conn.id());
-        if use_transaction {
-            conn.query_drop("START TRANSACTION").await.map_err(err)?;
-        }
-        let mut results = Vec::new();
-        for range in split_statements(sql, DbKind::Mysql) {
-            let statement = &sql[range];
-            let start = Instant::now();
-            let mut set = match conn.query_iter(statement).await {
-                Ok(s) => s,
-                Err(e) => {
-                    if use_transaction {
-                        let _ = conn.query_drop("ROLLBACK").await;
-                    }
-                    return Err(err(e));
-                }
-            };
-            let columns: Vec<ColumnInfo> = set
-                .columns()
-                .map(|c| c.iter().map(column_info).collect())
-                .unwrap_or_default();
-            let mut rows = Vec::new();
-            let mut truncated = false;
-            loop {
-                match set.next().await {
-                    Ok(Some(row)) => {
-                        if rows.len() >= max_rows {
-                            truncated = true;
-                            break;
-                        }
-                        rows.push(row_cells(row));
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        if use_transaction {
-                            let _ = conn.query_drop("ROLLBACK").await;
-                        }
-                        return Err(err(e));
-                    }
-                }
-            }
-            let affected_rows = columns.is_empty().then(|| set.affected_rows());
-            if let Err(e) = set.drop_result().await {
-                if use_transaction {
-                    let _ = conn.query_drop("ROLLBACK").await;
-                }
-                return Err(err(e));
-            }
-            results.push(QueryResult {
-                columns,
-                rows,
-                truncated,
-                affected_rows,
-                elapsed_ms: start.elapsed().as_millis(),
-                executed_sql: Some(statement.to_string()),
-                console_logs: Vec::new(),
-                mongo: None,
-            });
-        }
-        if use_transaction {
-            conn.query_drop("COMMIT").await.map_err(err)?;
-        }
-        Ok(results)
+        let tx = use_transaction.then_some(("START TRANSACTION", "COMMIT"));
+        self.run_statements(sql, max_rows, tx).await
     }
 
     async fn begin_transaction(&self) -> DbResult<Arc<dyn TransactionSession>> {

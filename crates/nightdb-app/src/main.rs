@@ -12,6 +12,8 @@ mod db_admin_dialog;
 mod db_dump_dialog;
 mod dialogs;
 mod editor;
+mod editor_find;
+mod editor_keys;
 mod er_diagram_view;
 mod fonts;
 mod grid;
@@ -30,6 +32,7 @@ mod quick_open;
 mod query_designer_view;
 mod query_view;
 mod settings;
+mod settings_dialog;
 mod shell;
 mod sidebar;
 mod state;
@@ -61,7 +64,8 @@ use crate::config::History;
 use crate::dialogs::{ConnectionForm, GroupDialog};
 use crate::inspector::Inspector;
 use crate::quick_open::QuickOpen;
-use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
+use crate::settings::{AppSettings, apply_current_theme};
+use crate::settings_dialog::SettingsModal;
 use crate::sidebar::SidebarState;
 use crate::state::{AppEvent, PendingAction, Session, SessionKey, SqlLogEntry, WorkspaceTab};
 use crate::tabs::TabManager;
@@ -156,6 +160,8 @@ pub struct NightDbApp {
     pub show_objects_sidebar: bool,
     /// The columns / filters / references sidebar of table tabs.
     pub show_table_panel: bool,
+    /// Toggled by F11.
+    pub show_top_bar: bool,
     pub table_panel_width: f32,
     pub show_sql_log: bool,
     pub settings: AppSettings,
@@ -210,9 +216,9 @@ impl NightDbApp {
                 nightdb_drivers::mongo_v8::set_managed_node_path(managed);
             }
         }
-        fonts::install(ctx);
         theme::setup(ctx);
         let settings = AppSettings::load();
+        fonts::apply(ctx, &settings.look);
         apply_current_theme(ctx, &settings);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -269,6 +275,7 @@ impl NightDbApp {
             sidebar_objects_side: false,
             show_objects_sidebar: true,
             show_table_panel: true,
+            show_top_bar: true,
             table_panel_width: 250.0,
             show_sql_log: false,
             settings,
@@ -360,7 +367,7 @@ impl NightDbApp {
             || self.settings_modal.open
             || self.mongo_vqb.open
             || self.mongo_copy_dlg.open
-            || self.mongo_copy_progress.active
+            || (self.mongo_copy_progress.active && !self.mongo_copy_progress.hidden)
             || self.mongo_doc_dlg.open
             || self.db_export_dlg.open
             || self.db_import_dlg.open

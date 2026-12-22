@@ -3563,6 +3563,7 @@ dependencies = [
  "typed-builder",
  "uuid",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -3752,30 +3753,34 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nightdb-app"
-version = "0.1.38"
+version = "0.1.43"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
  "egui_kittest",
+ "hex",
  "image",
  "nightdb-core",
  "nightdb-drivers",
  "pulldown-cmark",
+ "rand 0.8.8",
  "rfd",
  "rust-i18n",
  "serde",
  "serde_json",
+ "skrifa",
  "syntect",
  "tokio",
  "ureq",
  "wgpu",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
 [[package]]
 name = "nightdb-core"
-version = "0.1.38"
+version = "0.1.43"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3800,12 +3805,15 @@ dependencies = [
 
 [[package]]
 name = "nightdb-drivers"
-version = "0.1.38"
+version = "0.1.43"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "boa_ast",
  "boa_engine",
  "boa_gc",
+ "boa_interner",
+ "boa_parser",
  "bytes",
  "chrono",
  "flate2",
@@ -8217,6 +8225,35 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zstd"
+version = "0.11.2+zstd.1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20cc960326ece64f010d2d2107537f26dc589a6573a316bd5b1dba685fa5fde4"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "5.0.2+zstd.1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d2a5585e04f9eea4b2a3d1eca508c4dee9592a89ef6f450c11719da0726f4db"
+dependencies = [
+ "libc",
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

@@ -788,6 +788,20 @@ impl DbDriver for SqliteDriver {
         self.execute_script_with_tx(sql, max_rows, false).await
     }
 
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let sql = sql.to_string();
+        self.with_conn(move |conn| {
+            conn.execute_batch("PRAGMA query_only = ON;")?;
+            let results = run_script(conn, &sql, max_rows);
+            if unsafe { sqlite3_get_autocommit(conn.db) } == 0 {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            conn.execute_batch("PRAGMA query_only = OFF;")?;
+            results
+        })
+        .await
+    }
+
     async fn execute_script_with_tx(
         &self,
         sql: &str,

@@ -135,7 +135,29 @@ if (!isMainThread) {
     const userScriptFilename = path.join(process.cwd(), "nightdb_query.js");
     const userRequire = createRequire(userScriptFilename);
 
+    let execCount = 0;
+
+    // Sends the value of one top-level statement as its own result. Statements that did
+    // not touch the database are skipped, except for the last one.
+    function statementOutput(mark, isLast, value) {
+        if (value && typeof value === "object" && value.__nightdb_cursor && typeof value.toArray === "function") {
+            value = value.toArray();
+        }
+        if (value === undefined || (value && typeof value.then === "function")) return value;
+        if (execCount === mark && !(isLast && value !== null)) return value;
+        const serialized = JSON.stringify(value);
+        if (serialized !== undefined) {
+            bridgeCall({ type: "output", value: JSON.parse(serialized) });
+        }
+        return value;
+    }
+
     const sandbox = {
+        __ndb_mark() {
+            bridgeCall({ type: "mark" });
+            return execCount;
+        },
+        __ndb_out: statementOutput,
         require: userRequire,
         __filename: userScriptFilename,
         __dirname: process.cwd(),
@@ -179,6 +201,7 @@ if (!isMainThread) {
             debug: (...args) => sendLog(args),
         },
         __nightdb_exec(dbName, collName, op, argsJson) {
+            execCount++;
             const resp = bridgeCall({
                 type: "exec",
                 db: dbName || "",
@@ -342,7 +365,7 @@ if (!isMainThread) {
     (async () => {
         try {
             const script = compileUserScript(userScript);
-            let val = script.runInContext(context);
+            let val = script.runInContext(context, { displayErrors: false });
             if (
                 val &&
                 (typeof val === "object" || typeof val === "function") &&

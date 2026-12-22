@@ -2,6 +2,7 @@
 use std::time::Instant;
 
 use nightdb_core::changes::{RowChange, cascade_paths, preview_sql};
+use nightdb_core::driver::{DbError, DbResult};
 use nightdb_core::export::{ExportFormat, export};
 use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
 use nightdb_drivers::create_driver;
@@ -1062,6 +1063,7 @@ impl NightDbApp {
                         tab: id,
                         generation,
                         result,
+                        partial: Vec::new(),
                     }
                 });
             } else {
@@ -1083,6 +1085,7 @@ impl NightDbApp {
                             tab: id,
                             generation,
                             result: Err(e.to_string()),
+                            partial: Vec::new(),
                         },
                     }
                 });
@@ -1116,10 +1119,9 @@ impl NightDbApp {
                     drop(drivers_to_close);
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 }
-                let mut result = exec_driver
-                    .execute_script(&sql, MAX_QUERY_ROWS)
-                    .await
-                    .map_err(|e| e.to_string());
+                let (mut result, mut partial) = split_script_error(
+                    exec_driver.execute_script(&sql, MAX_QUERY_ROWS).await,
+                );
                 let max_retries = if had_local { 6 } else { 0 };
                 let mut attempt = 0;
                 while let Err(ref e) = result
@@ -1128,15 +1130,15 @@ impl NightDbApp {
                 {
                     attempt += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    result = exec_driver
-                        .execute_script(&sql, MAX_QUERY_ROWS)
-                        .await
-                        .map_err(|e| e.to_string());
+                    (result, partial) = split_script_error(
+                        exec_driver.execute_script(&sql, MAX_QUERY_ROWS).await,
+                    );
                 }
                 AppEvent::Script {
                     tab: id,
                     generation,
                     result,
+                    partial,
                 }
             });
         }
@@ -1248,30 +1250,35 @@ impl NightDbApp {
             .ok();
 
         self.spawn(async move {
-            let result = match driver
+            let (result, partial) = match driver
                 .as_any()
                 .and_then(|a| a.downcast_ref::<nightdb_drivers::mongo::MongoDriver>())
             {
                 Some(mongo_driver) => {
-                    mongo_driver
-                        .debug_js_script(
-                            &sql,
-                            MAX_QUERY_ROWS,
-                            initial_breakpoints,
-                            initial_watches,
-                            cmd_rx,
-                            evt_tx,
-                            aborted,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
+                    split_script_error(
+                        mongo_driver
+                            .debug_js_script(
+                                &sql,
+                                MAX_QUERY_ROWS,
+                                initial_breakpoints,
+                                initial_watches,
+                                cmd_rx,
+                                evt_tx,
+                                aborted,
+                            )
+                            .await,
+                    )
                 }
-                None => Err("MongoDB driver not available for debugging.".to_string()),
+                None => (
+                    Err("MongoDB driver not available for debugging.".to_string()),
+                    Vec::new(),
+                ),
             };
             AppEvent::Script {
                 tab: id,
                 generation,
                 result,
+                partial,
             }
         });
     }
@@ -1377,6 +1384,7 @@ impl NightDbApp {
                 tab: id,
                 generation,
                 result,
+                partial: Vec::new(),
             }
         });
     }
@@ -1494,7 +1502,8 @@ impl NightDbApp {
                     tab,
                     generation,
                     result,
-                } => self.script_done(tab, generation, result),
+                    partial,
+                } => self.script_done(tab, generation, result, partial),
                 AppEvent::MongoDebug {
                     tab,
                     generation,
@@ -1589,7 +1598,7 @@ impl NightDbApp {
                         if let Some(q) = self.query_mut(tab) {
                             q.tx_session = Some(tx);
                         }
-                        self.script_done(tab, generation, result);
+                        self.script_done(tab, generation, result, Vec::new());
                     } else {
                         self.rt.spawn(async move {
                             let _ = tx.rollback().await;
@@ -1692,6 +1701,14 @@ impl NightDbApp {
                             self.mongo_copy_progress.src_db, target.database
                         )
                     };
+                    // Nobody is looking at the dialog any more, so report by toast.
+                    if self.mongo_copy_progress.hidden {
+                        self.mongo_copy_progress.active = false;
+                        match &report {
+                            Ok(msg) => self.toast(false, format!("{desc}: {msg}")),
+                            Err(e) => self.toast(true, format!("{desc} failed: {e}")),
+                        }
+                    }
                     match &report {
                         Ok(msg) => {
                             self.log(&desc, 0, msg.clone(), false);
@@ -2316,7 +2333,13 @@ impl NightDbApp {
         }
     }
 
-    fn script_done(&mut self, id: u64, generation: u64, result: Result<Vec<QueryResult>, String>) {
+    fn script_done(
+        &mut self,
+        id: u64,
+        generation: u64,
+        result: Result<Vec<QueryResult>, String>,
+        partial: Vec<QueryResult>,
+    ) {
         if let Some(tab) = self.query_designer_mut(id) {
             if tab.generation != generation {
                 return;
@@ -2380,42 +2403,51 @@ impl NightDbApp {
             .take()
             .map_or(0, |t| t.elapsed().as_millis());
         let key = tab.target.key.clone();
-        let mut log = Vec::new();
+        let mut log: Vec<(String, u128, String, bool)> = Vec::new();
         let mut schema_changed = false;
         tab.results.clear();
         tab.console_logs.clear();
-        match result {
-            Ok(results) => {
-                for (i, mut r) in results.into_iter().enumerate() {
-                    let sql = r
-                        .executed_sql
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| tab.sql.clone());
-                    let logs = std::mem::take(&mut r.console_logs);
-                    if !logs.is_empty() {
-                        tab.console_logs.extend(logs);
-                    }
-                    let status = match r.affected_rows {
-                        Some(n) => format!("{n} rows affected"),
-                        None => format!("{} rows", r.rows.len()),
-                    };
-                    tab.messages.push((
-                        false,
-                        format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
-                    ));
-                    schema_changed |= changes_schema(&sql);
-                    log.push((sql, r.elapsed_ms, status, false));
-                    if !r.columns.is_empty() {
-                        tab.results.push(ResultSet::new(r));
-                    }
-                }
-                if !tab.console_logs.is_empty() {
-                    tab.messages.push((
-                        false,
-                        format!("Console: {} log entries", tab.console_logs.len()),
-                    ));
-                }
+        let (results, error) = match result {
+            Ok(results) => (results, None),
+            Err(e) => (partial, Some(e)),
+        };
+        // Keep a tab for an empty result so it lines up with its statement.
+        let several = results.len() > 1;
+        for (i, mut r) in results.into_iter().enumerate() {
+            let sql = r
+                .executed_sql
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tab.sql.clone());
+            let logs = std::mem::take(&mut r.console_logs);
+            if !logs.is_empty() {
+                tab.console_logs.extend(logs);
+            }
+            let status = match r.affected_rows {
+                Some(n) => format!("{n} rows affected"),
+                None => format!("{} rows", r.rows.len()),
+            };
+            tab.messages.push((
+                false,
+                format!("Statement {}: {status} ({} ms)", i + 1, r.elapsed_ms),
+            ));
+            schema_changed |= changes_schema(&sql);
+            // Results of one JS script share its source; record it in history once.
+            if log.last().is_none_or(|(last, ..)| *last != sql) {
+                log.push((sql, r.elapsed_ms, status, false));
+            }
+            if !r.columns.is_empty() || (several && r.mongo.is_some()) {
+                tab.results.push(ResultSet::new(r));
+            }
+        }
+        if !tab.console_logs.is_empty() {
+            tab.messages.push((
+                false,
+                format!("Console: {} log entries", tab.console_logs.len()),
+            ));
+        }
+        match error {
+            None => {
                 tab.messages.push((false, format!("Finished in {elapsed} ms")));
                 tab.active_result = if tab.results.is_empty() {
                     tab.results.len()
@@ -2423,9 +2455,11 @@ impl NightDbApp {
                     0
                 };
             }
-            Err(e) => {
+            Some(e) => {
                 tab.messages.push((true, e.clone()));
-                tab.active_result = 0;
+                // Open Messages so the error is not hidden behind partial results.
+                tab.active_result = tab.results.len() + tab.console_logs.len();
+                log.clear();
                 log.push((tab.sql.clone(), elapsed, e, true));
                 // Earlier statements of the script may have run.
                 schema_changed = changes_schema(&tab.sql);
@@ -2503,8 +2537,12 @@ impl NightDbApp {
         };
 
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tuning = std::sync::Arc::new(nightdb_drivers::mongo::MongoCopyTuning::new(
+            dlg.src_conn_id == dlg.dst_conn_id,
+        ));
         self.mongo_copy_progress = crate::mongo_copy_dialog::MongoCopyProgressState {
             active: true,
+            tuning: Some(tuning.clone()),
             is_database_copy: dlg.is_database_copy,
             src_db: src_db.clone(),
             dst_db: dst_db.clone(),
@@ -2516,6 +2554,7 @@ impl NightDbApp {
             finished: false,
             result: None,
             cancel_flag: cancel_flag.clone(),
+            ..Default::default()
         };
 
         let tx = self.tx.clone();
@@ -2538,6 +2577,7 @@ impl NightDbApp {
                             &dst_db,
                             &items,
                             conflict_mode,
+                            &tuning,
                             Some(&cancel_flag),
                             |progress| {
                                 let _ = tx.send(AppEvent::MongoCopyProgress(progress));
@@ -2564,6 +2604,7 @@ impl NightDbApp {
                                             docs_total: None,
                                             total_docs_copied: r.copied_docs,
                                             total_indexes_copied: r.copied_indexes,
+                                            server_side: true,
                                         },
                                     ));
                                     ctx.request_repaint();
@@ -3530,6 +3571,7 @@ impl NightDbApp {
     }
 
     pub fn open_mcp_tab(&mut self) {
+        self.settings.ensure_mcp_token();
         self.mcp.attention_requested = false;
         if let Some(existing_id) = self.tabs.iter().find_map(|t| match t {
             WorkspaceTab::Mcp(m) => Some(m.id),
@@ -3583,9 +3625,11 @@ impl NightDbApp {
             }
             self.toast(false, t!("mcp.server.stopped_toast").into_owned());
         } else {
+            self.settings.ensure_mcp_token();
             let runtime = crate::mcp_server::McpServerRuntime::start(
                 &self.rt,
                 self.settings.mcp_port,
+                self.settings.mcp_token.clone(),
                 self.settings.mcp_policy,
                 self.connections.clone(),
                 self.catalog.databases.clone(),
@@ -4058,5 +4102,16 @@ fn download_portable_node(
             .map_err(|e| format!("Failed to finalize node.exe: {e}"))?;
 
         Ok(target_path.to_path_buf())
+    }
+}
+
+/// Splits a script outcome into the UI result and what ran before a failure.
+fn split_script_error(
+    result: DbResult<Vec<QueryResult>>,
+) -> (Result<Vec<QueryResult>, String>, Vec<QueryResult>) {
+    match result {
+        Ok(results) => (Ok(results), Vec::new()),
+        Err(DbError::Script { message, results }) => (Err(message), results),
+        Err(e) => (Err(e.to_string()), Vec::new()),
     }
 }

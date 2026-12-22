@@ -309,6 +309,10 @@ impl DbDriver for SshTunneledDriver {
         self.ensure().await?.execute_script(sql, max_rows).await
     }
 
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        self.ensure().await?.execute_read_only(sql, max_rows).await
+    }
+
     async fn execute_script_with_tx(
         &self,
         sql: &str,

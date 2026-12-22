@@ -59,7 +59,24 @@ pub fn tokenize(sql: &str, kind: DbKind) -> Vec<(TokenKind, Range<usize>)> {
             i = sql[i..].find('\n').map_or(n, |p| i + p);
             TokenKind::Comment
         } else if c == b'/' && next == b'*' {
-            i = find(i + 2, "*/").unwrap_or(n);
+            // PostgreSQL and SQL Server nest block comments, the others end at the first `*/`.
+            if matches!(kind, DbKind::Postgres | DbKind::Mssql) {
+                let mut depth = 1usize;
+                i += 2;
+                while i < n && depth > 0 {
+                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i = find(i + 2, "*/").unwrap_or(n);
+            }
             TokenKind::Comment
         } else if c == b'\'' || c == b'"' || c == b'`' || (c == b'[' && matches!(kind, DbKind::Sqlite | DbKind::Mssql)) {
             let close = if c == b'[' { b']' } else { c };

@@ -582,6 +582,19 @@ impl DbDriver for PostgresDriver {
         self.execute_script_with_tx(sql, max_rows, false).await
     }
 
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+        let client = self.connect().await?;
+        self.track(&client);
+        // The first query fixes the mode, so the script cannot switch it back to read-write.
+        client
+            .batch_execute("BEGIN READ ONLY; SELECT 1")
+            .await
+            .map_err(pg_error)?;
+        let results = self.script(&client, sql, max_rows).await;
+        let _ = client.batch_execute("ROLLBACK").await;
+        results
+    }
+
     async fn execute_script_with_tx(
         &self,
         sql: &str,

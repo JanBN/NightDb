@@ -1,4 +1,4 @@
-//! SQL editor: syntax highlighting, line numbers and completion.
+//! SQL editor: syntax highlighting, line numbers, completion and search.
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
@@ -10,22 +10,22 @@ use nightdb_core::mongo::mongo_complete;
 use nightdb_core::mongo_debug::DebugVar;
 use nightdb_core::sql::{KEYWORDS, TokenKind, tokenize};
 
+use crate::editor_keys;
+use crate::editor_find::{self, Find, occurrences, selection_needle};
+use crate::mongo_doc_dialog::highlight_ranges;
+use crate::fonts;
 use crate::theme::{Palette, Radius, TextSize};
 
 const MAX_SUGGESTIONS: usize = 30;
 /// Highlighting is skipped for scripts too large to re-tokenize every frame.
 const HIGHLIGHT_LIMIT: usize = 200_000;
 
-fn font() -> FontId {
-    FontId::monospace(TextSize::MD)
-}
-
 pub fn highlight(text: &str, kind: DbKind, p: Palette) -> LayoutJob {
     let mut job = LayoutJob::default();
     let format = |color: Color32| TextFormat {
-        font_id: font(),
+        font_id: fonts::editor(),
         color,
-        line_height: Some(TextSize::MD * 1.55),
+        line_height: Some(fonts::editor_line_height()),
         ..Default::default()
     };
     if text.len() > HIGHLIGHT_LIMIT {
@@ -94,10 +94,10 @@ fn is_mongo_keyword(ident: &str) -> bool {
 
 fn highlight_mongo(text: &str, p: Palette, job: &mut LayoutJob) {
     let format = |color: Color32, italics: bool| TextFormat {
-        font_id: font(),
+        font_id: fonts::editor(),
         color,
         italics,
-        line_height: Some(TextSize::MD * 1.55),
+        line_height: Some(fonts::editor_line_height()),
         ..Default::default()
     };
     let bytes = text.as_bytes();
@@ -527,6 +527,11 @@ pub fn sql_editor_with_debug(
     let focused = ui.memory(|m| m.has_focus(id));
     let mut accept = None;
     let mut explicit = false;
+    // Before the completion keys, which would swallow Alt+arrows.
+    let edited = focused && editor_keys::handle(ui, id, sql, kind, completion.open);
+    if edited {
+        completion.open = false;
+    }
     if focused {
         if completion.open {
             let count = completion.items.len();
@@ -567,13 +572,63 @@ pub fn sql_editor_with_debug(
         completion.open = false;
     }
 
+    let find_id = id.with("find");
+    let mut find: Find = ui.data_mut(|d| d.get_temp(find_id)).unwrap_or_default();
+    // Ctrl+Shift+F belongs to the sidebar search.
+    if focused || editor_find::input_has_focus(ui, id) {
+        let pressed = |key| ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::COMMAND, key));
+        let replace = pressed(Key::H);
+        if pressed(Key::F) || replace {
+            find.replacing = replace;
+            find.show(ui, id, sql);
+            completion.open = false;
+        }
+    }
+    if find.open {
+        let area = ui.available_rect_before_wrap();
+        find.bar(ui, id, area, sql, focused);
+    }
+
+    // Mark what else reads the same as the selection.
+    let needle: Option<String> = egui::TextEdit::load_state(ui.ctx(), id)
+        .filter(|_| focused && fonts::highlight_occurrences())
+        .and_then(|s| s.cursor.char_range())
+        .and_then(|range| selection_needle(sql, range).map(str::to_string));
+
+    let caret = egui::TextEdit::load_state(ui.ctx(), id)
+        .filter(|_| focused)
+        .and_then(|s| s.cursor.char_range())
+        .map(|range| range.primary.index.0);
+    let brackets = caret.and_then(|at| editor_keys::bracket_pair(sql, at, kind));
+
     let has_debug_gutter = debug_info.is_some();
     let line_count = sql.split('\n').count();
-    let gutter_w = line_count.to_string().len().max(2) as f32 * 8.0
-        + if has_debug_gutter { 34.0 } else { 20.0 };
+    // Breakpoints live in the gutter, so the debugger keeps it.
+    let line_numbers = fonts::line_numbers();
+    let digit_w = fonts::editor().size * 0.62;
+    let gutter_w = if !line_numbers && !has_debug_gutter {
+        0.0
+    } else {
+        line_count.to_string().len().max(2) as f32 * digit_w
+            + if has_debug_gutter { 34.0 } else { 20.0 }
+    };
     let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
         let mut job = highlight(text.as_str(), kind, p);
         job.wrap.max_width = f32::INFINITY;
+        let tint = |c: Color32, alpha: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha);
+        if let Some(pair) = &brackets {
+            let mark = tint(p.accent, 75);
+            highlight_ranges(&mut job, pair, 0, mark, mark);
+        }
+        if let Some(needle) = &needle {
+            let ranges = occurrences(text.as_str(), needle, false);
+            let weak = tint(p.text_dim, 55);
+            highlight_ranges(&mut job, &ranges, 0, weak, weak);
+        }
+        if find.open {
+            let ranges = occurrences(text.as_str(), &find.query, true);
+            highlight_ranges(&mut job, &ranges, find.current, tint(p.modified, 140), tint(p.modified, 55));
+        }
         ui.fonts_mut(|f| f.layout_job(job))
     };
 
@@ -663,13 +718,15 @@ pub fn sql_editor_with_debug(
                             }
                         }
 
-                        ui.painter().text(
-                            pos2(left + gutter_w - 10.0, row_y),
-                            Align2::RIGHT_CENTER,
-                            line.to_string(),
-                            FontId::monospace(TextSize::XS),
-                            p.text_dim,
-                        );
+                        if gutter_w > 0.0 {
+                            ui.painter().text(
+                                pos2(left + gutter_w - 10.0, row_y),
+                                Align2::RIGHT_CENTER,
+                                line.to_string(),
+                                FontId::monospace(fonts::editor().size - 2.0),
+                                p.text_dim,
+                            );
+                        }
 
                         // JetBrains-style inline gray variable values at end of executed lines.
                         if let Some(ref dbg) = debug_info
@@ -863,9 +920,33 @@ pub fn sql_editor_with_debug(
                     }
                 });
 
+                if find.open
+                    && find.jump
+                    && let Some(&(start, _)) = occurrences(sql, &find.query, true).get(find.current)
+                {
+                    let caret = galley.pos_from_cursor(CCursor::new(sql[..start].chars().count()));
+                    ui.scroll_to_rect(caret.translate(origin.to_vec2()), Some(egui::Align::Center));
+                }
+                // The marks were laid out from last frame's selection.
+                let marked = output
+                    .cursor_range
+                    .filter(|_| output.response.has_focus())
+                    .and_then(|range| selection_needle(sql, range));
+                let caret_now = output
+                    .cursor_range
+                    .filter(|_| output.response.has_focus())
+                    .map(|range| range.primary.index.0);
+                if marked != needle.as_deref() || caret_now != caret {
+                    ui.ctx().request_repaint();
+                }
+
                 let Some(range) = output.cursor_range else {
                     return;
                 };
+                if edited {
+                    let caret = galley.pos_from_cursor(range.primary);
+                    ui.scroll_to_rect(caret.translate(origin.to_vec2()), None);
+                }
                 let (a, b) = (range.primary.index.0, range.secondary.index.0);
                 selection = Some((a.min(b), a.max(b)));
                 if toggle_bp_key && has_debug_gutter {
@@ -879,7 +960,7 @@ pub fn sql_editor_with_debug(
                         matches!(e, egui::Event::Text(t) if t.chars().all(|c| is_word(c) || c == '.' || c == '$'))
                     }) || i.key_pressed(Key::Backspace) && completion.open
                 });
-                if (typed || explicit) && a == b {
+                if (typed || explicit) && a == b && output.response.has_focus() {
                     match suggest(sql, a, schema, kind, explicit) {
                         Some((replace, items)) => {
                             completion.replace = replace;
@@ -900,6 +981,8 @@ pub fn sql_editor_with_debug(
                 }
             });
         });
+    find.jump = false;
+    ui.data_mut(|d| d.insert_temp(find_id, find));
     EditorOutput {
         selection,
         toggled_breakpoint,
@@ -998,7 +1081,7 @@ fn popup(ui: &mut Ui, id: Id, at: egui::Pos2, completion: &mut Completion) {
                                 pos2(rect.left() + 8.0, rect.center().y),
                                 Align2::LEFT_CENTER,
                                 &item.insert,
-                                font(),
+                                fonts::editor(),
                                 p.text,
                             );
                             ui.painter().text(

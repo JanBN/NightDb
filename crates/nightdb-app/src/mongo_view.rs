@@ -1241,6 +1241,9 @@ fn layout_header_cells(
     total_w
 }
 
+/// Line height of the columns tree.
+const COL_ROW_H: f32 = 22.0;
+
 fn show_table_mode(
     ui: &mut Ui,
     col_tree: &[ColNode],
@@ -1363,10 +1366,12 @@ fn show_table_mode(
             &mut tree_rows,
         );
 
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = COL_ROW_H;
         egui::ScrollArea::vertical()
             .id_salt(ui.scope_id().with("mongo-cols-list"))
             .auto_shrink([false, false])
-            .show_rows(ui, 22.0, tree_rows.len(), |ui, range| {
+            .show_rows(ui, COL_ROW_H, tree_rows.len(), |ui, range| {
                 for idx in range {
                     let row = &tree_rows[idx];
                     let node = row.node;
@@ -1382,8 +1387,30 @@ fn show_table_mode(
                     let all_desc_visible = visible_desc == desc_leaves.len();
                     let partial_desc = visible_desc > 0 && visible_desc < desc_leaves.len();
 
-                    ui.horizontal(|ui| {
-                        ui.add_space(row.depth as f32 * 14.0);
+                    // The whole line is one target; the chevron and checkbox sit on top of it.
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), COL_ROW_H),
+                        Sense::click(),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &node.name)
+                    });
+                    if is_focused {
+                        ui.painter().rect_filled(rect, Radius::SM, p.selected);
+                    } else if ui.rect_contains_pointer(rect) {
+                        ui.painter().rect_filled(rect, Radius::SM, p.hover);
+                    }
+
+                    let mut line = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(&node.path_key)
+                            .max_rect(rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    {
+                        let ui = &mut line;
+                        ui.spacing_mut().item_spacing.x = Space::XS;
+                        ui.add_space(Space::XS + row.depth as f32 * 14.0);
                         if has_children {
                             let is_collapsed =
                                 needle.is_empty() && state.collapsed_col_nodes.contains(&node.path_key);
@@ -1433,25 +1460,33 @@ fn show_table_mode(
                         } else {
                             node.name.clone()
                         };
-                        let text = RichText::new(label_str).size(TextSize::SM).color(
-                            if is_focused {
-                                p.accent
-                            } else if visible_desc > 0 {
-                                p.text
-                            } else {
-                                p.text_dim
-                            },
-                        );
-                        if ui.selectable_label(is_focused, text).clicked() {
-                            for l in &desc_leaves {
-                                state.hidden_columns.remove(&l.path_key);
-                            }
-                            if let Some(first_leaf) = desc_leaves.first() {
-                                state.focused_column = Some(first_leaf.path_key.clone());
-                                jump_to_col = Some(first_leaf.path_key.clone());
-                            }
+                        let color = if is_focused {
+                            p.accent
+                        } else if visible_desc > 0 {
+                            p.text
+                        } else {
+                            p.text_dim
+                        };
+                        let text_rect = ui.available_rect_before_wrap();
+                        ui.painter()
+                            .with_clip_rect(text_rect.intersect(ui.clip_rect()))
+                            .text(
+                                pos2(text_rect.left(), rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label_str,
+                                egui::FontId::proportional(TextSize::SM),
+                                color,
+                            );
+                    }
+                    if response.clicked() {
+                        for l in &desc_leaves {
+                            state.hidden_columns.remove(&l.path_key);
                         }
-                    });
+                        if let Some(first_leaf) = desc_leaves.first() {
+                            state.focused_column = Some(first_leaf.path_key.clone());
+                            jump_to_col = Some(first_leaf.path_key.clone());
+                        }
+                    }
                 }
             });
     });

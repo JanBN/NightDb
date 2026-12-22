@@ -38,6 +38,8 @@ pub struct WorkspaceSnapshot {
     pub show_objects_sidebar: bool,
     pub show_table_panel: bool,
     pub show_sql_log: bool,
+    /// Top bar visibility, toggled by F11.
+    pub show_top_bar: bool,
     pub inspector_open: bool,
     pub sidebar_split_ratio: f32,
     pub sidebar_connections_open: bool,
@@ -107,6 +109,7 @@ impl Default for WorkspaceSnapshot {
             show_objects_sidebar: true,
             show_table_panel: true,
             show_sql_log: false,
+            show_top_bar: true,
             inspector_open: false,
             sidebar_split_ratio: 0.42,
             sidebar_connections_open: true,
@@ -330,6 +333,7 @@ impl NightDbApp {
             show_objects_sidebar: self.show_objects_sidebar,
             show_table_panel: self.show_table_panel,
             show_sql_log: self.show_sql_log,
+            show_top_bar: self.show_top_bar,
             inspector_open: self.inspector.open,
             sidebar_split_ratio: self.sidebar.split_ratio(),
             sidebar_connections_open: self.sidebar.connections_open,
@@ -373,6 +377,7 @@ impl NightDbApp {
         self.show_objects_sidebar = snapshot.show_objects_sidebar;
         self.show_table_panel = snapshot.show_table_panel;
         self.show_sql_log = snapshot.show_sql_log;
+        self.show_top_bar = snapshot.show_top_bar;
         self.inspector.open = snapshot.inspector_open;
         self.sidebar.connections_open = snapshot.sidebar_connections_open;
         self.sidebar.objects_open = snapshot.sidebar_objects_open;
@@ -718,6 +723,7 @@ mod tests {
             show_objects_sidebar: false,
             show_table_panel: false,
             show_sql_log: true,
+            show_top_bar: false,
             inspector_open: true,
             sidebar_split_ratio: 0.5,
             sidebar_connections_open: true,
@@ -744,6 +750,7 @@ mod tests {
         assert!(parsed.sidebar_objects_side);
         assert!(!parsed.show_objects_sidebar);
         assert!(parsed.show_sql_log);
+        assert!(!parsed.show_top_bar);
         assert!(parsed.inspector_open);
         assert_eq!(parsed.conn_search, "avecz plann");
         assert_eq!(parsed.object_search, "state");

@@ -18,7 +18,7 @@ use crate::grid::GridModel;
 use crate::query_designer_view::{self, QueryDesignerAction};
 use crate::query_view::{self, QueryAction};
 use crate::quick_open::{self, Pick, QuickOpen};
-use crate::settings::{render_connection_organizer_modal, render_settings_modal};
+use crate::settings::render_connection_organizer_modal;
 use crate::sidebar::{self, SidebarAction};
 use crate::state::*;
 use crate::table_view::{self, TableAction};
@@ -83,9 +83,11 @@ impl NightDbApp {
                 (bar(p, 10, 3), p.text, p.text_dim, false)
             };
 
-        egui::Panel::top("top-bar")
-            .frame(bar(p, 10, 7))
-            .show(ui, |ui| self.top_bar(ui));
+        if self.show_top_bar {
+            egui::Panel::top("top-bar")
+                .frame(bar(p, 10, 7))
+                .show(ui, |ui| self.top_bar(ui));
+        }
         egui::Panel::bottom("status-bar")
             .frame(status_frame)
             .show(ui, |ui| {
@@ -445,6 +447,7 @@ impl NightDbApp {
         if wheel_steps != 0.0 {
             let next = (self.settings.ui_scale + wheel_steps * 0.005).clamp(0.80, 1.50);
             self.settings.set_ui_scale(next);
+            self.settings_modal.set_ui_scale(self.settings.ui_scale);
             ctx.set_zoom_factor(self.settings.ui_scale);
         }
     }
@@ -660,13 +663,23 @@ impl NightDbApp {
             self.command_palette = Some(CommandPalette::default());
             return;
         }
-        if pressed(Modifiers::COMMAND, Key::K) {
+        // Ctrl+Shift+K deletes lines in the editor.
+        if !ctx.input(|i| i.modifiers.shift) && pressed(Modifiers::COMMAND, Key::K) {
             self.chord_k_until = Some(Instant::now() + Duration::from_secs(3));
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
         if pressed(Modifiers::COMMAND, Key::P) {
             self.quick_open = Some(QuickOpen::default());
+        }
+        // A paused debugger owns F11 (Step Into / Step Out).
+        let debug_paused = self.active_tab.is_some_and(|id| {
+            self.tabs.iter().any(|t| {
+                matches!(t, WorkspaceTab::Query(q) if q.id == id && q.mongo_debug.paused.is_some())
+            })
+        });
+        if !debug_paused && pressed(Modifiers::NONE, Key::F11) {
+            self.show_top_bar = !self.show_top_bar;
         }
         if pressed(Modifiers::COMMAND, Key::Num1) {
             self.show_sidebar = !self.show_sidebar;
@@ -1364,6 +1377,7 @@ impl NightDbApp {
                         ui,
                         &mut self.mcp,
                         self.settings.mcp_port,
+                        &self.settings.mcp_token,
                         self.settings.mcp_policy,
                         &self.connections,
                     )
@@ -3874,16 +3888,7 @@ impl NightDbApp {
                 None => {}
             }
         }
-        let mut open_themes = false;
-        render_settings_modal(
-            ctx,
-            &mut self.settings_modal,
-            &mut self.settings,
-            &mut open_themes,
-        );
-        if open_themes {
-            self.theme_browser.open = true;
-        }
+        self.settings_window(ctx);
         if render_connection_organizer_modal(
             ctx,
             &mut self.settings_modal.open_organizer,

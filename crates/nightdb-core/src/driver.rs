@@ -17,6 +17,12 @@ pub enum DbError {
     Filter(String),
     #[error("Unsupported operation: {0}")]
     Unsupported(String),
+    /// A script failed part way; `results` holds what ran before the failure.
+    #[error("{message}")]
+    Script {
+        message: String,
+        results: Vec<QueryResult>,
+    },
 }
 
 pub type DbResult<T> = Result<T, DbError>;
@@ -54,6 +60,12 @@ pub trait DbDriver: Send + Sync {
         use_transaction: bool,
     ) -> DbResult<Vec<QueryResult>> {
         let _ = use_transaction;
+        self.execute_script(sql, max_rows).await
+    }
+
+    /// Runs a script known to be a read, with the database itself refusing or undoing
+    /// writes where the engine can.
+    async fn execute_read_only(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
         self.execute_script(sql, max_rows).await
     }
 

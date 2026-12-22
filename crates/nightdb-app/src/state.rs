@@ -94,6 +94,8 @@ pub enum AppEvent {
         tab: u64,
         generation: u64,
         result: Result<Vec<QueryResult>, String>,
+        /// Results of the statements that ran before `result` failed.
+        partial: Vec<QueryResult>,
     },
     TxStarted {
         tab: u64,

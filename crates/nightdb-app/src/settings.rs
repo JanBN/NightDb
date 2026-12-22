@@ -1,5 +1,5 @@
-//! Persistent user settings (%APPDATA%\NightDB\settings.json) and Settings modal.
-use crate::fonts::semibold;
+//! Persistent user settings (%APPDATA%\NightDB\settings.json) and the connection organizer.
+use crate::fonts::{Appearance, semibold};
 use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode, apply_palettes};
 use crate::vscode_theme::{load_theme_by_id, themes_dir};
 use crate::widgets::{self, Pointer as _};
@@ -118,7 +118,7 @@ pub struct ConnectionGroupMeta {
     pub notes: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionViewSettings {
     pub group_by: ConnectionGroupBy,
@@ -200,18 +200,21 @@ impl ConnectionViewSettings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme_mode: ThemeMode,
     pub light_theme_id: String,
     pub dark_theme_id: String,
     pub ui_scale: f32,
+    pub look: Appearance,
     pub connection_view: ConnectionViewSettings,
     pub mongo_view_mode: String,
     pub mongo_page_size: usize,
     pub mcp_port: u16,
     pub mcp_policy: McpApprovalPolicy,
+    /// Secret an MCP client has to send; empty until the MCP tab or server is first used.
+    pub mcp_token: String,
 }
 
 impl Default for AppSettings {
@@ -221,11 +224,13 @@ impl Default for AppSettings {
             light_theme_id: "builtin:light".to_string(),
             dark_theme_id: "builtin:dark".to_string(),
             ui_scale: 1.0,
+            look: Appearance::default(),
             connection_view: ConnectionViewSettings::default(),
             mongo_view_mode: "tree".to_string(),
             mongo_page_size: 50,
             mcp_port: 5242,
             mcp_policy: McpApprovalPolicy::RequireAll,
+            mcp_token: String::new(),
         }
     }
 }
@@ -255,6 +260,14 @@ impl AppSettings {
         }
     }
 
+    pub fn ensure_mcp_token(&mut self) {
+        if self.mcp_token.is_empty() {
+            use rand::Rng;
+            self.mcp_token = hex::encode(rand::thread_rng().r#gen::<[u8; 24]>());
+            self.save();
+        }
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
         self.save();
@@ -277,12 +290,6 @@ impl AppSettings {
     }
 }
 
-#[derive(Default)]
-pub struct SettingsModal {
-    pub open: bool,
-    pub open_organizer: bool,
-}
-
 pub fn apply_current_theme(ctx: &egui::Context, settings: &AppSettings) {
     let dir = themes_dir().unwrap_or_default();
     let light = load_theme_by_id(&dir, &settings.light_theme_id)
@@ -294,149 +301,6 @@ pub fn apply_current_theme(ctx: &egui::Context, settings: &AppSettings) {
     apply_palettes(ctx, light.palette, dark.palette);
     ctx.set_theme(settings.theme_mode.to_preference());
     ctx.set_zoom_factor(settings.ui_scale.clamp(0.80, 1.50));
-}
-
-pub fn render_settings_modal(
-    ctx: &egui::Context,
-    modal: &mut SettingsModal,
-    settings: &mut AppSettings,
-    open_themes_store: &mut bool,
-) {
-    if !modal.open {
-        return;
-    }
-
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-        modal.open = false;
-        return;
-    }
-
-    let p = Palette::for_ctx(ctx);
-
-    let rect = ctx.content_rect();
-    egui::Area::new(Id::unique("settings-backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            let r = ui.allocate_response(rect.size(), egui::Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
-            if r.clicked() {
-                modal.open = false;
-            }
-        });
-
-    let mut open = modal.open;
-    egui::Window::new("Settings")
-        .id(Id::unique("settings-window"))
-        .order(egui::Order::Foreground)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(520.0, 470.0))
-        .show(ctx, |ui| {
-            section_card(ui, &p, "APPEARANCE", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Theme Mode");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        for mode in ThemeMode::ALL.into_iter().rev() {
-                            let active = settings.theme_mode == mode;
-                            if segmented_button(ui, &p, mode.label(), active).clicked() {
-                                settings.set_theme_mode(mode);
-                                apply_current_theme(ctx, settings);
-                            }
-                        }
-                    });
-                });
-                ui.add_space(Space::XS);
-                ui.horizontal(|ui| {
-                    ui.label("Color Themes");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Open Themes & Open VSX Store…").pointer().clicked() {
-                            *open_themes_store = true;
-                            modal.open = false;
-                        }
-                    });
-                });
-                ui.add_space(Space::XS);
-                ui.horizontal(|ui| {
-                    ui.label("UI Scale");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut scale = settings.ui_scale;
-                        if (scale - 1.0).abs() > 0.001 && ui.small_button("Reset").clicked() {
-                            scale = 1.0;
-                        }
-                        if widgets::icon_button_bordered(ui, widgets::Icon::Plus, "Zoom in", 20.0)
-                            .clicked()
-                        {
-                            scale = (scale + 0.05).min(1.50);
-                        }
-                        let pct = (scale * 200.0).round() / 2.0;
-                        let label = if pct.fract().abs() < 0.01 {
-                            format!("{pct:.0}%")
-                        } else {
-                            format!("{pct:.1}%")
-                        };
-                        ui.label(RichText::new(label).monospace().color(p.text));
-                        if widgets::icon_button_bordered(ui, widgets::Icon::Minus, "Zoom out", 20.0)
-                            .clicked()
-                        {
-                            scale = (scale - 0.05).max(0.80);
-                        }
-                        let slider = egui::Slider::new(&mut scale, 0.80..=1.50)
-                            .step_by(0.005)
-                            .show_value(false);
-                        ui.add_sized(vec2(120.0, 18.0), slider);
-                        if (scale - settings.ui_scale).abs() > 0.001 {
-                            settings.set_ui_scale(scale);
-                            apply_current_theme(ctx, settings);
-                        }
-                    });
-                });
-            });
-
-            ui.add_space(Space::MD);
-            section_card(ui, &p, "CONNECTIONS SIDEBAR", |ui| {
-                ui.horizontal(|ui| {
-                    let levels = settings.connection_view.effective_levels();
-                    let summary = if levels.is_empty() {
-                        "Flat list".to_string()
-                    } else {
-                        levels
-                            .iter()
-                            .map(|l| l.short_label())
-                            .collect::<Vec<_>>()
-                            .join(" → ")
-                    };
-                    ui.label(format!("Grouping: {summary}"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Organize & Group…").pointer().clicked() {
-                            modal.open_organizer = true;
-                            modal.open = false;
-                        }
-                    });
-                });
-            });
-
-            ui.add_space(Space::MD);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(concat!("NightDB v", env!("CARGO_PKG_VERSION")))
-                        .font(FontId::proportional(TextSize::XS))
-                        .color(p.text_dim),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        modal.open = false;
-                    }
-                });
-            });
-        });
-
-    if !open {
-        modal.open = false;
-    }
 }
 
 /// Modal dialog for configuring multi-level connection grouping, sorting, and filtering.

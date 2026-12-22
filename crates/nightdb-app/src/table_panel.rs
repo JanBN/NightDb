@@ -8,7 +8,7 @@ use crate::theme::{FILTER_ACTIVE, Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon};
 
 const HEADER_H: f32 = 28.0;
-const ROW_H: f32 = 24.0;
+const ROW_H: f32 = 22.0;
 
 pub struct TablePanel {
     pub columns_open: bool,
@@ -272,11 +272,18 @@ fn column_row(
         .iter()
         .any(|f| f.from_column == name);
     let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_H));
+    // The whole line selects and drags; the checkbox and filter button sit on top of it.
+    let response = ui.interact(row, ui.scope_id().with(("col-row", col)), Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     if tab.grid.is_picked(col) {
         ui.painter().rect_filled(row, Radius::SM, p.selected);
+    } else if state.drag.is_none() && ui.rect_contains_pointer(row) {
+        ui.painter().rect_filled(row, Radius::SM, p.hover);
     }
     ui.horizontal(|ui| {
         ui.set_height(ROW_H);
+        // Selectable text would swallow the clicks meant for the row.
+        ui.style_mut().interaction.selectable_labels = false;
         let mut shown = !tab.grid.hidden.get(col).copied().unwrap_or(false);
         if ui.checkbox(&mut shown, "").changed() {
             let targets = tab.grid.targets(col, list);
@@ -299,12 +306,10 @@ fn column_row(
                     .size(TextSize::XS)
                     .color(p.text_dim),
             );
-            // The rest of the row is the handle for selecting and dragging.
-            let (rect, response) = ui.allocate_exact_size(
+            let (rect, _) = ui.allocate_exact_size(
                 vec2(ui.available_width().max(0.0), ROW_H),
-                Sense::click_and_drag(),
+                Sense::hover(),
             );
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
             let color = if shown { p.text } else { p.text_dim };
             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
                 pos2(rect.left(), rect.center().y),
@@ -313,46 +318,47 @@ fn column_row(
                 FontId::proportional(TextSize::SM),
                 color,
             );
-            if response.clicked() {
-                let m = ui.input(|i| i.modifiers);
-                if m.command || m.shift {
-                    tab.grid.pick(col, m.command, m.shift, list);
-                } else {
-                    tab.grid.pick_only(col);
-                    if shown {
-                        tab.grid.reveal_column(col);
-                    }
-                }
-            }
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                if !tab.grid.is_picked(col) {
-                    tab.grid.pick_only(col);
-                }
-                state.drag = Some(col);
-            }
-            if response.secondary_clicked() && !tab.grid.is_picked(col) {
-                tab.grid.pick_only(col);
-            }
-            response.context_menu(|ui| {
-                let targets = tab.grid.targets(col, list);
-                let count = match targets.len() {
-                    1 => "column".to_string(),
-                    n => format!("{n} columns"),
-                };
-                for (verb, hidden) in [("Show", false), ("Hide", true)] {
-                    if ui.button(format!("{verb} {count}")).clicked() {
-                        tab.grid.set_hidden(&targets, hidden);
-                        ui.close();
-                    }
-                }
-            });
-            if state.drag.is_none() {
-                response.on_hover_text(
-                    "Click: scroll to column · Ctrl/Shift+click: select · Drag: move",
-                );
-            }
         });
     });
+    let shown = !tab.grid.hidden.get(col).copied().unwrap_or(false);
+    if response.clicked() {
+        let m = ui.input(|i| i.modifiers);
+        if m.command || m.shift {
+            tab.grid.pick(col, m.command, m.shift, list);
+        } else {
+            tab.grid.pick_only(col);
+            if shown {
+                tab.grid.reveal_column(col);
+            }
+        }
+    }
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if !tab.grid.is_picked(col) {
+            tab.grid.pick_only(col);
+        }
+        state.drag = Some(col);
+    }
+    if response.secondary_clicked() && !tab.grid.is_picked(col) {
+        tab.grid.pick_only(col);
+    }
+    response.context_menu(|ui| {
+        let targets = tab.grid.targets(col, list);
+        let count = match targets.len() {
+            1 => "column".to_string(),
+            n => format!("{n} columns"),
+        };
+        for (verb, hidden) in [("Show", false), ("Hide", true)] {
+            if ui.button(format!("{verb} {count}")).clicked() {
+                tab.grid.set_hidden(&targets, hidden);
+                ui.close();
+            }
+        }
+    });
+    if state.drag.is_none() {
+        response.on_hover_text(
+            "Click: scroll to column · Ctrl/Shift+click: select · Drag: move",
+        );
+    }
     row
 }
 
