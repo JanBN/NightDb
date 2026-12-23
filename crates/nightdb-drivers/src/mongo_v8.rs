@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use mongodb::Client;
-use nightdb_core::driver::{DbError, DbResult};
+use nightdb_core::driver::{DbError, DbResult, ScriptProgress, ScriptProgressSink};
 use nightdb_core::mongo::MongoValue;
 use nightdb_core::mongo_debug::{
     DebugCommand, DebugEvent, DebugFrame, DebugPausedState, DebugScope, DebugScopeKind, DebugVar,
@@ -140,6 +140,10 @@ struct BridgeContext {
     final_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
     statements: Arc<Mutex<Vec<JsStatementOutput>>>,
     debug_tx: Option<mpsc::Sender<DebugEvent>>,
+    /// Receives logs and statement results as they happen, when the caller streams them.
+    progress: Option<ScriptProgressSink>,
+    /// Source of the user's script, recorded on each streamed statement result.
+    executed_sql: Option<String>,
 }
 
 fn spawn_bridge_server(ctx: BridgeContext) -> DbResult<(u16, Arc<AtomicBool>)> {
@@ -192,6 +196,9 @@ fn spawn_bridge_server(ctx: BridgeContext) -> DbResult<(u16, Arc<AtomicBool>)> {
                             .to_string();
                         if let Ok(mut g) = ctx.logs.lock() {
                             g.push(text.clone());
+                        }
+                        if let Some(progress) = &ctx.progress {
+                            progress(ScriptProgress::Log(text.clone()));
                         }
                         if let Some(tx) = &ctx.debug_tx {
                             let _ = tx.send(DebugEvent::ConsoleLog(text));
@@ -255,12 +262,22 @@ fn spawn_bridge_server(ctx: BridgeContext) -> DbResult<(u16, Arc<AtomicBool>)> {
                             let writes = g.get(mark.0..).filter(|w| !w.is_empty())?;
                             Some(writes.iter().map(|w| w.affected).sum())
                         });
+                        let statement = JsStatementOutput {
+                            value: req.get("value").cloned().unwrap_or_default(),
+                            affected_rows,
+                            elapsed_ms: mark.1.elapsed().as_millis(),
+                        };
+                        if let Some(progress) = &ctx.progress {
+                            let result = crate::mongo::statement_result(
+                                statement.clone(),
+                                ctx.executed_sql.clone(),
+                                ctx.max_rows,
+                                mark.1,
+                            );
+                            progress(ScriptProgress::Result(result));
+                        }
                         if let Ok(mut g) = ctx.statements.lock() {
-                            g.push(JsStatementOutput {
-                                value: req.get("value").cloned().unwrap_or_default(),
-                                affected_rows,
-                                elapsed_ms: mark.1.elapsed().as_millis(),
-                            });
+                            g.push(statement);
                         }
                         serde_json::json!({ "ok": true })
                     }
@@ -365,13 +382,27 @@ fn prepare_script(script: &str) -> (String, bool) {
     }
 }
 
-/// Runs a MongoDB JS script in V8 (Node.js) without debugging.
+/// Runs a MongoDB JS script in V8 (Node.js) without streaming.
+#[cfg(test)]
 pub(crate) fn run_v8_mongo_script(
     client: Option<&Client>,
     db_name: &str,
     handle: &tokio::runtime::Handle,
     script: &str,
     max_rows: usize,
+) -> DbResult<JsScriptOutput> {
+    run_v8_mongo_script_streaming(client, db_name, handle, script, max_rows, None)
+}
+
+/// Like [`run_v8_mongo_script`], but reports console lines and statement results through
+/// `progress` while the script runs.
+pub(crate) fn run_v8_mongo_script_streaming(
+    client: Option<&Client>,
+    db_name: &str,
+    handle: &tokio::runtime::Handle,
+    script: &str,
+    max_rows: usize,
+    progress: Option<ScriptProgressSink>,
 ) -> DbResult<JsScriptOutput> {
     let node_bin = find_node_binary()
         .ok_or_else(|| DbError::Query("Node.js (V8) binary not found on this system".into()))?;
@@ -394,6 +425,8 @@ pub(crate) fn run_v8_mongo_script(
         final_result: final_result.clone(),
         statements: statements.clone(),
         debug_tx: None,
+        progress,
+        executed_sql: Some(script.trim().to_string()),
     })?;
 
     let mut cmd = Command::new(&node_bin);
@@ -1053,6 +1086,8 @@ pub(crate) fn debug_v8_mongo_script(
         final_result: final_result.clone(),
         statements: statements.clone(),
         debug_tx: Some(event_tx.clone()),
+        progress: None,
+        executed_sql: None,
     })?;
 
     let mut cmd = Command::new(&node_bin);
@@ -1514,6 +1549,39 @@ mod tests {
         let out = run_v8_mongo_script(None, "test", rt.handle(), script, 100).unwrap();
         assert_eq!(out.logs, vec!["sum = 60"]);
         assert_eq!(out.docs.len(), 3);
+    }
+
+    #[test]
+    fn streams_logs_and_statement_results_while_script_runs() {
+        if !is_v8_node_available() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let events: Arc<Mutex<Vec<ScriptProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: ScriptProgressSink = Arc::new(move |p| {
+            sink_events.lock().unwrap().push(p);
+        });
+        let script = r#"
+            console.log("first");
+            const n = 2 + 3;
+            print("second");
+            n;
+        "#;
+        let out = run_v8_mongo_script_streaming(None, "test", rt.handle(), script, 100, Some(sink))
+            .unwrap();
+        let events = events.lock().unwrap();
+        let logs: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ScriptProgress::Log(line) => Some(line.as_str()),
+                ScriptProgress::Result(_) => None,
+            })
+            .collect();
+        assert_eq!(logs, vec!["first", "second"]);
+        // Console lines are streamed as they happen, before the script ends.
+        assert!(matches!(events.first(), Some(ScriptProgress::Log(line)) if line == "first"));
+        assert_eq!(out.logs, vec!["first".to_string(), "second".to_string()]);
     }
 
     #[test]

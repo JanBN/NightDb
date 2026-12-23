@@ -20,7 +20,7 @@ use mongodb::options::{
 use tokio::sync::{OnceCell, RwLock};
 
 use nightdb_core::changes::RowChange;
-use nightdb_core::driver::{DbDriver, DbError, DbResult};
+use nightdb_core::driver::{DbDriver, DbError, DbResult, ScriptProgressSink};
 use nightdb_core::filter::{FilterExpr, parse_filter};
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, IndexInfo, QueryResult,
@@ -831,36 +831,16 @@ impl DbDriver for MongoDriver {
     }
 
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
-        self.cancelled.store(false, Ordering::Relaxed);
-        match nightdb_core::mongo::parse_mongo_script_with_sources(sql) {
-            Ok(commands) => {
-                let mut results = Vec::with_capacity(commands.len());
-                for (cmd, src_stmt) in commands {
-                    let outcome = if self.cancelled.load(Ordering::Relaxed) {
-                        Err(DbError::Query("Query cancelled".into()))
-                    } else {
-                        self.execute_command(cmd, max_rows).await
-                    };
-                    let mut res = match outcome {
-                        Ok(res) => res,
-                        Err(e) if results.is_empty() => return Err(e),
-                        Err(e) => {
-                            return Err(DbError::Script {
-                                message: e.to_string(),
-                                results,
-                            });
-                        }
-                    };
-                    if res.executed_sql.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                        res.executed_sql = Some(src_stmt);
-                    }
-                    results.push(res);
-                }
-                Ok(results)
-            }
-            Err(e) if e == "REQUIRES_JS_RUNTIME" => self.execute_js_script(sql, max_rows).await,
-            Err(e) => Err(DbError::Query(e)),
-        }
+        self.run_script(sql, max_rows, None).await
+    }
+
+    async fn execute_script_streaming(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        progress: ScriptProgressSink,
+    ) -> DbResult<Vec<QueryResult>> {
+        self.run_script(sql, max_rows, Some(progress)).await
     }
 
     async fn apply_changes(
@@ -1470,7 +1450,54 @@ pub(crate) fn docs_result(
 // ============================================================================
 
 impl MongoDriver {
-    async fn execute_js_script(&self, script: &str, max_rows: usize) -> DbResult<Vec<QueryResult>> {
+    /// Runs a script of Mongo shell commands, or hands it to the JS runtime. With `progress`
+    /// set, JS console output and statement results are reported while the script runs.
+    async fn run_script(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        progress: Option<ScriptProgressSink>,
+    ) -> DbResult<Vec<QueryResult>> {
+        self.cancelled.store(false, Ordering::Relaxed);
+        match nightdb_core::mongo::parse_mongo_script_with_sources(sql) {
+            Ok(commands) => {
+                let mut results = Vec::with_capacity(commands.len());
+                for (cmd, src_stmt) in commands {
+                    let outcome = if self.cancelled.load(Ordering::Relaxed) {
+                        Err(DbError::Query("Query cancelled".into()))
+                    } else {
+                        self.execute_command(cmd, max_rows).await
+                    };
+                    let mut res = match outcome {
+                        Ok(res) => res,
+                        Err(e) if results.is_empty() => return Err(e),
+                        Err(e) => {
+                            return Err(DbError::Script {
+                                message: e.to_string(),
+                                results,
+                            });
+                        }
+                    };
+                    if res.executed_sql.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        res.executed_sql = Some(src_stmt);
+                    }
+                    results.push(res);
+                }
+                Ok(results)
+            }
+            Err(e) if e == "REQUIRES_JS_RUNTIME" => {
+                self.execute_js_script(sql, max_rows, progress).await
+            }
+            Err(e) => Err(DbError::Query(e)),
+        }
+    }
+
+    async fn execute_js_script(
+        &self,
+        script: &str,
+        max_rows: usize,
+        progress: Option<ScriptProgressSink>,
+    ) -> DbResult<Vec<QueryResult>> {
         let start = Instant::now();
         let client = self.get_client().await?.clone();
         let db_name = self.active_database().await;
@@ -1479,12 +1506,13 @@ impl MongoDriver {
 
         let output = tokio::task::spawn_blocking(move || {
             if crate::mongo_v8::is_v8_node_available() {
-                crate::mongo_v8::run_v8_mongo_script(
+                crate::mongo_v8::run_v8_mongo_script_streaming(
                     Some(&client),
                     &db_name,
                     &handle,
                     &script_owned,
                     max_rows,
+                    progress,
                 )
             } else {
                 run_boa_mongo_script(&client, &db_name, &handle, &script_owned, max_rows)
@@ -1566,14 +1594,7 @@ fn script_results(
         let mut results: Vec<QueryResult> = output
             .statements
             .into_iter()
-            .map(|statement| {
-                let docs = tabular_docs(crate::mongo_v8::value_to_docs(statement.value, max_rows));
-                let mut res = docs_result(None, docs, start, false, None);
-                res.elapsed_ms = statement.elapsed_ms;
-                res.affected_rows = statement.affected_rows;
-                res.executed_sql = executed_sql.clone();
-                res
-            })
+            .map(|statement| statement_result(statement, executed_sql.clone(), max_rows, start))
             .collect();
         results[0].console_logs = output.logs;
         return results;
@@ -1592,6 +1613,21 @@ fn script_results(
     res.executed_sql = executed_sql;
     res.console_logs = output.logs;
     vec![res]
+}
+
+/// The result of one top-level statement of a JS script.
+pub(crate) fn statement_result(
+    statement: JsStatementOutput,
+    executed_sql: Option<String>,
+    max_rows: usize,
+    start: Instant,
+) -> QueryResult {
+    let docs = tabular_docs(crate::mongo_v8::value_to_docs(statement.value, max_rows));
+    let mut res = docs_result(None, docs, start, false, None);
+    res.elapsed_ms = statement.elapsed_ms;
+    res.affected_rows = statement.affected_rows;
+    res.executed_sql = executed_sql;
+    res
 }
 
 /// Puts scalars (e.g. a `countDocuments` result) into a `value` field so they show in a table.
@@ -1862,6 +1898,13 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
     // Bootstrap lightweight `db` + cursor wrapper using ES6 Proxy.
     let bootstrap = r#"
         (function() {
+            // JSON.stringify s Date -> $date, aby sa dátumy v dotazoch posielali ako BSON Date (nie ako text)
+            function __ejsonStr(v) {
+                return JSON.stringify(v, function (k, val) {
+                    const raw = this[k];
+                    return (raw instanceof Date) ? { $date: raw.toISOString() } : val;
+                });
+            }
             function makeCursor(dbName, collName, filter, proj) {
                 const state = {
                     filter: filter || {},
@@ -1876,7 +1919,7 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
                     limit(n) { state.limit = n; return cursor; },
                     projection(p) { state.projection = p; return cursor; },
                     toArray() {
-                        return __nightdb_exec(dbName, collName, "find", JSON.stringify(state));
+                        return __nightdb_exec(dbName, collName, "find", __ejsonStr(Object.assign({}, state, { limit: state.limit === null ? 0 : state.limit })));
                     },
                     forEach(fn) {
                         const rows = cursor.toArray();
@@ -1886,7 +1929,7 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
                         return cursor.toArray().map(fn);
                     },
                     count() {
-                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([state.filter]));
+                        return __nightdb_exec(dbName, collName, "countDocuments", __ejsonStr([state.filter]));
                     },
                     pretty() {
                         return cursor;
@@ -1902,44 +1945,64 @@ fn register_mongo_globals(ctx: &mut Context, bridge: &JsBridge) -> JsResult<()> 
             function makeCollection(dbName, collName) {
                 return {
                     find(filter, proj) { return makeCursor(dbName, collName, filter, proj); },
+                    bulkWrite(ops) {
+                        const self = this;
+                        const res = { ok: 1, insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 };
+                        (ops || []).forEach(function (op) {
+                            const kind = Object.keys(op)[0];
+                            const a = op[kind];
+                            let r;
+                            if (kind === "insertOne") { self.insertOne(a.document); res.insertedCount += 1; return; }
+                            if (kind === "updateOne") r = self.updateOne(a.filter, a.update, { upsert: !!a.upsert });
+                            else if (kind === "updateMany") r = self.updateMany(a.filter, a.update, { upsert: !!a.upsert });
+                            else if (kind === "replaceOne") r = self.replaceOne(a.filter, a.replacement, { upsert: !!a.upsert });
+                            else if (kind === "deleteOne") { r = self.deleteOne(a.filter); res.deletedCount += (r && r.deletedCount) || 0; return; }
+                            else if (kind === "deleteMany") { r = self.deleteMany(a.filter); res.deletedCount += (r && r.deletedCount) || 0; return; }
+                            else throw new Error("bulkWrite: nepodporovana operacia " + kind);
+                            res.matchedCount += (r && r.matchedCount) || 0;
+                            res.modifiedCount += (r && r.modifiedCount) || 0;
+                            if (r && r.upsertedId) res.upsertedCount += 1;
+                        });
+                        return res;
+                    },
                     findOne(filter, proj) {
-                        return __nightdb_exec(dbName, collName, "findOne", JSON.stringify([filter || {}, proj || null]));
+                        return __nightdb_exec(dbName, collName, "findOne", __ejsonStr([filter || {}, proj || null]));
                     },
                     countDocuments(filter) {
-                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "countDocuments", __ejsonStr([filter || {}]));
                     },
                     estimatedDocumentCount() {
                         return __nightdb_exec(dbName, collName, "estimatedDocumentCount", "[]");
                     },
                     aggregate(pipeline) {
-                        return __nightdb_exec(dbName, collName, "aggregate", JSON.stringify([pipeline || []]));
+                        return __nightdb_exec(dbName, collName, "aggregate", __ejsonStr([pipeline || []]));
                     },
                     insertOne(doc) {
-                        return __nightdb_exec(dbName, collName, "insertOne", JSON.stringify([doc]));
+                        return __nightdb_exec(dbName, collName, "insertOne", __ejsonStr([doc]));
                     },
                     insertMany(docs) {
-                        return __nightdb_exec(dbName, collName, "insertMany", JSON.stringify([docs]));
+                        return __nightdb_exec(dbName, collName, "insertMany", __ejsonStr([docs]));
                     },
                     updateOne(filter, update, opts) {
-                        return __nightdb_exec(dbName, collName, "updateOne", JSON.stringify([filter, update, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "updateOne", __ejsonStr([filter, update, opts || {}]));
                     },
                     updateMany(filter, update, opts) {
-                        return __nightdb_exec(dbName, collName, "updateMany", JSON.stringify([filter, update, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "updateMany", __ejsonStr([filter, update, opts || {}]));
                     },
                     replaceOne(filter, replacement, opts) {
-                        return __nightdb_exec(dbName, collName, "replaceOne", JSON.stringify([filter, replacement, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "replaceOne", __ejsonStr([filter, replacement, opts || {}]));
                     },
                     deleteOne(filter) {
-                        return __nightdb_exec(dbName, collName, "deleteOne", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "deleteOne", __ejsonStr([filter || {}]));
                     },
                     deleteMany(filter) {
-                        return __nightdb_exec(dbName, collName, "deleteMany", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "deleteMany", __ejsonStr([filter || {}]));
                     },
                     createIndex(keys, opts) {
-                        return __nightdb_exec(dbName, collName, "createIndex", JSON.stringify([keys, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "createIndex", __ejsonStr([keys, opts || {}]));
                     },
                     dropIndex(name) {
-                        return __nightdb_exec(dbName, collName, "dropIndex", JSON.stringify([name]));
+                        return __nightdb_exec(dbName, collName, "dropIndex", __ejsonStr([name]));
                     },
                     getIndexes() {
                         return __nightdb_exec(dbName, collName, "getIndexes", "[]");

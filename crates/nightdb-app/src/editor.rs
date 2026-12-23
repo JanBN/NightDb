@@ -927,6 +927,24 @@ pub fn sql_editor_with_debug(
                     let caret = galley.pos_from_cursor(CCursor::new(sql[..start].chars().count()));
                     ui.scroll_to_rect(caret.translate(origin.to_vec2()), Some(egui::Align::Center));
                 }
+                // Debugger: when the paused line moves, bring it into view (minimal scroll, so a
+                // line that is already visible does not jump).
+                if let Some(ref dbg) = debug_info
+                    && let Some(paused) = dbg.paused_line
+                {
+                    let scroll_key = id.with("dbg_scrolled_line");
+                    let last: Option<u32> = ui.data(|d| d.get_temp(scroll_key));
+                    if last != Some(paused) {
+                        ui.data_mut(|d| d.insert_temp(scroll_key, paused));
+                        let line_start = sql
+                            .split_inclusive('\n')
+                            .take(paused.saturating_sub(1) as usize)
+                            .map(str::len)
+                            .sum::<usize>();
+                        let caret = galley.pos_from_cursor(CCursor::new(sql[..line_start].chars().count()));
+                        ui.scroll_to_rect(caret.translate(origin.to_vec2()), None);
+                    }
+                }
                 // The marks were laid out from last frame's selection.
                 let marked = output
                     .cursor_range

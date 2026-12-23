@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nightdb_core::changes::RowChange;
-use nightdb_core::driver::{DbDriver, TransactionSession};
+use nightdb_core::driver::{DbDriver, ScriptProgress, TransactionSession};
 use nightdb_core::mcp::McpLogEntry;
 use nightdb_core::mongo_debug::{
     DebugEvent, DebugPausedState, DebugVar, MongoDebugSessionHandle,
@@ -96,6 +96,12 @@ pub enum AppEvent {
         result: Result<Vec<QueryResult>, String>,
         /// Results of the statements that ran before `result` failed.
         partial: Vec<QueryResult>,
+    },
+    /// Console output or a finished statement of a script that is still running.
+    ScriptOutput {
+        tab: u64,
+        generation: u64,
+        progress: ScriptProgress,
     },
     TxStarted {
         tab: u64,

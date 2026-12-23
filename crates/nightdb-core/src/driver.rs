@@ -27,6 +27,18 @@ pub enum DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// Output of a running script, reported while it runs instead of after it ends.
+#[derive(Debug, Clone)]
+pub enum ScriptProgress {
+    /// One console line (`print`, `console.log`, ...).
+    Log(String),
+    /// Result of a top-level statement that has finished.
+    Result(QueryResult),
+}
+
+/// Receives [`ScriptProgress`] from the thread that runs the script.
+pub type ScriptProgressSink = Arc<dyn Fn(ScriptProgress) + Send + Sync>;
+
 #[async_trait]
 pub trait DbDriver: Send + Sync {
     fn kind(&self) -> DbKind;
@@ -51,6 +63,18 @@ pub trait DbDriver: Send + Sync {
     /// Runs every statement in `sql`, returning one result per statement.
     /// Each result keeps at most `max_rows` rows.
     async fn execute_script(&self, sql: &str, max_rows: usize) -> DbResult<Vec<QueryResult>>;
+
+    /// Like `execute_script`, but reports console output and finished statement results
+    /// through `progress` while the script runs. Drivers without incremental output just run it.
+    async fn execute_script_streaming(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        progress: ScriptProgressSink,
+    ) -> DbResult<Vec<QueryResult>> {
+        let _ = progress;
+        self.execute_script(sql, max_rows).await
+    }
 
     /// Runs every statement in `sql`, optionally wrapped in a single transaction.
     async fn execute_script_with_tx(

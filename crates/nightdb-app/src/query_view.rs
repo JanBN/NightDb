@@ -593,14 +593,9 @@ fn results(
         });
         return;
     }
-    let split_console = tab.target.kind == DbKind::Mongo;
-    let console_tabs = if tab.console_logs.is_empty() {
-        0
-    } else if split_console {
-        tab.console_logs.len()
-    } else {
-        1
-    };
+    // All console output (print/console.log) goes into one Console tab; only
+    // result sets get their own tabs.
+    let console_tabs = usize::from(!tab.console_logs.is_empty());
     let console_start = tab.results.len();
     let messages_idx = console_start + console_tabs;
 
@@ -616,19 +611,7 @@ fn results(
         })
         .collect();
     if console_tabs > 0 {
-        if split_console {
-            let total = tab.console_logs.len();
-            for i in 0..total {
-                let label = if total == 1 {
-                    "Console".to_string()
-                } else {
-                    format!("Console {}", i + 1)
-                };
-                labels.push((console_start + i, label));
-            }
-        } else {
-            labels.push((console_start, format!("Console · {}", tab.console_logs.len())));
-        }
+        labels.push((console_start, format!("Console · {}", tab.console_logs.len())));
     }
     labels.push((messages_idx, "Messages".to_string()));
     tab.active_result = tab.active_result.min(messages_idx);
@@ -660,8 +643,7 @@ fn results(
     let tab_id = tab.id;
     let index = tab.active_result;
     if index >= console_start && index < messages_idx {
-        let entry_idx = split_console.then_some(index - console_start);
-        show_console_pane(ui, tab, entry_idx, actions);
+        show_console_pane(ui, tab, None, actions);
         return;
     }
     if index >= messages_idx {

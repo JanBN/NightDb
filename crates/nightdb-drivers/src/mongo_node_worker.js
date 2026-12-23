@@ -220,6 +220,13 @@ if (!isMainThread) {
 
     const bootstrap = `
         (function() {
+            // JSON.stringify s Date -> $date, aby sa dátumy v dotazoch posielali ako BSON Date (nie ako text)
+            function __ejsonStr(v) {
+                return JSON.stringify(v, function (k, val) {
+                    const raw = this[k];
+                    return (raw instanceof Date) ? { $date: raw.toISOString() } : val;
+                });
+            }
             function makeCursor(dbName, collName, filter, proj) {
                 const state = {
                     filter: filter || {},
@@ -234,7 +241,7 @@ if (!isMainThread) {
                     limit(n) { state.limit = n; return cursor; },
                     projection(p) { state.projection = p; return cursor; },
                     toArray() {
-                        return __nightdb_exec(dbName, collName, "find", JSON.stringify(state));
+                        return __nightdb_exec(dbName, collName, "find", __ejsonStr(Object.assign({}, state, { limit: state.limit === null ? 0 : state.limit })));
                     },
                     forEach(fn) {
                         const rows = cursor.toArray();
@@ -244,7 +251,7 @@ if (!isMainThread) {
                         return cursor.toArray().map(fn);
                     },
                     count() {
-                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([state.filter]));
+                        return __nightdb_exec(dbName, collName, "countDocuments", __ejsonStr([state.filter]));
                     },
                     pretty() {
                         return cursor;
@@ -260,44 +267,64 @@ if (!isMainThread) {
             function makeCollection(dbName, collName) {
                 return {
                     find(filter, proj) { return makeCursor(dbName, collName, filter, proj); },
+                    bulkWrite(ops) {
+                        const self = this;
+                        const res = { ok: 1, insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 };
+                        (ops || []).forEach(function (op) {
+                            const kind = Object.keys(op)[0];
+                            const a = op[kind];
+                            let r;
+                            if (kind === "insertOne") { self.insertOne(a.document); res.insertedCount += 1; return; }
+                            if (kind === "updateOne") r = self.updateOne(a.filter, a.update, { upsert: !!a.upsert });
+                            else if (kind === "updateMany") r = self.updateMany(a.filter, a.update, { upsert: !!a.upsert });
+                            else if (kind === "replaceOne") r = self.replaceOne(a.filter, a.replacement, { upsert: !!a.upsert });
+                            else if (kind === "deleteOne") { r = self.deleteOne(a.filter); res.deletedCount += (r && r.deletedCount) || 0; return; }
+                            else if (kind === "deleteMany") { r = self.deleteMany(a.filter); res.deletedCount += (r && r.deletedCount) || 0; return; }
+                            else throw new Error("bulkWrite: nepodporovana operacia " + kind);
+                            res.matchedCount += (r && r.matchedCount) || 0;
+                            res.modifiedCount += (r && r.modifiedCount) || 0;
+                            if (r && r.upsertedId) res.upsertedCount += 1;
+                        });
+                        return res;
+                    },
                     findOne(filter, proj) {
-                        return __nightdb_exec(dbName, collName, "findOne", JSON.stringify([filter || {}, proj || null]));
+                        return __nightdb_exec(dbName, collName, "findOne", __ejsonStr([filter || {}, proj || null]));
                     },
                     countDocuments(filter) {
-                        return __nightdb_exec(dbName, collName, "countDocuments", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "countDocuments", __ejsonStr([filter || {}]));
                     },
                     estimatedDocumentCount() {
                         return __nightdb_exec(dbName, collName, "estimatedDocumentCount", "[]");
                     },
                     aggregate(pipeline) {
-                        return __nightdb_exec(dbName, collName, "aggregate", JSON.stringify([pipeline || []]));
+                        return __nightdb_exec(dbName, collName, "aggregate", __ejsonStr([pipeline || []]));
                     },
                     insertOne(doc) {
-                        return __nightdb_exec(dbName, collName, "insertOne", JSON.stringify([doc]));
+                        return __nightdb_exec(dbName, collName, "insertOne", __ejsonStr([doc]));
                     },
                     insertMany(docs) {
-                        return __nightdb_exec(dbName, collName, "insertMany", JSON.stringify([docs]));
+                        return __nightdb_exec(dbName, collName, "insertMany", __ejsonStr([docs]));
                     },
                     updateOne(filter, update, opts) {
-                        return __nightdb_exec(dbName, collName, "updateOne", JSON.stringify([filter, update, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "updateOne", __ejsonStr([filter, update, opts || {}]));
                     },
                     updateMany(filter, update, opts) {
-                        return __nightdb_exec(dbName, collName, "updateMany", JSON.stringify([filter, update, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "updateMany", __ejsonStr([filter, update, opts || {}]));
                     },
                     replaceOne(filter, replacement, opts) {
-                        return __nightdb_exec(dbName, collName, "replaceOne", JSON.stringify([filter, replacement, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "replaceOne", __ejsonStr([filter, replacement, opts || {}]));
                     },
                     deleteOne(filter) {
-                        return __nightdb_exec(dbName, collName, "deleteOne", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "deleteOne", __ejsonStr([filter || {}]));
                     },
                     deleteMany(filter) {
-                        return __nightdb_exec(dbName, collName, "deleteMany", JSON.stringify([filter || {}]));
+                        return __nightdb_exec(dbName, collName, "deleteMany", __ejsonStr([filter || {}]));
                     },
                     createIndex(keys, opts) {
-                        return __nightdb_exec(dbName, collName, "createIndex", JSON.stringify([keys, opts || {}]));
+                        return __nightdb_exec(dbName, collName, "createIndex", __ejsonStr([keys, opts || {}]));
                     },
                     dropIndex(name) {
-                        return __nightdb_exec(dbName, collName, "dropIndex", JSON.stringify([name]));
+                        return __nightdb_exec(dbName, collName, "dropIndex", __ejsonStr([name]));
                     },
                     getIndexes() {
                         return __nightdb_exec(dbName, collName, "getIndexes", "[]");

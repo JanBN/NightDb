@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 use nightdb_core::changes::{RowChange, cascade_paths, preview_sql};
-use nightdb_core::driver::{DbError, DbResult};
+use nightdb_core::driver::{DbError, DbResult, ScriptProgress, ScriptProgressSink};
 use nightdb_core::export::{ExportFormat, export};
 use nightdb_core::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, TableInfo};
 use nightdb_drivers::create_driver;
@@ -1050,6 +1050,7 @@ impl NightDbApp {
         tab.mongo_view.counting_all = false;
         tab.messages.clear();
         tab.console_logs.clear();
+        tab.results.clear();
         let generation = tab.generation;
         self.history.push(&connection, &sql);
         if use_transaction {
@@ -1110,6 +1111,17 @@ impl NightDbApp {
             } else {
                 Vec::new()
             };
+            // Console lines and statement results reach the UI while the script still runs.
+            let progress_tx = self.tx.clone();
+            let progress_ctx = self.ctx.clone();
+            let progress: ScriptProgressSink = std::sync::Arc::new(move |progress| {
+                let _ = progress_tx.send(AppEvent::ScriptOutput {
+                    tab: id,
+                    generation,
+                    progress,
+                });
+                progress_ctx.request_repaint();
+            });
             self.spawn(async move {
                 let had_local = !drivers_to_close.is_empty();
                 if had_local {
@@ -1120,7 +1132,9 @@ impl NightDbApp {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 }
                 let (mut result, mut partial) = split_script_error(
-                    exec_driver.execute_script(&sql, MAX_QUERY_ROWS).await,
+                    exec_driver
+                        .execute_script_streaming(&sql, MAX_QUERY_ROWS, progress.clone())
+                        .await,
                 );
                 let max_retries = if had_local { 6 } else { 0 };
                 let mut attempt = 0;
@@ -1131,7 +1145,9 @@ impl NightDbApp {
                     attempt += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     (result, partial) = split_script_error(
-                        exec_driver.execute_script(&sql, MAX_QUERY_ROWS).await,
+                        exec_driver
+                            .execute_script_streaming(&sql, MAX_QUERY_ROWS, progress.clone())
+                            .await,
                     );
                 }
                 AppEvent::Script {
@@ -1497,6 +1513,25 @@ impl NightDbApp {
                     result,
                 } => {
                     self.mongo_count_all_done(tab, generation, result_index, collection, result);
+                }
+                AppEvent::ScriptOutput {
+                    tab,
+                    generation,
+                    progress,
+                } => {
+                    if let Some(q) = self.query_mut(tab)
+                        && q.generation == generation
+                        && q.running.is_some()
+                    {
+                        match progress {
+                            ScriptProgress::Log(line) => q.console_logs.push(line),
+                            ScriptProgress::Result(res) => {
+                                if !res.columns.is_empty() {
+                                    q.results.push(ResultSet::new(res));
+                                }
+                            }
+                        }
+                    }
                 }
                 AppEvent::Script {
                     tab,
