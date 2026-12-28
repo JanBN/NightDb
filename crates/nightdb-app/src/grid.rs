@@ -41,6 +41,9 @@ pub trait GridModel {
     fn row_label(&self, row: usize) -> String {
         (row + 1).to_string()
     }
+    fn editable_column(&self, _col: usize) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -147,10 +150,52 @@ impl GridState {
         let same = self.signature.len() == columns.len()
             && self.signature.iter().zip(columns).all(|(a, c)| a == &c.name);
         if !same {
+            let old_sig = std::mem::take(&mut self.signature);
+            let old_order = std::mem::take(&mut self.order);
+            let old_hidden = std::mem::take(&mut self.hidden);
+            let old_widths = std::mem::take(&mut self.widths);
+            let old_pinned = std::mem::take(&mut self.pinned);
             self.signature = columns.iter().map(|c| c.name.clone()).collect();
-            self.order = (0..columns.len()).collect();
-            self.hidden = vec![false; columns.len()];
-            self.widths = vec![0.0; columns.len()];
+            let index_of = |name: &str| self.signature.iter().position(|n| n == name);
+            let mut order = Vec::new();
+            for old in old_order {
+                if let Some(name) = old_sig.get(old)
+                    && let Some(next) = index_of(name)
+                    && !order.contains(&next)
+                {
+                    order.push(next);
+                }
+            }
+            for i in 0..columns.len() {
+                if !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+            self.order = order;
+            self.hidden = columns
+                .iter()
+                .map(|c| {
+                    old_sig
+                        .iter()
+                        .position(|n| n == &c.name)
+                        .and_then(|i| old_hidden.get(i).copied())
+                        .unwrap_or(false)
+                })
+                .collect();
+            self.widths = columns
+                .iter()
+                .map(|c| {
+                    old_sig
+                        .iter()
+                        .position(|n| n == &c.name)
+                        .and_then(|i| old_widths.get(i).copied())
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            self.pinned = old_pinned
+                .into_iter()
+                .filter_map(|old| old_sig.get(old).and_then(|name| index_of(name)))
+                .collect();
             self.anchor = None;
             self.cursor = None;
             self.row_selected = false;
@@ -158,16 +203,17 @@ impl GridState {
             self.drag_col = None;
             self.clear_picks();
             self.picked_cells.clear();
-            self.pinned.clear();
             self.autofill_drag = None;
-            self.auto_sized_with_rows = false;
+            self.auto_sized_with_rows = self.widths.iter().all(|w| *w > 0.0) && model.row_count() > 0;
             if let Some(col) = self.pending_focus {
                 self.pick_only(col);
             }
         }
         if !self.auto_sized_with_rows {
             for i in 0..columns.len() {
-                self.widths[i] = auto_width(model, painter, i, 100);
+                if self.widths.get(i).copied().unwrap_or(0.0) <= 0.0 {
+                    self.widths[i] = auto_width(model, painter, i, 100);
+                }
             }
             self.auto_sized_with_rows = model.row_count() > 0;
         }
@@ -1325,7 +1371,7 @@ impl Grid<'_> {
             && let Some((row, Some(pos))) = response.interact_pointer_pos().and_then(hit)
         {
             let col = layout.visible[pos];
-            if self.options.editable {
+            if self.options.editable && self.model.editable_column(col) {
                 self.start_editing(row, col, None, events);
             } else {
                 events.push(GridEvent::OpenInspector);
@@ -1665,6 +1711,9 @@ impl Grid<'_> {
 
     fn set_selection(&self, layout: &Layout, value: CellValue, events: &mut Vec<GridEvent>) {
         for (row, col) in self.selected_cells(layout) {
+            if !self.model.editable_column(col) {
+                continue;
+            }
             events.push(GridEvent::Edit {
                 row,
                 col,
@@ -1676,6 +1725,9 @@ impl Grid<'_> {
     fn set_selection_text(&self, layout: &Layout, text: &str, events: &mut Vec<GridEvent>) {
         let columns = self.model.columns();
         for (row, col) in self.selected_cells(layout) {
+            if !self.model.editable_column(col) {
+                continue;
+            }
             events.push(GridEvent::Edit {
                 row,
                 col,
@@ -1691,6 +1743,9 @@ impl Grid<'_> {
         initial: Option<String>,
         events: &mut Vec<GridEvent>,
     ) {
+        if !self.model.editable_column(col) {
+            return;
+        }
         if initial.is_none() && self.model.cell(row, col).as_display_string().contains('\n') {
             events.push(GridEvent::OpenInspector);
             return;

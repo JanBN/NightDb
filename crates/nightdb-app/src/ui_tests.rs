@@ -494,7 +494,7 @@ fn window_walkthrough() {
     assert_eq!(table(&mut h).grid.ordered(), [0, 3, 4, 5, 6, 7, 1, 2]);
     shot(&mut h, "22-columns-moved");
     // The checkbox of a selected column hides the whole selection.
-    click(&mut h, pos2(320.0, col_y(6)));
+    click(&mut h, pos2(338.0, col_y(6)));
     assert_eq!(table(&mut h).grid.visible(), [0, 3, 4, 5, 6, 7]);
     let all = h.get_by_label("Show all").rect().center();
     click(&mut h, all);
@@ -1085,4 +1085,76 @@ fn ctrl_and_shift_click_select_several_tables() {
     h.event(Event::ModifiersChanged(Modifiers::COMMAND));
     click(&mut h, pos[1]);
     assert_eq!(selected(&mut h), sorted(&[0, 2]));
+}
+
+#[test]
+fn related_column_from_foreign_key() {
+    let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    wait(&mut h, "demo schema", |app| {
+        app.sessions
+            .values()
+            .any(|s| matches!(s.status, SessionStatus::Ready))
+    });
+    app(&mut h).show_table_panel = true;
+    let (key_, orders) = {
+        let app = app(&mut h);
+        let key_ = SessionKey {
+            conn_id: app.connections[0].id.clone(),
+            database: String::new(),
+        };
+        let orders = app.sessions[&key_]
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name == "orders")
+            .unwrap()
+            .clone();
+        (key_, orders)
+    };
+    app(&mut h).open_table(&key_, orders);
+    wait(&mut h, "orders", loaded);
+    h.step();
+
+    h.get_by_label("Expand customer_id").click();
+    h.step();
+    h.step();
+    let row = h.get_by_label("customer_id.name").rect();
+    // Checkbox sits just left of the column name.
+    click(&mut h, pos2(row.left() + 36.0, row.center().y));
+    wait(&mut h, "related column", |app| {
+        app.active_tab
+            .and_then(|id| app.table_mut(id))
+            .is_some_and(|t| {
+                t.loading.is_none()
+                    && t.columns.iter().any(|c| c.name == "customer_id.name")
+                    && t.rows.iter().any(|r| r.iter().any(|v| v.as_display_string() == "Alice Novak"))
+            })
+    });
+
+    table(&mut h)
+        .filters
+        .insert("customer_id.name".into(), "Alice".into());
+    let id = app(&mut h).active_tab.unwrap();
+    app(&mut h).reload(id, false);
+    wait(&mut h, "related filter", loaded);
+    assert_eq!(table(&mut h).rows.len(), 1);
+    let name_col = table(&mut h)
+        .columns
+        .iter()
+        .position(|c| c.name == "customer_id.name")
+        .unwrap();
+    assert_eq!(table(&mut h).rows[0][name_col].as_display_string(), "Alice Novak");
+
+    table(&mut h).filters.clear();
+    table(&mut h).sorts = vec![nightdb_core::model::SortSpec {
+        column: "customer_id.name".into(),
+        dir: nightdb_core::model::SortDir::Desc,
+    }];
+    app(&mut h).reload(id, false);
+    wait(&mut h, "related sort", loaded);
+    assert_eq!(
+        table(&mut h).rows[0][name_col].as_display_string(),
+        "Erik Szabo"
+    );
 }

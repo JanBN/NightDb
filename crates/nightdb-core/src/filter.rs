@@ -882,6 +882,20 @@ pub fn compile_table_where(
     kind: DbKind,
     params: &mut Vec<SqlParam>,
 ) -> Result<String, FilterParseError> {
+    compile_table_where_with(filters, search_text, columns, kind, params, |name| {
+        quote_ident(kind, name)
+    })
+}
+
+/// Same as [`compile_table_where`], but `col_sql` supplies the SQL expression of a column.
+pub fn compile_table_where_with(
+    filters: &[(String, String)],
+    search_text: Option<&str>,
+    columns: &[ColumnInfo],
+    kind: DbKind,
+    params: &mut Vec<SqlParam>,
+    col_sql: impl Fn(&str) -> String,
+) -> Result<String, FilterParseError> {
     let class_of = |name: &str| {
         columns
             .iter()
@@ -898,7 +912,7 @@ pub fn compile_table_where(
             continue;
         }
         let expr = typed(parse_filter(raw)?, class_of(col));
-        where_parts.push(condition(&expr, col, class_of(col), kind, params));
+        where_parts.push(condition(&expr, &col_sql(col), class_of(col), kind, params));
     }
 
     if let Some(search) = search_text {
@@ -910,7 +924,7 @@ pub fn compile_table_where(
                 .filter(|c| c.class() != TypeClass::Binary)
                 .map(|c| {
                     let expr = typed(expr.clone(), c.class());
-                    condition(&expr, &c.name, c.class(), kind, params)
+                    condition(&expr, &col_sql(&c.name), c.class(), kind, params)
                 })
                 .collect();
             if !or_parts.is_empty() {
@@ -933,7 +947,7 @@ pub fn to_sql_where(
     kind: DbKind,
     params: &mut Vec<SqlParam>,
 ) -> String {
-    condition(expr, column, TypeClass::Other, kind, params)
+    condition(expr, &quote_ident(kind, column), TypeClass::Other, kind, params)
 }
 
 /// Placeholder of the n-th parameter (1-based).
@@ -949,12 +963,12 @@ fn placeholder(kind: DbKind, n: usize) -> String {
 /// fails on a comparison between text and a number or boolean it cannot convert.
 fn condition(
     expr: &FilterExpr,
-    column: &str,
+    col: &str,
     class: TypeClass,
     kind: DbKind,
     params: &mut Vec<SqlParam>,
 ) -> String {
-    let col = quote_ident(kind, column);
+    let col = col.to_string();
     let col_text = match kind {
         DbKind::Sqlite => format!("CAST({col} AS TEXT)"),
         DbKind::Postgres => format!("CAST({col} AS TEXT)"),
@@ -966,7 +980,7 @@ fn condition(
         // `sql_variant` cannot be converted to a MAX type.
         DbKind::Mssql if class == TypeClass::Other => format!("CAST({col} AS NVARCHAR(4000))"),
         DbKind::Mssql => format!("CAST({col} AS NVARCHAR(MAX))"),
-        DbKind::Mongo => col.clone(),
+        DbKind::Mongo => col.to_string(),
     };
 
     let push_param = |p: SqlParam, params: &mut Vec<SqlParam>| -> String {
@@ -1018,19 +1032,19 @@ fn condition(
         FilterExpr::Or(items) => {
             let parts: Vec<String> = items
                 .iter()
-                .map(|e| condition(e, column, class, kind, params))
+                .map(|e| condition(e, &col, class, kind, params))
                 .collect();
             format!("({})", parts.join(" OR "))
         }
         FilterExpr::And(items) => {
             let parts: Vec<String> = items
                 .iter()
-                .map(|e| condition(e, column, class, kind, params))
+                .map(|e| condition(e, &col, class, kind, params))
                 .collect();
             format!("({})", parts.join(" AND "))
         }
         FilterExpr::Not(inner) => {
-            let inner_sql = condition(inner, column, class, kind, params);
+            let inner_sql = condition(inner, &col, class, kind, params);
             format!("(NOT {inner_sql})")
         }
         FilterExpr::IsNull => format!("{col} IS NULL"),

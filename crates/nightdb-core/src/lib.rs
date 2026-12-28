@@ -27,4 +27,5 @@ pub mod mongo_debug;
 pub mod query_designer;
 pub mod search;
 pub mod sql;
+pub mod table_join;
 pub mod write_guard;

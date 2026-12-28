@@ -1,5 +1,7 @@
 //! Secondary sidebar of a table tab: columns, filters and references.
 use egui::{Align2, FontId, Frame, Id, Margin, RichText, Sense, Ui, pos2, vec2};
+use nightdb_core::model::{ColumnInfo, TableInfo};
+use nightdb_core::table_join::expandable_fk;
 
 use crate::fonts::semibold;
 use crate::state::{DetailLink, TableTab};
@@ -85,6 +87,7 @@ pub fn show(
     ui: &mut Ui,
     tab: &mut TableTab,
     relations: &Relations,
+    schema_tables: &[TableInfo],
     actions: &mut Vec<TableAction>,
 ) {
     let mut state = std::mem::take(&mut tab.panel);
@@ -129,7 +132,7 @@ pub fn show(
             state.columns_open = !state.columns_open;
         }
         if state.columns_open {
-            body(ui, |ui| columns_section(ui, &mut state, tab));
+            body(ui, |ui| columns_section(ui, &mut state, tab, schema_tables, actions));
         }
     });
 
@@ -166,7 +169,13 @@ pub fn show(
     tab.panel = state;
 }
 
-fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
+fn columns_section(
+    ui: &mut Ui,
+    state: &mut TablePanel,
+    tab: &mut TableTab,
+    schema: &[TableInfo],
+    actions: &mut Vec<TableAction>,
+) {
     let p = Palette::of(ui);
     widgets::filter_text_edit(ui, &mut state.search, Some(f32::INFINITY), |te| {
         te.hint_text("Search columns…")
@@ -184,15 +193,22 @@ fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
         if ui.small_button("Reset").on_hover_text("Restore order, widths and visibility").clicked()
         {
             tab.grid.reset_layout();
+            if !tab.ref_added.is_empty() {
+                tab.set_ref_added(Vec::new(), schema);
+                tab.expanded_refs.clear();
+                actions.push(TableAction::Reload { tab_id: tab.id });
+            }
         }
     });
     let needle = state.search.to_lowercase();
-    // Follow the order of the grid once it has one.
-    let mut order = tab.grid.ordered().to_vec();
-    if order.len() != tab.columns.len() {
-        order = (0..tab.columns.len()).collect();
-    }
-    order.retain(|&c| tab.columns[c].name.to_lowercase().contains(&needle));
+    let rows = column_rows(tab, schema, &needle);
+    let order: Vec<usize> = rows
+        .iter()
+        .filter_map(|row| match row {
+            ColRow::Base { col } => Some(*col),
+            ColRow::Ref { .. } => None,
+        })
+        .collect();
     ui.spacing_mut().interact_size.y = ROW_H;
     ui.spacing_mut().item_spacing.y = 0.0;
     let pointer = ui.input(|i| i.pointer.latest_pos());
@@ -201,19 +217,30 @@ fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
     let list = egui::ScrollArea::vertical()
         .id_salt(("cols-scroll", tab.id))
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_H, order.len(), |ui, range| {
-            for &col in &order[range] {
-                let rect = column_row(ui, p, state, tab, col, &order);
+        .show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                let rect = match row {
+                    ColRow::Base { col } => column_row(ui, p, state, tab, schema, *col, &order),
+                    ColRow::Ref {
+                        unique,
+                        depth,
+                        column,
+                        expandable,
+                    } => ref_row(
+                        ui, p, tab, schema, unique, *depth, column, *expandable, actions,
+                    ),
+                };
                 if state.drag.is_some()
+                    && let ColRow::Base { col } = row
                     && let Some(at) = pointer
                     && rect.y_range().contains(at.y)
                     && ui.clip_rect().contains(at)
                 {
                     drop_at = Some(if at.y < rect.center().y {
-                        (Some(col), rect.top())
+                        (Some(*col), rect.top())
                     } else {
                         let full = tab.grid.ordered();
-                        let next = full.iter().position(|&c| c == col).map(|i| i + 1);
+                        let next = full.iter().position(|&c| c == *col).map(|i| i + 1);
                         (next.and_then(|i| full.get(i).copied()), rect.bottom())
                     });
                 }
@@ -252,6 +279,89 @@ fn columns_section(ui: &mut Ui, state: &mut TablePanel, tab: &mut TableTab) {
     }
 }
 
+enum ColRow {
+    Base { col: usize },
+    Ref {
+        unique: String,
+        depth: usize,
+        column: ColumnInfo,
+        expandable: bool,
+    },
+}
+
+fn column_rows(tab: &TableTab, schema: &[TableInfo], needle: &str) -> Vec<ColRow> {
+    let mut order = tab.grid.ordered().to_vec();
+    let base_len = tab.table.columns.len();
+    if order.len() != tab.columns.len() {
+        order = (0..tab.columns.len().max(base_len)).collect();
+    }
+    // The tree lists table columns; added related columns sit under their foreign key.
+    order.retain(|&c| c < base_len);
+    if order.len() != base_len {
+        order = (0..base_len).collect();
+    }
+    let mut rows = Vec::new();
+    let path = vec![(tab.table.schema.clone(), tab.table.name.clone())];
+    for col in order {
+        let Some(column) = tab.table.columns.get(col) else {
+            continue;
+        };
+        let unique = column.name.clone();
+        let kids = child_rows(tab, schema, &tab.table, &path, &unique, 1, needle);
+        let self_hit = needle.is_empty() || column.name.to_lowercase().contains(needle);
+        if self_hit || !kids.is_empty() {
+            rows.push(ColRow::Base { col });
+            if tab.expanded_refs.contains(&unique) || (!needle.is_empty() && !kids.is_empty()) {
+                rows.extend(kids);
+            }
+        }
+    }
+    rows
+}
+
+fn child_rows(
+    tab: &TableTab,
+    schema: &[TableInfo],
+    table: &TableInfo,
+    path: &[(Option<String>, String)],
+    prefix: &str,
+    depth: usize,
+    needle: &str,
+) -> Vec<ColRow> {
+    let fk_col = prefix.rsplit('.').next().unwrap_or(prefix);
+    let Some((_, target)) = expandable_fk(table, schema, fk_col, path) else {
+        return Vec::new();
+    };
+    let mut next_path = path.to_vec();
+    next_path.push((target.schema.clone(), target.name.clone()));
+    let mut rows = Vec::new();
+    for column in &target.columns {
+        let unique = format!("{prefix}.{}", column.name);
+        let expandable = expandable_fk(&target, schema, &column.name, &next_path).is_some();
+        let kids = if expandable {
+            child_rows(tab, schema, &target, &next_path, &unique, depth + 1, needle)
+        } else {
+            Vec::new()
+        };
+        let hit = needle.is_empty()
+            || unique.to_lowercase().contains(needle)
+            || column.name.to_lowercase().contains(needle);
+        if hit || !kids.is_empty() {
+            rows.push(ColRow::Ref {
+                unique: unique.clone(),
+                depth,
+                column: column.clone(),
+                expandable,
+            });
+            if expandable && (tab.expanded_refs.contains(&unique) || (!needle.is_empty() && !kids.is_empty()))
+            {
+                rows.extend(kids);
+            }
+        }
+    }
+    rows
+}
+
 /// One line of the columns list: click selects (Ctrl/Shift for more), drag reorders,
 /// and the checkbox or context menu shows/hides every selected column.
 fn column_row(
@@ -259,23 +369,29 @@ fn column_row(
     p: Palette,
     state: &mut TablePanel,
     tab: &mut TableTab,
+    schema: &[TableInfo],
     col: usize,
     list: &[usize],
 ) -> egui::Rect {
-    let column = &tab.columns[col];
+    let column = &tab.table.columns[col];
     let name = column.name.clone();
     let data_type = column.data_type.to_lowercase();
     let is_key = column.is_primary_key;
-    let is_reference = tab
-        .table
-        .foreign_keys
-        .iter()
-        .any(|f| f.from_column == name);
+    let path = [(tab.table.schema.clone(), tab.table.name.clone())];
+    let expandable = expandable_fk(&tab.table, schema, &name, &path).is_some();
+    let expanded = tab.expanded_refs.contains(&name);
+    let is_reference = expandable
+        || tab
+            .table
+            .foreign_keys
+            .iter()
+            .any(|f| f.from_column == name);
+    let grid_col = tab.columns.iter().position(|c| c.name == name).unwrap_or(col);
     let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_H));
     // The whole line selects and drags; the checkbox and filter button sit on top of it.
     let response = ui.interact(row, ui.scope_id().with(("col-row", col)), Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-    if tab.grid.is_picked(col) {
+    if tab.grid.is_picked(grid_col) {
         ui.painter().rect_filled(row, Radius::SM, p.selected);
     } else if state.drag.is_none() && ui.rect_contains_pointer(row) {
         ui.painter().rect_filled(row, Radius::SM, p.hover);
@@ -284,9 +400,10 @@ fn column_row(
         ui.set_height(ROW_H);
         // Selectable text would swallow the clicks meant for the row.
         ui.style_mut().interaction.selectable_labels = false;
-        let mut shown = !tab.grid.hidden.get(col).copied().unwrap_or(false);
+        expand_button(ui, p, expandable, expanded, &name, &mut tab.expanded_refs);
+        let mut shown = !tab.grid.hidden.get(grid_col).copied().unwrap_or(false);
         if ui.checkbox(&mut shown, "").changed() {
-            let targets = tab.grid.targets(col, list);
+            let targets = tab.grid.targets(grid_col, list);
             tab.grid.set_hidden(&targets, !shown);
         }
         let (icon, _) = ui.allocate_exact_size(vec2(14.0, ROW_H), Sense::hover());
@@ -320,29 +437,29 @@ fn column_row(
             );
         });
     });
-    let shown = !tab.grid.hidden.get(col).copied().unwrap_or(false);
+    let shown = !tab.grid.hidden.get(grid_col).copied().unwrap_or(false);
     if response.clicked() {
         let m = ui.input(|i| i.modifiers);
         if m.command || m.shift {
-            tab.grid.pick(col, m.command, m.shift, list);
+            tab.grid.pick(grid_col, m.command, m.shift, list);
         } else {
-            tab.grid.pick_only(col);
+            tab.grid.pick_only(grid_col);
             if shown {
-                tab.grid.reveal_column(col);
+                tab.grid.reveal_column(grid_col);
             }
         }
     }
     if response.drag_started_by(egui::PointerButton::Primary) {
-        if !tab.grid.is_picked(col) {
-            tab.grid.pick_only(col);
+        if !tab.grid.is_picked(grid_col) {
+            tab.grid.pick_only(grid_col);
         }
-        state.drag = Some(col);
+        state.drag = Some(grid_col);
     }
-    if response.secondary_clicked() && !tab.grid.is_picked(col) {
-        tab.grid.pick_only(col);
+    if response.secondary_clicked() && !tab.grid.is_picked(grid_col) {
+        tab.grid.pick_only(grid_col);
     }
     response.context_menu(|ui| {
-        let targets = tab.grid.targets(col, list);
+        let targets = tab.grid.targets(grid_col, list);
         let count = match targets.len() {
             1 => "column".to_string(),
             n => format!("{n} columns"),
@@ -358,6 +475,134 @@ fn column_row(
         response.on_hover_text(
             "Click: scroll to column · Ctrl/Shift+click: select · Drag: move",
         );
+    }
+    row
+}
+
+fn expand_button(
+    ui: &mut Ui,
+    p: Palette,
+    expandable: bool,
+    expanded: bool,
+    unique: &str,
+    expanded_refs: &mut std::collections::BTreeSet<String>,
+) {
+    let (rect, response) = ui.allocate_exact_size(vec2(14.0, ROW_H), Sense::click());
+    if !expandable {
+        return;
+    }
+    let label = if expanded {
+        format!("Collapse {unique}")
+    } else {
+        format!("Expand {unique}")
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    let icon = if expanded { Icon::Minus } else { Icon::Plus };
+    let color = if response.hovered() { p.text } else { p.text_dim };
+    widgets::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), vec2(12.0, 12.0)),
+        icon,
+        color,
+    );
+    if response.clicked() {
+        if expanded {
+            expanded_refs.remove(unique);
+        } else {
+            expanded_refs.insert(unique.to_string());
+        }
+    }
+    response.on_hover_text(if expanded {
+        "Hide related columns"
+    } else {
+        "Show columns of the referenced table"
+    });
+}
+
+fn ref_row(
+    ui: &mut Ui,
+    p: Palette,
+    tab: &mut TableTab,
+    schema: &[TableInfo],
+    unique: &str,
+    depth: usize,
+    column: &ColumnInfo,
+    expandable: bool,
+    actions: &mut Vec<TableAction>,
+) -> egui::Rect {
+    let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_H));
+    let response = ui.interact(row, ui.scope_id().with(("ref-row", unique)), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, unique));
+    if ui.rect_contains_pointer(row) {
+        ui.painter().rect_filled(row, Radius::SM, p.hover);
+    }
+    let expanded = tab.expanded_refs.contains(unique);
+    let mut shown = tab.ref_added.iter().any(|name| name == unique);
+    let grid_col = tab.columns.iter().position(|c| c.name == unique);
+    ui.horizontal(|ui| {
+        ui.set_height(ROW_H);
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.add_space(depth as f32 * 12.0);
+        expand_button(ui, p, expandable, expanded, unique, &mut tab.expanded_refs);
+        if ui.checkbox(&mut shown, "").changed() {
+            let mut added = tab.ref_added.clone();
+            if shown {
+                if !added.iter().any(|name| name == unique) {
+                    added.push(unique.to_string());
+                }
+            } else {
+                added.retain(|name| name != unique);
+                tab.filters.remove(unique);
+                tab.panel_filters.retain(|name| name != unique);
+                tab.sorts.retain(|s| s.column != unique);
+            }
+            tab.set_ref_added(added, schema);
+            actions.push(TableAction::Reload { tab_id: tab.id });
+        }
+        let (icon, _) = ui.allocate_exact_size(vec2(14.0, ROW_H), Sense::hover());
+        if expandable {
+            widgets::paint_icon(ui.painter(), icon, Icon::Link, p.accent);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::icon_button(ui, Icon::Filter, "Filter by this column").clicked() {
+                if !tab.ref_added.iter().any(|name| name == unique) {
+                    let mut added = tab.ref_added.clone();
+                    added.push(unique.to_string());
+                    tab.set_ref_added(added, schema);
+                    actions.push(TableAction::Reload { tab_id: tab.id });
+                }
+                if !tab.panel_filters.iter().any(|name| name == unique) {
+                    tab.panel_filters.push(unique.to_string());
+                }
+            }
+            ui.label(
+                RichText::new(column.data_type.to_lowercase())
+                    .size(TextSize::XS)
+                    .color(p.text_dim),
+            );
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width().max(0.0), ROW_H),
+                Sense::hover(),
+            );
+            let color = if shown { p.text } else { p.text_dim };
+            ui.painter()
+                .with_clip_rect(rect.intersect(ui.clip_rect()))
+                .text(
+                    pos2(rect.left(), rect.center().y),
+                    Align2::LEFT_CENTER,
+                    unique,
+                    FontId::proportional(TextSize::SM),
+                    color,
+                );
+        });
+    });
+    if response.clicked()
+        && let Some(col) = grid_col
+    {
+        tab.grid.pick_only(col);
+        if shown {
+            tab.grid.reveal_column(col);
+        }
     }
     row
 }

@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use nightdb_core::changes::{RowChange, change_sql};
 use nightdb_core::driver::{
-    DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
+    DbDriver, DbError, DbResult, TransactionSession, quote_ident,
 };
-use nightdb_core::filter::{SqlParam, compile_table_where};
+use nightdb_core::filter::SqlParam;
 use nightdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo, QueryResult,
     RoutineInfo, RoutineKind, TableInfo, TableQuery,
@@ -528,33 +528,23 @@ fn read_schema(conn: &SqliteConn) -> DbResult<DatabaseSchema> {
 }
 
 fn where_clause(query: &TableQuery, params: &mut Vec<SqlParam>) -> DbResult<String> {
-    compile_table_where(
-        &query.filters,
-        query.search_text.as_deref(),
-        &query.columns,
-        DbKind::Sqlite,
-        params,
-    )
-    .map_err(|e| DbError::Filter(e.to_string()))
+    query
+        .compile_where(DbKind::Sqlite, params)
+        .map_err(|e| DbError::Filter(e.to_string()))
 }
 
 /// `ORDER BY` of the user's sorts plus the unique key, so that paging is deterministic.
 fn order_clause(query: &TableQuery) -> String {
+    let expr = |name: &str| query.col_sql(DbKind::Sqlite, name);
     let mut parts: Vec<String> = query
         .sorts
         .iter()
-        .map(|s| {
-            format!(
-                "{} {}",
-                quote_ident(DbKind::Sqlite, &s.column),
-                s.dir.sql_keyword()
-            )
-        })
+        .map(|s| format!("{} {}", expr(&s.column), s.dir.sql_keyword()))
         .collect();
     if !parts.is_empty() {
         for key in &query.key_columns {
             if !query.sorts.iter().any(|s| &s.column == key) {
-                parts.push(quote_ident(DbKind::Sqlite, key));
+                parts.push(expr(key));
             }
         }
     }
@@ -744,9 +734,14 @@ impl DbDriver for SqliteDriver {
         self.with_conn(move |conn| {
             let start = Instant::now();
             let mut params = Vec::new();
+            let select = if query.joined() {
+                query.select_sql(DbKind::Sqlite, |_, source| source.to_string())
+            } else {
+                "*".to_string()
+            };
             let sql = format!(
-                "SELECT * FROM {}{}{} LIMIT {} OFFSET {}",
-                quote_table(DbKind::Sqlite, query.schema.as_deref(), &query.table),
+                "SELECT {select} FROM {}{}{} LIMIT {} OFFSET {}",
+                query.from_sql(DbKind::Sqlite),
                 where_clause(&query, &mut params)?,
                 order_clause(&query),
                 query.limit,
@@ -773,7 +768,7 @@ impl DbDriver for SqliteDriver {
             let mut params = Vec::new();
             let sql = format!(
                 "SELECT COUNT(*) FROM {}{}",
-                quote_table(DbKind::Sqlite, query.schema.as_deref(), &query.table),
+                query.from_sql(DbKind::Sqlite),
                 where_clause(&query, &mut params)?
             );
             let stmt = conn.prepare(&sql)?;
@@ -1081,6 +1076,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(drv.fetch_table(&query).await.expect("page").rows.len(), 500);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn related_columns_filter_and_sort() {
+        let path = temp_db("related");
+        run_setup(
+            &path,
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id)
+             );
+             INSERT INTO customers VALUES (1, 'Ada'), (2, 'Bob');
+             INSERT INTO orders VALUES (10, 2), (11, 1);",
+        )
+        .expect("seed");
+        let drv = SqliteDriver::new(&path);
+        let schema = drv.list_schema().await.expect("schema");
+        let orders = schema
+            .tables
+            .iter()
+            .find(|t| t.name == "orders")
+            .expect("orders")
+            .clone();
+        let (joins, added) = nightdb_core::table_join::plan_joins(
+            &orders,
+            &schema.tables,
+            &["customer_id.name".into()],
+        );
+        let mut q = TableQuery {
+            schema: Some("main".into()),
+            table: "orders".into(),
+            columns: orders.columns.clone(),
+            key_columns: vec!["id".into()],
+            limit: 50,
+            joins,
+            added,
+            ..Default::default()
+        };
+        q.filters = vec![("customer_id.name".into(), "Ada".into())];
+        q.sorts = vec![SortSpec {
+            column: "customer_id.name".into(),
+            dir: SortDir::Asc,
+        }];
+        assert_eq!(drv.count_table(&q).await.expect("count"), 1);
+        let res = drv.fetch_table(&q).await.expect("fetch");
+        let name_at = res
+            .columns
+            .iter()
+            .position(|c| c.name == "customer_id.name")
+            .expect("joined column");
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][name_at], CellValue::Text("Ada".into()));
+
+        q.filters.clear();
+        let res = drv.fetch_table(&q).await.expect("sorted");
+        assert_eq!(res.rows[0][name_at], CellValue::Text("Ada".into()));
+        assert_eq!(res.rows[1][name_at], CellValue::Text("Bob".into()));
         let _ = std::fs::remove_file(&path);
     }
 }

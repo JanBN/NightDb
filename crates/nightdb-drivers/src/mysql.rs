@@ -11,7 +11,7 @@ use nightdb_core::changes::{RowChange, change_sql};
 use nightdb_core::driver::{
     DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
 };
-use nightdb_core::filter::{SqlParam, compile_table_where};
+use nightdb_core::filter::SqlParam;
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
     QueryResult, RoutineInfo, RoutineKind, TableInfo, TableQuery, TypeClass,
@@ -160,14 +160,9 @@ fn cell_value(v: &CellValue) -> Value {
 
 fn where_clause(query: &TableQuery) -> DbResult<(String, Vec<Value>)> {
     let mut params = Vec::new();
-    let sql = compile_table_where(
-        &query.filters,
-        query.search_text.as_deref(),
-        &query.columns,
-        DbKind::Mysql,
-        &mut params,
-    )
-    .map_err(|e| DbError::Filter(e.to_string()))?;
+    let sql = query
+        .compile_where(DbKind::Mysql, &mut params)
+        .map_err(|e| DbError::Filter(e.to_string()))?;
     Ok((sql, params.iter().map(filter_value).collect()))
 }
 
@@ -421,7 +416,7 @@ impl DbDriver for MysqlDriver {
         let mut conn = self.conn().await?;
         self.track(conn.id());
         let (where_sql, params) = where_clause(query)?;
-        let q = |name: &str| quote_ident(DbKind::Mysql, name);
+        let q = |name: &str| query.col_sql(DbKind::Mysql, name);
         let mut order: Vec<String> = query
             .sorts
             .iter()
@@ -439,9 +434,14 @@ impl DbDriver for MysqlDriver {
         } else {
             format!(" ORDER BY {}", order.join(", "))
         };
+        let select = if query.joined() {
+            query.select_sql(DbKind::Mysql, |_, source| source.to_string())
+        } else {
+            "*".to_string()
+        };
         let sql = format!(
-            "SELECT * FROM {}{where_sql}{order} LIMIT {} OFFSET {}",
-            quote_table(DbKind::Mysql, query.schema.as_deref(), &query.table),
+            "SELECT {select} FROM {}{where_sql}{order} LIMIT {} OFFSET {}",
+            query.from_sql(DbKind::Mysql),
             query.limit,
             query.offset
         );
@@ -449,7 +449,7 @@ impl DbDriver for MysqlDriver {
         // The schema supplies the header, so an empty page still has columns.
         let columns = match result.first() {
             Some(row) => row.columns_ref().iter().map(column_info).collect(),
-            None => query.columns.clone(),
+            None => query.filter_columns(),
         };
         Ok(QueryResult {
             columns,
@@ -465,7 +465,7 @@ impl DbDriver for MysqlDriver {
         let (where_sql, params) = where_clause(query)?;
         let sql = format!(
             "SELECT COUNT(*) FROM {}{where_sql}",
-            quote_table(DbKind::Mysql, query.schema.as_deref(), &query.table)
+            query.from_sql(DbKind::Mysql)
         );
         let total: Option<u64> = conn.exec_first(&sql, params).await.map_err(err)?;
         Ok(total.unwrap_or(0))

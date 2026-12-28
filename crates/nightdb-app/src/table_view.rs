@@ -233,7 +233,7 @@ fn level_body(
                 .stroke(Stroke::new(1.0, p.border)),
         )
         .show(ui, |ui| {
-            crate::table_panel::show(ui, tab, &relations, actions);
+            crate::table_panel::show(ui, tab, &relations, schema_tables, actions);
         });
     let rect = resp.response.rect;
     let resize_rect = egui::Rect::from_min_max(

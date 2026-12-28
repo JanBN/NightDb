@@ -19,7 +19,7 @@ use nightdb_core::changes::{RowChange, change_sql};
 use nightdb_core::driver::{
     DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
 };
-use nightdb_core::filter::{SqlParam, compile_table_where};
+use nightdb_core::filter::SqlParam;
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
     QueryResult, RoutineInfo, RoutineKind, TableInfo, TableQuery,
@@ -356,8 +356,12 @@ fn select_expression(column: &ColumnInfo) -> String {
 }
 
 /// `ORDER BY` term; qualified so that it sorts the column, not the converted output.
-fn order_expression(columns: &[ColumnInfo], name: &str) -> String {
-    let source = format!("_t.{}", quote_ident(DbKind::Mssql, name));
+fn order_expression(query: &TableQuery, columns: &[ColumnInfo], name: &str) -> String {
+    let source = if query.joined() {
+        query.col_sql(DbKind::Mssql, name)
+    } else {
+        format!("_t.{}", quote_ident(DbKind::Mssql, name))
+    };
     let data_type = columns
         .iter()
         .find(|c| c.name == name)
@@ -373,14 +377,9 @@ fn order_expression(columns: &[ColumnInfo], name: &str) -> String {
 
 fn where_clause(query: &TableQuery) -> DbResult<(String, Vec<Param>)> {
     let mut params = Vec::new();
-    let sql = compile_table_where(
-        &query.filters,
-        query.search_text.as_deref(),
-        &query.columns,
-        DbKind::Mssql,
-        &mut params,
-    )
-    .map_err(|e| DbError::Filter(e.to_string()))?;
+    let sql = query
+        .compile_where(DbKind::Mssql, &mut params)
+        .map_err(|e| DbError::Filter(e.to_string()))?;
     let params = params
         .into_iter()
         .map(|p| match p {
@@ -394,7 +393,11 @@ fn where_clause(query: &TableQuery) -> DbResult<(String, Vec<Param>)> {
 }
 
 fn page_sql(query: &TableQuery, where_sql: &str) -> String {
-    let select = if query.columns.is_empty() {
+    let select = if query.joined() {
+        query.select_sql(DbKind::Mssql, |column, source| {
+            select_from(column, source)
+        })
+    } else if query.columns.is_empty() {
         "*".to_string()
     } else {
         query
@@ -404,33 +407,57 @@ fn page_sql(query: &TableQuery, where_sql: &str) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let columns = query.filter_columns();
     let mut order: Vec<String> = query
         .sorts
         .iter()
         .map(|s| {
             format!(
                 "{} {}",
-                order_expression(&query.columns, &s.column),
+                order_expression(query, &columns, &s.column),
                 s.dir.sql_keyword()
             )
         })
         .collect();
     for key in &query.key_columns {
         if !query.sorts.iter().any(|s| &s.column == key) {
-            order.push(order_expression(&query.columns, key));
+            order.push(order_expression(query, &columns, key));
         }
     }
     // OFFSET is only allowed after ORDER BY.
     if order.is_empty() {
         order.push("(SELECT NULL)".to_string());
     }
+    let from = if query.joined() {
+        query.from_sql(DbKind::Mssql)
+    } else {
+        format!(
+            "{} AS _t",
+            quote_table(DbKind::Mssql, query.schema.as_deref(), &query.table)
+        )
+    };
     format!(
-        "SELECT {select} FROM {} AS _t{where_sql} ORDER BY {} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-        quote_table(DbKind::Mssql, query.schema.as_deref(), &query.table),
+        "SELECT {select} FROM {from}{where_sql} ORDER BY {} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
         order.join(", "),
         query.offset,
         query.limit.max(1)
     )
+}
+
+/// Converted read of `source`, without an alias. `select_sql` adds the alias when needed.
+fn select_from(column: &ColumnInfo, source: &str) -> String {
+    let name = quote_ident(DbKind::Mssql, &column.name);
+    match base_type(&column.data_type) {
+        "bit" | "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "float"
+        | "real" | "date" | "time" | "datetime" | "datetime2" | "smalldatetime"
+        | "datetimeoffset" | "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext"
+        | "binary" | "varbinary" | "image" | "uniqueidentifier" | "xml" | "rowversion"
+        | "sysname" | "" => source.to_string(),
+        "money" | "smallmoney" => format!("CONVERT(NVARCHAR(40), {source}, 2) AS {name}"),
+        "sql_variant" => format!("CONVERT(NVARCHAR(4000), {source}) AS {name}"),
+        "json" | "vector" => format!("CONVERT(NVARCHAR(MAX), {source}) AS {name}"),
+        _ => format!("{source}.ToString() AS {name}"),
+    }
 }
 
 /// Statement and values for one staged change. `types` maps columns to their base type.
@@ -1017,10 +1044,10 @@ impl DbDriver for MssqlDriver {
             .unwrap_or_default();
         Ok(QueryResult {
             // The schema supplies the header, so converted columns keep their real type.
-            columns: if query.columns.is_empty() {
+            columns: if query.columns.is_empty() && !query.joined() {
                 set.columns
             } else {
-                query.columns.clone()
+                query.filter_columns()
             },
             rows: set.rows,
             elapsed_ms: start.elapsed().as_millis(),
@@ -1031,10 +1058,12 @@ impl DbDriver for MssqlDriver {
 
     async fn count_table(&self, query: &TableQuery) -> DbResult<u64> {
         let (where_sql, params) = where_clause(query)?;
-        let sql = format!(
-            "SELECT COUNT_BIG(*) FROM {}{where_sql}",
+        let from = if query.joined() {
+            query.from_sql(DbKind::Mssql)
+        } else {
             quote_table(DbKind::Mssql, query.schema.as_deref(), &query.table)
-        );
+        };
+        let sql = format!("SELECT COUNT_BIG(*) FROM {from}{where_sql}");
         let rows = self.cancellable(self.rows(&sql, &params)).await?;
         Ok(rows.first().map_or(0, |r| int(r, 0).max(0) as u64))
     }

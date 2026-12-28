@@ -13,6 +13,7 @@ use nightdb_core::model::{
     CellValue, ColumnInfo, DatabaseSchema, DbKind, QueryResult, SortDir, SortSpec, TableInfo,
     TableQuery,
 };
+use nightdb_core::table_join::{AddedColumn, TableJoin, plan_joins};
 use serde::{Deserialize, Serialize};
 
 use crate::grid::{GridModel, GridState, Mark};
@@ -339,6 +340,12 @@ pub struct TableTab {
     pub panel: crate::table_panel::TablePanel,
     pub mongo_result: Option<QueryResult>,
     pub mongo_view: crate::mongo_view::MongoViewState,
+    /// Foreign-key columns whose referenced columns are shown in the columns tree.
+    pub expanded_refs: BTreeSet<String>,
+    /// Related columns the user checked, as `fk.column` paths.
+    pub ref_added: Vec<String>,
+    pub ref_joins: Vec<TableJoin>,
+    pub ref_columns: Vec<AddedColumn>,
 }
 
 /// Most master values one detail filter takes (SQL Server allows 2100 parameters).
@@ -387,7 +394,31 @@ impl TableTab {
             panel: Default::default(),
             mongo_result: None,
             mongo_view: Default::default(),
+            expanded_refs: BTreeSet::new(),
+            ref_added: Vec::new(),
+            ref_joins: Vec::new(),
+            ref_columns: Vec::new(),
         }
+    }
+
+    /// Columns shown in the grid: the table, then the related columns that were added.
+    pub fn display_columns(&self) -> Vec<ColumnInfo> {
+        let mut columns = self.table.columns.clone();
+        columns.extend(self.ref_columns.iter().map(AddedColumn::info));
+        columns
+    }
+
+    pub fn is_base_column(&self, name: &str) -> bool {
+        self.table.columns.iter().any(|c| c.name == name)
+    }
+
+    /// Rebuild joins after the checked related columns change.
+    pub fn set_ref_added(&mut self, added: Vec<String>, schema: &[TableInfo]) {
+        self.ref_added = added;
+        let (joins, columns) = plan_joins(&self.table, schema, &self.ref_added);
+        self.ref_joins = joins;
+        self.ref_columns = columns;
+        self.ref_added = self.ref_columns.iter().map(|c| c.name.clone()).collect();
     }
 
     pub fn has_changes(&self) -> bool {
@@ -569,6 +600,8 @@ impl TableTab {
             key_columns: self.table.key_columns(),
             limit: PAGE_SIZE,
             offset,
+            joins: self.ref_joins.clone(),
+            added: self.ref_columns.clone(),
         }
     }
 
@@ -594,6 +627,7 @@ impl TableTab {
         for (&(row, col), value) in &self.edits {
             if !self.deleted.contains(&row)
                 && let Some(column) = self.columns.get(col)
+                && self.is_base_column(&column.name)
             {
                 updates
                     .entry(row)
@@ -609,7 +643,11 @@ impl TableTab {
             values: row
                 .iter()
                 .zip(&self.columns)
-                .filter_map(|(v, c)| Some((c.name.clone(), v.clone()?)))
+                .filter_map(|(v, c)| {
+                    self.is_base_column(&c.name)
+                        .then(|| Some((c.name.clone(), v.clone()?)))
+                        .flatten()
+                })
                 .collect(),
         }));
         out
@@ -633,6 +671,13 @@ impl TableTab {
 
     /// Sets a display cell value and returns a [`ChangeDelta`] if the staged state changed.
     pub fn set_value_recorded(&mut self, row: usize, col: usize, value: CellValue) -> Option<ChangeDelta> {
+        if self
+            .columns
+            .get(col)
+            .is_some_and(|c| !self.is_base_column(&c.name))
+        {
+            return None;
+        }
         match row.checked_sub(self.inserted.len()) {
             None => {
                 let cell = self.inserted.get_mut(row).and_then(|r| r.get_mut(col))?;
@@ -725,6 +770,12 @@ impl GridModel for TableTab {
             Some(r) if self.edits.contains_key(&(r, col)) => Mark::Modified,
             Some(_) => Mark::None,
         }
+    }
+
+    fn editable_column(&self, col: usize) -> bool {
+        self.columns
+            .get(col)
+            .is_some_and(|c| self.is_base_column(&c.name))
     }
 
     fn row_label(&self, row: usize) -> String {

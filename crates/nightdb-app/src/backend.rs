@@ -285,6 +285,10 @@ impl NightDbApp {
                 copy.sql = t.sql.clone();
                 copy.mongo_result = t.mongo_result.clone();
                 copy.mongo_view = t.mongo_view.clone();
+                copy.expanded_refs = t.expanded_refs.clone();
+                copy.ref_added = t.ref_added.clone();
+                copy.ref_joins = t.ref_joins.clone();
+                copy.ref_columns = t.ref_columns.clone();
                 WorkspaceTab::Table(Box::new(copy))
             }
             WorkspaceTab::Query(q) => {
@@ -2237,7 +2241,7 @@ impl NightDbApp {
             } else {
                 None
             };
-            tab.columns = merge_columns(&tab.table.columns, page.columns);
+            tab.columns = merge_columns(&tab.display_columns(), page.columns);
             tab.rows = page.rows;
             tab.sql = sql.clone();
             tab.grid.reset_view();

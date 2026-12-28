@@ -14,7 +14,7 @@ use nightdb_core::changes::{RowChange, change_sql};
 use nightdb_core::driver::{
     DbDriver, DbError, DbResult, TransactionSession, quote_ident, quote_table,
 };
-use nightdb_core::filter::{SqlParam, compile_table_where};
+use nightdb_core::filter::SqlParam;
 use nightdb_core::model::{
     CellValue, ColumnInfo, ConnectionConfig, DatabaseSchema, DbKind, ForeignKeyInfo, IndexInfo,
     QueryResult, RoutineInfo, RoutineKind, TableInfo, TableQuery, TypeClass,
@@ -483,18 +483,20 @@ impl DbDriver for PostgresDriver {
         self.track(&client);
 
         let mut params = Vec::new();
-        let where_clause = compile_table_where(
-            &query.filters,
-            query.search_text.as_deref(),
-            &query.columns,
-            DbKind::Postgres,
-            &mut params,
-        )
-        .map_err(|e| DbError::Filter(e.to_string()))?;
+        let where_clause = query
+            .compile_where(DbKind::Postgres, &mut params)
+            .map_err(|e| DbError::Filter(e.to_string()))?;
         let params: Vec<TextParam> = params.iter().map(filter_param).collect();
 
         let q = |name: &str| quote_ident(DbKind::Postgres, name);
-        let select = if query.columns.is_empty() {
+        let select = if query.joined() {
+            query.select_sql(DbKind::Postgres, |column, source| {
+                format!(
+                    "{source}::text AS {}",
+                    quote_ident(DbKind::Postgres, &column.name)
+                )
+            })
+        } else if query.columns.is_empty() {
             "*".to_string()
         } else {
             query
@@ -507,10 +509,15 @@ impl DbDriver for PostgresDriver {
         // Qualified with the alias: a bare name would sort by the `::text` output column.
         let order_key = |name: &str| {
             let json = query
-                .columns
+                .filter_columns()
                 .iter()
                 .any(|c| c.name == name && c.class() == TypeClass::Json);
-            format!("_t.{}{}", q(name), if json { "::text" } else { "" })
+            let source = if query.joined() {
+                query.col_sql(DbKind::Postgres, name)
+            } else {
+                format!("_t.{}", q(name))
+            };
+            format!("{source}{}", if json { "::text" } else { "" })
         };
         let mut order: Vec<String> = query
             .sorts
@@ -527,9 +534,16 @@ impl DbDriver for PostgresDriver {
         } else {
             format!(" ORDER BY {}", order.join(", "))
         };
+        let from = if query.joined() {
+            query.from_sql(DbKind::Postgres)
+        } else {
+            format!(
+                "{} AS _t",
+                quote_table(DbKind::Postgres, query.schema.as_deref(), &query.table)
+            )
+        };
         let sql = format!(
-            "SELECT {select} FROM {} AS _t{where_clause}{order} LIMIT {} OFFSET {}",
-            quote_table(DbKind::Postgres, query.schema.as_deref(), &query.table),
+            "SELECT {select} FROM {from}{where_clause}{order} LIMIT {} OFFSET {}",
             query.limit,
             query.offset
         );
@@ -540,14 +554,17 @@ impl DbDriver for PostgresDriver {
             .map(|row| {
                 (0..row.len())
                     .map(|i| {
-                        let class = query.columns.get(i).map_or(TypeClass::Other, |c| c.class());
+                        let class = query
+                            .filter_columns()
+                            .get(i)
+                            .map_or(TypeClass::Other, |c| c.class());
                         cell(row.get::<_, Option<&str>>(i), class)
                     })
                     .collect()
             })
             .collect();
         Ok(QueryResult {
-            columns: query.columns.clone(),
+            columns: query.filter_columns(),
             rows,
             elapsed_ms: start.elapsed().as_millis(),
             executed_sql: Some(sql),
@@ -558,19 +575,16 @@ impl DbDriver for PostgresDriver {
     async fn count_table(&self, query: &TableQuery) -> DbResult<u64> {
         let client = self.client().await?;
         let mut params = Vec::new();
-        let where_clause = compile_table_where(
-            &query.filters,
-            query.search_text.as_deref(),
-            &query.columns,
-            DbKind::Postgres,
-            &mut params,
-        )
-        .map_err(|e| DbError::Filter(e.to_string()))?;
+        let where_clause = query
+            .compile_where(DbKind::Postgres, &mut params)
+            .map_err(|e| DbError::Filter(e.to_string()))?;
         let params: Vec<TextParam> = params.iter().map(filter_param).collect();
-        let sql = format!(
-            "SELECT COUNT(*) FROM {}{where_clause}",
+        let from = if query.joined() {
+            query.from_sql(DbKind::Postgres)
+        } else {
             quote_table(DbKind::Postgres, query.schema.as_deref(), &query.table)
-        );
+        };
+        let sql = format!("SELECT COUNT(*) FROM {from}{where_clause}");
         let row = client
             .query_one(&sql, &refs(&params))
             .await

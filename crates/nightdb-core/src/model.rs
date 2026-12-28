@@ -674,6 +674,9 @@ pub struct TableQuery {
     pub key_columns: Vec<String>,
     pub limit: u64,
     pub offset: u64,
+    /// Lookups added from foreign keys. Empty keeps the plain `SELECT` of this table.
+    pub joins: Vec<crate::table_join::TableJoin>,
+    pub added: Vec<crate::table_join::AddedColumn>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
