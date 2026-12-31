@@ -20,6 +20,7 @@ A native desktop GUI for Windows, built with [egui](https://github.com/emilk/egu
 - Multi-column sorting, drag-and-drop column reordering, resizing, and toggleable column visibility
 - Distinct styling for `NULL`, numbers, booleans, dates, and JSON
 - Inline editing with local changesets, SQL preview before commit, and a Cell / Row Inspector side panel
+- Cell inspector previews pictures, SVG, PDF and ZIP / GZIP contents, formats JSON and XML, and saves, opens or replaces binary values as files
 - Copy and export as CSV, JSON, or SQL `INSERT`
 
 **SQL, MongoDB & Visual Tools**

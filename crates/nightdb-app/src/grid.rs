@@ -622,7 +622,8 @@ pub fn display_text(value: &CellValue, max_chars: usize) -> String {
         CellValue::Bytes(b) => {
             let head: String = b.iter().take(12).map(|x| format!("{x:02x}")).collect();
             let more = if b.len() > 12 { "…" } else { "" };
-            format!("0x{head}{more}  ({} B)", b.len())
+            let kind = crate::preview::magic(b).map_or(String::new(), |f| format!("{}  ", f.label));
+            format!("{kind}0x{head}{more}  ({} B)", b.len())
         }
         other => other.as_display_string(),
     }

@@ -14,6 +14,7 @@ pub enum ContentKind {
     Json,
     Mongo,
     Sql(DbKind),
+    Xml,
     Plain,
 }
 
@@ -23,6 +24,7 @@ impl ContentKind {
             Self::Json => Some("JSON"),
             Self::Mongo => Some("MONGO"),
             Self::Sql(_) => Some("SQL"),
+            Self::Xml => Some("XML"),
             Self::Plain => None,
         }
     }
@@ -92,6 +94,7 @@ pub fn beautify(text: &str, kind: ContentKind) -> String {
         ContentKind::Json => pretty_json(text).unwrap_or_else(|| text.to_string()),
         ContentKind::Mongo => beautify_mongo_js(text),
         ContentKind::Sql(db_kind) => beautify_sql(text, db_kind),
+        ContentKind::Xml => crate::preview::pretty_xml(text),
         ContentKind::Plain => text.to_string(),
     }
 }
@@ -526,6 +529,7 @@ pub fn highlight_code(
                 job.append(&text[range], 0.0, mk_fmt(color, token == TokenKind::Comment));
             }
         }
+        ContentKind::Xml => highlight_xml(text, p, font_size, &mut job),
         ContentKind::Plain => {
             job.append(text, 0.0, mk_fmt(base_color, false));
         }
@@ -641,6 +645,49 @@ fn highlight_json(text: &str, p: Palette, font_size: f32, job: &mut LayoutJob) {
         let next = i + ch.len_utf8();
         job.append(&text[i..next], 0.0, fmt(p.text));
         i = next;
+    }
+}
+
+fn highlight_xml(text: &str, p: Palette, font_size: f32, job: &mut LayoutJob) {
+    let mut add = |part: &str, color: Color32| {
+        if !part.is_empty() {
+            let format = TextFormat {
+                font_id: FontId::monospace(font_size),
+                color,
+                line_height: Some(font_size * 1.48),
+                ..Default::default()
+            };
+            job.append(part, 0.0, format);
+        }
+    };
+    let mut rest = text;
+    let mut in_tag = false;
+    while let Some(first) = rest.chars().next() {
+        let until = |end: &str| rest.find(end).map_or(rest.len(), |i| i + end.len());
+        let (len, color) = if rest.starts_with("<!--") {
+            (until("-->"), p.text_dim)
+        } else if first == '<' {
+            // The bracket and the element name.
+            in_tag = true;
+            let name = rest[1..].find(|c: char| c.is_whitespace() || c == '>');
+            (name.map_or(rest.len(), |i| i + 1), p.accent)
+        } else if !in_tag {
+            (rest.find('<').unwrap_or(rest.len()), p.text)
+        } else if first == '>' {
+            in_tag = false;
+            (1, p.accent)
+        } else if first == '"' || first == '\'' {
+            let close = rest[1..].find(first).map_or(rest.len(), |i| i + 2);
+            (close, p.added)
+        } else if first.is_whitespace() || first == '=' || first == '/' {
+            (first.len_utf8(), p.text_dim)
+        } else {
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/'));
+            (end.unwrap_or(rest.len()), p.conflict)
+        };
+        let (part, tail) = rest.split_at(len);
+        add(part, color);
+        rest = tail;
     }
 }
 

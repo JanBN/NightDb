@@ -28,6 +28,7 @@ mod mongo_query_builder;
 mod mongo_debug_panel;
 mod mongo_view;
 mod open_vsx;
+mod preview;
 mod quick_open;
 mod query_designer_view;
 mod query_view;

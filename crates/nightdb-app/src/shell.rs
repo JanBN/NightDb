@@ -248,6 +248,7 @@ impl NightDbApp {
             }
             self.handle_explorer_file_drop(&ctx, explorer.response.rect, p);
         }
+        let mut notice = None;
         if self.inspector.open {
             egui::Panel::right("inspector")
                 .default_size(340.0)
@@ -258,8 +259,11 @@ impl NightDbApp {
                     let tab = self
                         .active_tab
                         .and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id));
-                    inspector::show(ui, &mut self.inspector, tab);
+                    notice = inspector::show(ui, &mut self.inspector, tab);
                 });
+        }
+        if let Some((error, text)) = notice {
+            self.toast(error, text);
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg))
