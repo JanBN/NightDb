@@ -447,6 +447,10 @@ pub fn render_var_row(
                 state.toggle(ui);
             }
             label_resp.context_menu(|ui| {
+                if !var.name.is_empty() && ui.button("Copy name").clicked() {
+                    ui.ctx().copy_text(var.name.clone());
+                    ui.close();
+                }
                 if ui.button("Copy as JSON").clicked() {
                     action = Some(VarRowAction::CopyAsJson(var.clone()));
                     ui.close();
@@ -542,6 +546,10 @@ pub fn render_var_row(
                 })
                 .inner;
             resp.context_menu(|ui| {
+                if !var.name.is_empty() && ui.button("Copy name").clicked() {
+                    ui.ctx().copy_text(var.name.clone());
+                    ui.close();
+                }
                 if ui.button("Copy as JSON").clicked() {
                     action = Some(VarRowAction::CopyAsJson(var.clone()));
                     ui.close();

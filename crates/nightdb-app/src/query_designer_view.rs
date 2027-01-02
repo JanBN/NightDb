@@ -488,6 +488,11 @@ fn diagram_canvas(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSche
 
         hdr_resp.context_menu(|ui| {
             ui.set_min_width(180.0);
+            if ui.button("Copy name").clicked() {
+                ui.ctx().copy_text(tab.designer.tables[ti].table.display_name());
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Remove table").clicked() {
                 remove_table_id = Some(designer_id.clone());
                 ui.close();
@@ -691,6 +696,11 @@ fn diagram_canvas(ui: &mut Ui, tab: &mut QueryDesignerTab, schema: &DatabaseSche
 
             row_resp.context_menu(|ui| {
                 ui.set_min_width(170.0);
+                if ui.button("Copy name").clicked() {
+                    ui.ctx().copy_text(col.name.clone());
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Sort ascending").clicked() {
                     tab.designer.set_column_sort(&designer_id, &col.name, 1);
                     ui.close();

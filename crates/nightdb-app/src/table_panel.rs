@@ -470,6 +470,17 @@ fn column_row(
                 ui.close();
             }
         }
+        ui.separator();
+        let label = if targets.len() > 1 { "Copy names" } else { "Copy name" };
+        if ui.button(label).clicked() {
+            let names: Vec<&str> = targets
+                .iter()
+                .filter_map(|&c| tab.columns.get(c))
+                .map(|c| c.name.as_str())
+                .collect();
+            ui.ctx().copy_text(names.join(", "));
+            ui.close();
+        }
     });
     if state.drag.is_none() {
         response.on_hover_text(
@@ -604,6 +615,12 @@ fn ref_row(
             tab.grid.reveal_column(col);
         }
     }
+    response.context_menu(|ui| {
+        if ui.button("Copy name").clicked() {
+            ui.ctx().copy_text(unique.to_string());
+            ui.close();
+        }
+    });
     row
 }
 

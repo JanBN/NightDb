@@ -3078,9 +3078,14 @@ fn render_rows(
                             tip.push_str(m.notes.trim());
                         }
                         let resp = response.on_hover_text(tip);
-                        if view.group_by == ConnectionGroupBy::Group {
-                            resp.context_menu(|ui| {
-                                ui.set_min_width(205.0);
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(205.0);
+                            if ui.button("Copy name").clicked() {
+                                ui.ctx().copy_text(name.clone());
+                                ui.close();
+                            }
+                            if view.group_by == ConnectionGroupBy::Group {
+                                ui.separator();
                                 if ui.button("Connect all").clicked() {
                                     actions.push(SidebarAction::ConnectGroup(name.clone()));
                                     ui.close();
@@ -3150,8 +3155,8 @@ fn render_rows(
                                         ui.close();
                                     }
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                     Row::ConnSubGroup {
                         path_key,
@@ -3306,6 +3311,11 @@ fn render_rows(
                             }
                             if ui.button("Disconnect all").clicked() {
                                 actions.push(SidebarAction::DisconnectIds(conn_ids.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy name").clicked() {
+                                ui.ctx().copy_text(label.clone());
                                 ui.close();
                             }
                         });
@@ -3624,6 +3634,10 @@ fn render_rows(
                                     }
                                 }
                                 ui.separator();
+                                if ui.button("Copy name").clicked() {
+                                    ui.ctx().copy_text(config.name.clone());
+                                    ui.close();
+                                }
                                 if ui.button("Copy URI").clicked() {
                                     ui.ctx().copy_text(config.connection_uri());
                                     ui.close();
@@ -3934,13 +3948,14 @@ fn render_rows(
                                     actions.push(SidebarAction::DropMongoDatabase(selected_db_keys));
                                     ui.close();
                                 }
-                                if ui.button("Copy name").clicked() {
-                                    ui.ctx().copy_text(key.database.clone());
-                                    ui.close();
-                                }
                             }
                             if ui.button("Refresh").clicked() {
                                 actions.push(SidebarAction::Refresh(key.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy name").clicked() {
+                                ui.ctx().copy_text(key.database.clone());
                                 ui.close();
                             }
                         });
@@ -4457,6 +4472,13 @@ fn render_rows(
                         } else if line.response.double_clicked() {
                             ui.ctx().copy_text(column.name.clone());
                         }
+                        line.response.context_menu(|ui| {
+                            ui.set_min_width(160.0);
+                            if ui.button("Copy name").clicked() {
+                                ui.ctx().copy_text(column.name.clone());
+                                ui.close();
+                            }
+                        });
                     }
                     Row::More(key, t, rest, depth) => {
                         let line = Line::show(

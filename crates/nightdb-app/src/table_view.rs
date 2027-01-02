@@ -1114,6 +1114,10 @@ fn form_table(
                 ui.ctx().copy_text(value.as_display_string());
                 ui.close();
             }
+            if ui.button("Copy name").clicked() {
+                ui.ctx().copy_text(column.name.clone());
+                ui.close();
+            }
             if editable && column.nullable && ui.button("Set NULL").clicked() {
                 ui.data_mut(|d| d.remove::<String>(field_id));
                 *edit = Some((col, CellValue::Null));

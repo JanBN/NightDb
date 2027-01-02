@@ -1065,6 +1065,22 @@ impl TabManager {
                                     action = Some(TabAction::CloseOtherGroups(group.key.clone()));
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button("Copy name").clicked() {
+                                    // A server-level group has no database, so its
+                                    // name is the connection's.
+                                    let text = if group.key.database.is_empty() {
+                                        tab_ctx.connections
+                                            .iter()
+                                            .find(|c| c.id == group.key.conn_id)
+                                            .map(|c| c.name.clone())
+                                            .unwrap_or_default()
+                                    } else {
+                                        group.key.database.clone()
+                                    };
+                                    ui.ctx().copy_text(text);
+                                    ui.close();
+                                }
                             });
                         }
 
@@ -2193,6 +2209,13 @@ fn render_single_tab(
             }
         }
         ui.separator();
+        if ui.button("Copy name").clicked() {
+            ui.ctx().copy_text(match tab {
+                WorkspaceTab::Table(t) => t.table.display_name(),
+                _ => name.clone(),
+            });
+            ui.close();
+        }
         if ui.button("Duplicate Tab").clicked() {
             *action = Some(TabAction::Duplicate(id));
             ui.close();
